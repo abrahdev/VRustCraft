@@ -21,6 +21,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
+# Public debug-only signing key (PKCS#12/JKS alias `vrustcraft`, store/key password `android`).
+# It is not a secret and is committed so clean builds reproduce the same signer certificate that
+# `verify_apk.py` pins (SHA-256 683163fb...649d). Never use it for a release build.
+DEBUG_KEYSTORE = HERE / "vrustcraft-debug.keystore"
 
 APPLICATION_ID = "dev.vrustcraft.probe"
 LABEL = "VRustCraft VR"
@@ -193,13 +197,9 @@ def package_apk(profile: str, out: Path, sdk: Path, ndk: Path, env: dict,
     aligned = out / "aligned.apk"
     run(tool(build_tools, "zipalign"), "-P", "16", "-f", "4", unsigned, aligned, env=env)
 
-    keystore = out / "debug.keystore"
+    keystore = DEBUG_KEYSTORE
     if not keystore.is_file():
-        run(
-            "keytool", "-genkeypair", "-keystore", keystore, "-storepass", "android",
-            "-keypass", "android", "-alias", "vrustcraft", "-keyalg", "RSA", "-keysize", "2048",
-            "-validity", "10000", "-dname", "CN=VRustCraft Debug", env=env,
-        )
+        sys.exit(f"build_vr_apk: missing debug keystore {keystore}")
     final = out / f"VRustCraft-{VERSION_NAME}-{ABI}.apk"
     final.unlink(missing_ok=True)
     run(

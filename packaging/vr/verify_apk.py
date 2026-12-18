@@ -6,6 +6,7 @@ Checks the manifest, signature, native libraries and packaging without needing a
     python3 packaging/vr/verify_apk.py target/vr/VRustCraft-0.1.0-probe-arm64-v8a.apk
 """
 
+import argparse
 import hashlib
 import os
 import re
@@ -21,6 +22,20 @@ PACKAGE = "dev.vrustcraft.probe"
 VERSION_CODE = "1"
 VERSION_NAME = "0.1.0-probe"
 LOADER_SHA256 = "49a3cb45735a23e596711ba3127e407cd34a0ce2ed09dbd4f1d1839006b96d0f"
+# SHA-256 of the `CN=VRustCraft Debug` signer certificate used by build_vr_apk.py
+# (override with the explicit `--signer-sha256 HEX` flag for APKs signed with another debug key).
+SIGNER_CERT_SHA256 = "683163fb51386d1fdbae68c94c4e475e204ddeba13583b5eb7b4d81dc60b464d"
+ALLOWED_ENTRIES = {
+    "AndroidManifest.xml",
+    "resources.arsc",
+    "lib/arm64-v8a/libvr_probe.so",
+    "lib/arm64-v8a/libopenxr_loader.so",
+}
+ALLOWED_META_INF = {
+    "META-INF/MANIFEST.MF",
+    "META-INF/VRUSTCRA.SF",
+    "META-INF/VRUSTCRA.RSA",
+}
 ALLOWED_SYSTEM_LIBS = {
     "libdl.so", "liblog.so", "libandroid.so", "libm.so", "libc.so", "libvulkan.so",
     "libEGL.so", "libGLESv2.so", "libGLESv3.so", "libjnigraphics.so", "libOpenSLES.so",
@@ -147,9 +162,18 @@ def find_readelf(sdk: Path):
 
 
 def main():
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: verify_apk.py APK")
-    apk = Path(sys.argv[1]).resolve()
+    parser = argparse.ArgumentParser(description="Static verification of a VRustCraft probe APK.")
+    parser.add_argument("apk", help="path to the APK")
+    parser.add_argument(
+        "--signer-sha256",
+        default=SIGNER_CERT_SHA256,
+        help="expected signer certificate SHA-256 (64 hex digits); defaults to the debug signer",
+    )
+    args = parser.parse_args()
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", args.signer_sha256):
+        raise SystemExit("--signer-sha256 must be exactly 64 hexadecimal digits")
+    expected_signer = args.signer_sha256.lower()
+    apk = Path(args.apk).resolve()
     if not apk.is_file():
         raise SystemExit(f"missing APK: {apk}")
     sdk = sdk_dir()
@@ -208,13 +232,46 @@ def main():
             None,
         )
 
-    check("Oculus VR category", "com.oculus.intent.category.VR" in xmltree)
+    intent_filters = list(activity.descendants("intent-filter")) if activity else []
+    vr_filters = [
+        intent_filter
+        for intent_filter in intent_filters
+        if {
+            "com.oculus.intent.category.VR",
+            "org.khronos.openxr.intent.category.IMMERSIVE_HMD",
+        }
+        <= {c.attr("name") for c in intent_filter.descendants("category")}
+        and any(
+            attr_is(action, "name", "android.intent.action.MAIN")
+            for action in intent_filter.descendants("action")
+        )
+    ]
+    categories = {
+        category.attr("name")
+        for intent_filter in intent_filters
+        for category in intent_filter.descendants("category")
+    }
+    check("Oculus VR category", "com.oculus.intent.category.VR" in categories)
     check(
         "OpenXR immersive HMD category",
-        "org.khronos.openxr.intent.category.IMMERSIVE_HMD" in xmltree,
+        "org.khronos.openxr.intent.category.IMMERSIVE_HMD" in categories,
     )
-    check("OpenXR permission", "org.khronos.openxr.permission.OPENXR" in xmltree)
-    check("OpenXR system permission", "org.khronos.openxr.permission.OPENXR_SYSTEM" in xmltree)
+    check(
+        "VR categories on MAIN intent-filter",
+        bool(vr_filters),
+    )
+    permissions = set()
+    if manifest is not None:
+        permissions = {
+            p.attr("name")
+            for p in manifest.descendants("uses-permission")
+            if p.attr("name")
+        }
+    check("OpenXR permission", "org.khronos.openxr.permission.OPENXR" in permissions)
+    check(
+        "OpenXR system permission",
+        "org.khronos.openxr.permission.OPENXR_SYSTEM" in permissions,
+    )
     headtracking = feature("android.hardware.vr.headtracking")
     check(
         "head tracking required",
@@ -247,8 +304,7 @@ def main():
     )
     check(
         "no app code (hasCode=false)",
-        attr_is(application, "hasCode", "false", "0101000c")
-        and "android:hasCode(0x0101000c)=false" in xmltree,
+        attr_is(application, "hasCode", "false", "0101000c"),
     )
     queries = next((n for n in manifest.descendants("queries")), None) if manifest else None
     authorities = set()
@@ -283,22 +339,39 @@ def main():
         for version in (2, 3)
     )
     check("APK Signature Scheme v2 or v3", has_scheme)
+    signer_line = f"signer #1 certificate sha-256 digest: {expected_signer}"
+    check(
+        "expected debug signer certificate",
+        any(line.strip() == signer_line for line in verify.stdout.lower().splitlines()),
+        f"expected {expected_signer}",
+    )
+    check("single signer", "Number of signers: 1" in verify.stdout)
 
     zipalign_result = run([zipalign, "-c", "-P", "16", "4", apk], check=False)
     check("zipalign 16 KiB page alignment", zipalign_result.returncode == 0)
 
     with zipfile.ZipFile(apk) as zf, tempfile.TemporaryDirectory(prefix="vrustcraft-verify-") as td:
         tmp = Path(td)
-        infos = {info.filename: info for info in zf.infolist()}
+        entries = zf.infolist()
+        entry_names = [info.filename for info in entries]
+        duplicates = sorted(
+            {name for name in entry_names if entry_names.count(name) > 1}
+        )
+        check("no duplicate ZIP entries", not duplicates, ", ".join(duplicates[:8]))
+        check("ZIP CRC integrity", zf.testzip() is None)
+        infos = {info.filename: info for info in entries}
         names = set(infos)
         check("pure native APK (no classes.dex)", "classes.dex" not in names)
         probe = f"lib/{ABI}/libvr_probe.so"
         loader = f"lib/{ABI}/libopenxr_loader.so"
         check("libvr_probe.so packaged", probe in names)
         check("Khronos OpenXR loader packaged", loader in names)
-        allowed_entries = {"AndroidManifest.xml", "resources.arsc", probe, loader}
+        missing_required = sorted(ALLOWED_ENTRIES - names)
+        check("required ZIP entries present", not missing_required, ", ".join(missing_required))
         unexpected = sorted(
-            n for n in names if n not in allowed_entries and not n.startswith("META-INF/")
+            n
+            for n in names
+            if n not in ALLOWED_ENTRIES and n not in ALLOWED_META_INF
         )
         check("ZIP entry allowlist", not unexpected, ", ".join(unexpected[:8]))
         stray_abis = [
@@ -308,9 +381,8 @@ def main():
         ]
         check("only arm64-v8a native libraries", not stray_abis, ", ".join(stray_abis[:4]))
         stored = all(
-            infos[name].compress_type == zipfile.ZIP_STORED
+            name in infos and infos[name].compress_type == zipfile.ZIP_STORED
             for name in (probe, loader)
-            if name in names
         )
         check("native libraries stored uncompressed (16 KiB page aligned)", stored)
         forbidden = [

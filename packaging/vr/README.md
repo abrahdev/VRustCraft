@@ -12,7 +12,7 @@ Prerequisites on the build machine:
   aarch64-linux-android`, `rustup component add rust-src`)
 - [`cargo-ndk`](https://github.com/bbqsrc/cargo-ndk)
 - Android SDK with platform `android-36`, build-tools `35.0.0`, NDK `28.2.13676358`
-- JDK 25 (`keytool` y runtime para `apksigner`), Python 3.10+
+- JDK 25 (runtime para `apksigner`), Python 3.10+
 
 ```sh
 export ANDROID_HOME="$HOME/Android/Sdk"
