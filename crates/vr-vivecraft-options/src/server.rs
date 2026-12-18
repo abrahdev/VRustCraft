@@ -1,19 +1,22 @@
-// SPDX-License-Identifier: LGPL-3.0-only
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //
-// Vivecraft reference: Copyright 2013 Mark Browning, StellaArtois and
-// contributors, LGPL-3.0-only; this file is a clean-room Rust rewrite.
+// Rust port/derivative of Vivecraft 1.17 VR settings.
+// Copyright (c) 2013 Pete Tabram, Mark Browning, StellaArtois and
+// contributors. Licensed under the GNU Lesser General Public License
+// v3.0 or later (see LICENSE and COPYING).
 //
-// Clean-room Rust reimplementation of Vivecraft's `VRSettings.ServerOverrides`
+// Rust port of Vivecraft's `VRSettings.ServerOverrides`
 // and the `SETTING_OVERRIDE` packet handling in `ClientPacketListener`.
 // Reference: https://github.com/jrbudda/Vivecraft_117 (commit b562f40),
-// LGPL-3.0-only.
+// LGPL-3.0-or-later.
 
 //! Server-enforced overrides for teleport limits and world scale.
 //!
-//! Servers send `name`/`value` string pairs; `worldScale` additionally
-//! accepts `worldScale.min` and `worldScale.max`. The five supported
-//! network names are `limitedTeleport`, `teleportLimitUp`,
-//! `teleportLimitDown`, `teleportLimitHoriz` and `worldScale`.
+//! Servers send `name`/`value` string pairs; the float options (`worldScale`
+//! and the three teleport limits) additionally accept `.min` and `.max`
+//! bounds. The five supported network names are `limitedTeleport`,
+//! `teleportLimitUp`, `teleportLimitDown`, `teleportLimitHoriz` and
+//! `worldScale`.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -45,8 +48,14 @@ const SUPPORTED_OPTIONS: [VrOption; 5] = [
 pub struct ServerOverrides {
     pub limited_teleport: Option<bool>,
     pub teleport_limit_up: Option<i32>,
+    pub teleport_limit_up_min: Option<f32>,
+    pub teleport_limit_up_max: Option<f32>,
     pub teleport_limit_down: Option<i32>,
+    pub teleport_limit_down_min: Option<f32>,
+    pub teleport_limit_down_max: Option<f32>,
     pub teleport_limit_horiz: Option<i32>,
+    pub teleport_limit_horiz_min: Option<f32>,
+    pub teleport_limit_horiz_max: Option<f32>,
     pub world_scale: Option<f32>,
     pub world_scale_min: Option<f32>,
     pub world_scale_max: Option<f32>,
@@ -106,25 +115,16 @@ impl ServerOverrides {
         };
 
         if let Some(sub_key) = sub_key {
-            if name == "worldScale" {
+            if let Some((min, max)) = self.float_bounds_mut(name) {
                 match sub_key {
-                    "min" => {
-                        let parsed = parse_f32(key, value)?;
-                        self.world_scale_min = Some(parsed);
-                    }
-                    "max" => {
-                        let parsed = parse_f32(key, value)?;
-                        self.world_scale_max = Some(parsed);
-                    }
+                    "min" => *min = Some(parse_f32(key, value)?),
+                    "max" => *max = Some(parse_f32(key, value)?),
                     _ => {}
                 }
                 return Ok(());
             }
-            if Self::has_setting_name(name) {
-                return match sub_key {
-                    "min" | "max" => Err(ServerOverrideError::NotFloatOption(name.to_owned())),
-                    _ => Ok(()),
-                };
+            if Self::has_setting_name(name) && matches!(sub_key, "min" | "max") {
+                return Err(ServerOverrideError::NotFloatOption(name.to_owned()));
             }
             return Ok(());
         }
@@ -156,22 +156,35 @@ impl ServerOverrides {
             .unwrap_or(settings.vr_limited_survival_teleport)
     }
 
-    /// Effective `teleportLimitUp` value.
+    /// Effective `teleportLimitUp` value, clamped to its optional min/max
+    /// as Java's `Setting.getValue()` casts the float bounds to `int`.
     pub fn teleport_up_limit(&self, settings: &VrSettings) -> i32 {
-        self.teleport_limit_up
-            .unwrap_or(settings.vr_teleport_up_limit)
+        clamp_int_override(
+            self.teleport_limit_up
+                .unwrap_or(settings.vr_teleport_up_limit),
+            self.teleport_limit_up_min,
+            self.teleport_limit_up_max,
+        )
     }
 
-    /// Effective `teleportLimitDown` value.
+    /// Effective `teleportLimitDown` value, clamped to its optional min/max.
     pub fn teleport_down_limit(&self, settings: &VrSettings) -> i32 {
-        self.teleport_limit_down
-            .unwrap_or(settings.vr_teleport_down_limit)
+        clamp_int_override(
+            self.teleport_limit_down
+                .unwrap_or(settings.vr_teleport_down_limit),
+            self.teleport_limit_down_min,
+            self.teleport_limit_down_max,
+        )
     }
 
-    /// Effective `teleportLimitHoriz` value.
+    /// Effective `teleportLimitHoriz` value, clamped to its optional min/max.
     pub fn teleport_horiz_limit(&self, settings: &VrSettings) -> i32 {
-        self.teleport_limit_horiz
-            .unwrap_or(settings.vr_teleport_horiz_limit)
+        clamp_int_override(
+            self.teleport_limit_horiz
+                .unwrap_or(settings.vr_teleport_horiz_limit),
+            self.teleport_limit_horiz_min,
+            self.teleport_limit_horiz_max,
+        )
     }
 
     /// Effective world scale, clamped to the server's optional min/max.
@@ -184,6 +197,25 @@ impl ServerOverrides {
         let max = self.world_scale_max.unwrap_or(f32::MAX);
         clamp_java(value, min, max)
     }
+
+    fn float_bounds_mut(&mut self, name: &str) -> Option<(&mut Option<f32>, &mut Option<f32>)> {
+        match name {
+            "teleportLimitUp" => Some((
+                &mut self.teleport_limit_up_min,
+                &mut self.teleport_limit_up_max,
+            )),
+            "teleportLimitDown" => Some((
+                &mut self.teleport_limit_down_min,
+                &mut self.teleport_limit_down_max,
+            )),
+            "teleportLimitHoriz" => Some((
+                &mut self.teleport_limit_horiz_min,
+                &mut self.teleport_limit_horiz_max,
+            )),
+            "worldScale" => Some((&mut self.world_scale_min, &mut self.world_scale_max)),
+            _ => None,
+        }
+    }
 }
 
 fn clamp_java(value: f32, min: f32, max: f32) -> f32 {
@@ -194,6 +226,26 @@ fn clamp_java(value: f32, min: f32, max: f32) -> f32 {
     } else {
         value
     }
+}
+
+fn clamp_java_i32(value: i32, min: i32, max: i32) -> i32 {
+    if value < min {
+        min
+    } else if value > max {
+        max
+    } else {
+        value
+    }
+}
+
+/// Java's `Setting.getValue()` clamps integer options with
+/// `(int)getValueMin()` / `(int)getValueMax()`, whose defaults are
+/// `(int)Float.MIN_VALUE` (0) and `(int)Float.MAX_VALUE` (`i32::MAX`).
+/// Rust's `f32 as i32` matches Java's truncating, saturating cast.
+fn clamp_int_override(value: i32, min: Option<f32>, max: Option<f32>) -> i32 {
+    let min = min.unwrap_or(f32::MIN_POSITIVE) as i32;
+    let max = max.unwrap_or(f32::MAX) as i32;
+    clamp_java_i32(value, min, max)
 }
 
 fn parse_i32(key: &str, value: &str) -> Result<i32, ServerOverrideError> {
@@ -282,6 +334,46 @@ mod tests {
     }
 
     #[test]
+    fn teleport_limit_overrides_clamp_with_int_casts_like_java() {
+        let mut overrides = ServerOverrides::default();
+        let settings = VrSettings::default();
+        overrides.apply_entry("teleportLimitUp", "-5").unwrap();
+        assert!(overrides.is_value_overridden(VrOption::TeleportUpLimit));
+        // Default bounds are (int)Float.MIN_VALUE == 0 and (int)Float.MAX_VALUE.
+        assert_eq!(overrides.teleport_up_limit(&settings), 0);
+
+        overrides.apply_entry("teleportLimitUp", "99").unwrap();
+        overrides.apply_entry("teleportLimitUp.max", "8.9").unwrap();
+        assert_eq!(overrides.teleport_up_limit(&settings), 8);
+        overrides.apply_entry("teleportLimitUp", "1").unwrap();
+        overrides.apply_entry("teleportLimitUp.min", "3.7").unwrap();
+        assert_eq!(overrides.teleport_up_limit(&settings), 3);
+
+        overrides.apply_entry("teleportLimitDown", "100").unwrap();
+        overrides
+            .apply_entry("teleportLimitDown.max", "12")
+            .unwrap();
+        assert_eq!(overrides.teleport_down_limit(&settings), 12);
+
+        overrides.apply_entry("teleportLimitHoriz", "-1").unwrap();
+        assert_eq!(overrides.teleport_horiz_limit(&settings), 0);
+
+        overrides.reset_all();
+        assert_eq!(overrides, ServerOverrides::default());
+    }
+
+    #[test]
+    fn teleport_limit_bounds_clamp_local_settings_without_value_override() {
+        let mut overrides = ServerOverrides::default();
+        let settings = VrSettings::default();
+        overrides
+            .apply_entry("teleportLimitHoriz.max", "5")
+            .unwrap();
+        assert!(!overrides.is_value_overridden(VrOption::TeleportHorizLimit));
+        assert_eq!(overrides.teleport_horiz_limit(&settings), 5);
+    }
+
+    #[test]
     fn unknown_keys_and_subkeys_are_ignored() {
         let mut overrides = ServerOverrides::default();
         overrides.apply_entry("notASetting", "1").unwrap();
@@ -306,6 +398,13 @@ mod tests {
             Err(ServerOverrideError::NotFloatOption(_))
         ));
         assert_eq!(overrides, ServerOverrides::default());
+        overrides.apply_entry("teleportLimitUp.min", "0").unwrap();
+        assert_eq!(overrides.teleport_limit_up_min, Some(0.0));
+        assert!(matches!(
+            overrides.apply_entry("teleportLimitUp.max", "NaN"),
+            Err(ServerOverrideError::InvalidValue { .. })
+        ));
+        assert_eq!(overrides.teleport_limit_up_max, None);
     }
 
     #[test]

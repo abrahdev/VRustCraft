@@ -1,11 +1,13 @@
-// SPDX-License-Identifier: LGPL-3.0-only
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //
-// Vivecraft reference: Copyright 2013 Mark Browning, StellaArtois and
-// contributors, LGPL-3.0-only; this file is a clean-room Rust rewrite.
+// Rust port/derivative of Vivecraft 1.17 VR settings.
+// Copyright (c) 2013 Pete Tabram, Mark Browning, StellaArtois and
+// contributors. Licensed under the GNU Lesser General Public License
+// v3.0 or later (see LICENSE and COPYING).
 //
-// Clean-room Rust reimplementation of `VRHotkeys.loadExternalCameraConfig`
+// Rust port of `VRHotkeys.loadExternalCameraConfig`
 // (`ExternalCamera.cfg`). Reference:
-// https://github.com/jrbudda/Vivecraft_117 (commit b562f40), LGPL-3.0-only.
+// https://github.com/jrbudda/Vivecraft_117 (commit b562f40), LGPL-3.0-or-later.
 
 //! `ExternalCamera.cfg`: fixed/moving camera offsets, rotation and FOV.
 
@@ -216,6 +218,20 @@ unknown=value
                 value: "inf".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn cfg_serializes_non_finite_values_with_java_spellings() {
+        let config = ExternalCameraConfig {
+            x: f32::INFINITY,
+            y: f32::NEG_INFINITY,
+            z: f32::NAN,
+            ..ExternalCameraConfig::default()
+        };
+        let text = config.to_cfg_string();
+        assert!(text.contains("x=Infinity\n"), "{text}");
+        assert!(text.contains("y=-Infinity\n"), "{text}");
+        assert!(text.contains("z=NaN\n"), "{text}");
     }
 
     #[test]

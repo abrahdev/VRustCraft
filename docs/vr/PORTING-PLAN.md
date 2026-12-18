@@ -9,21 +9,22 @@ Fuentes inspeccionadas en `/tmp/opencode`: `Vivecraft_117` (`jrbudda/Vivecraft_1
 
 | Proyecto | Licencia comprobada | Qué permite reutilizar |
 |---|---|---|
-| Vivecraft (`jrbudda/Vivecraft_117` y `VivecraftMod`) | `LICENSE.md` de 1.17: «Vivecraft itself is licenced under LGPLv3» (el Minecrift original era LGPL 3.0 o posterior); `LICENSE.md` actual: igual. Componentes de terceros (JNA LGPL2.1/Apache2, NightConfig LGPLv3, LWJGL BSD-3, OpenVR, etc.) tienen su propia licencia. El código/asset de Minecraft no se incluye ni queda licenciado por Vivecraft (EULA de Mojang). | Uso, estudio, modificación y redistribución bajo LGPLv3 (versión 3). Una traducción/copia de clases o shaders a Rust es obra derivada: el archivo derivado debe quedar **LGPL-3.0-only**, conservar avisos, incluir el texto LGPL y fuente, y cumplir las condiciones de obra combinada (permitir modificación y reenlazado). La reimplementación clean-room desde `docs/vr/VIVECRAFT-REFERENCE.md` no impone LGPL. |
+| Vivecraft (`jrbudda/Vivecraft_117` y `VivecraftMod`) | Cabeceras Java de 1.17 (`VRSettings.java`): «Licensed under the LGPL 3.0 or later (See LICENSE.md for details)»; el `LICENSE.md` de 1.17 atribuye el código Minecrift a Pete Tabram y Mark Browning 2013, declara LGPL 3.0 o posterior e incluye el texto LGPLv3; el `LICENSE.md` actual de `VivecraftMod` dice «Vivecraft itself is licenced under LGPLv3» (LGPLv3 = versión 3, coherente con «o posterior»). Componentes de terceros (JNA LGPL2.1/Apache2, NightConfig LGPLv3, LWJGL BSD-3, OpenVR, etc.) tienen su propia licencia. El código/asset de Minecraft no se incluye ni queda licenciado por Vivecraft (EULA de Mojang). | Uso, estudio, modificación y redistribución bajo LGPLv3 (versión 3 o posterior). Una traducción/copia de clases o shaders a Rust es obra derivada: el archivo derivado debe quedar **LGPL-3.0-or-later**, conservar avisos y copyright (Pete Tabram, Mark Browning, StellaArtois y colaboradores), incluir los textos LGPLv3 y GPLv3 (LGPLv3 incorpora GPLv3) y el fuente, y cumplir las condiciones de obra combinada (permitir modificación y reenlazado). La reimplementación independiente sin copiar código desde `docs/vr/VIVECRAFT-REFERENCE.md` no impone LGPL. |
 | QuestCraft (`QuestCraftPlusPlus/QuestCraft`) | **Sin archivo `LICENSE`** en el repositorio; el README dice que no contiene código fuente. Solo hay README e imágenes. | Nada: sin licencia no hay permiso de copia; únicamente se puede leer la documentación y tomar comportamiento. |
 | Pojlib (`QuestCraftPlusPlus/Pojlib`) | `LICENSE` = texto completo **LGPL-3.0**; README lo declara LGPLv3. Incluye componentes con otras licencias: LightThinWrapper (**PolyForm Shield**, source-available, con cláusula de retirada), OpenJDK GPLv2, LWJGL3 BSD-3, LWJGLX sin licencia conocida, pro-grade Apache-2.0, etc. | Solo las partes LGPLv3 podrían reutilizarse cumpliendo LGPLv3 (aviso, fuente, reenlazado). LightThinWrapper no es reutilizable (PolyForm Shield) y LWJGLX no tiene licencia clara. Su arquitectura Java/Android/JVM no encaja con nuestro cliente Rust. |
 | QCXR-XR-Wrapper (`QuestCraftPlusPlus/QCXR-XR-Wrapper`) | `LICENSE` = texto completo **LGPL-3.0**, pero el README muestra badge/texto **GPLv3**: contradicción. | No reutilizar sin aclaración legal; en la práctica solo comportamiento. Es Unity/Android y su licencia declarada en README entra en conflicto con el archivo LICENSE. |
 
 **Regla para VRustCraft.** Nuestro `LICENSE` es PolyForm Shield 1.0.0 + Starling Additional Terms. Combinar o derivar código LGPLv3
-exige revisión legal y, como mínimo, aislar esos archivos en un módulo/crate LGPL-3.0-only con aviso en
+exige revisión legal y, como mínimo, aislar esos archivos en un módulo/crate **LGPL-3.0-or-later** con aviso en
 `THIRD_PARTY_NOTICES.md`/`LICENSES/` y fuente disponible; no es compatible sin más con los términos actuales. Por eso el plan
-recomienda portar **comportamiento** (clean-room, sin aviso LGPLv3) y marcar «LGPLv3» solo si finalmente se traduce código fuente.
-En la tabla siguiente «Sí*» significa: aviso LGPL-3.0-only obligatorio si se copia/traduce el archivo; reimplementación
+recomienda portar **comportamiento** (reimplementación independiente sin copiar código, sin aviso LGPLv3) y marcar «LGPLv3» solo si finalmente se traduce código fuente.
+En la tabla siguiente «Sí*» significa: aviso LGPL-3.0-or-later obligatorio si se copia/traduce el archivo; reimplementación
 independiente = sin aviso.
 
-**Ya portado:** `crates/vr-vivecraft-options` (reimplementación Rust de los ajustes de Vivecraft 1.17) es un crate aislado
-**LGPL-3.0-only** con cabeceras SPDX, aviso en `THIRD_PARTY_NOTICES.md`, texto completo en `crates/vr-vivecraft-options/LICENSE`
-y fuente en `https://github.com/jrbudda/Vivecraft_117` (commit `b562f40`).
+**Ya portado:** `crates/vr-vivecraft-options` (derivado/portado en Rust de los ajustes de Vivecraft 1.17, no es reimplementación independiente; Copyright
+2013 Pete Tabram, Mark Browning, StellaArtois y colaboradores) es un crate aislado **LGPL-3.0-or-later** con cabeceras SPDX, aviso
+en `THIRD_PARTY_NOTICES.md`, textos completos en `crates/vr-vivecraft-options/LICENSE` (LGPLv3) y `COPYING` (GPLv3) y fuente en
+`https://github.com/jrbudda/Vivecraft_117` (commit `b562f40`), asumiendo aviso, fuente, licencia y relinkado.
 
 ## (b) Piezas de Vivecraft que merece la pena portar a Rust
 

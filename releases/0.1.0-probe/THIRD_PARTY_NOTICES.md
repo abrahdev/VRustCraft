@@ -678,42 +678,48 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## Atribución a Helio/indite (patrón OpenXR↔wgpu-hal)
+## Atribución a Helio/indite (puente OpenXR↔wgpu-hal)
 
-`crates/horizon-xr-gpu` es una implementación propia en Rust del puente OpenXR↔wgpu-hal: crea el
-`VkInstance` y el `VkDevice` a través de OpenXR (`XR_KHR_vulkan_enable2`), los adopta con
-`wgpu-hal`/wgpu 30.0.1 y envuelve las imágenes de la swapchain. El enfoque general (patrón de
-integración OpenXR con `wgpu-hal` y envoltura de imágenes) se documentó a partir de estos dos
-proyectos de referencia:
+El puente OpenXR↔wgpu-hal de `crates/horizon-xr-gpu` (crear el `VkInstance` y el `VkDevice` a
+través de OpenXR con `XR_KHR_vulkan_enable2`, adoptarlos con `wgpu-hal`/wgpu 30.0.1 y envolver las
+imágenes de la swapchain) está adaptado del puente XR de **Helio**, que a su vez es un portado del
+`context.rs` de **indite**:
 
 - **Helio** — <https://github.com/Far-Beyond-Pulsar/Helio>, Copyright (c) 2026 Tristan Poland
-  (Trident_For_U), licencia **MIT** (<https://github.com/Far-Beyond-Pulsar/Helio/blob/main/LICENSE>).
+  (Trident_For_U), licencia **MIT** (texto completo en `LICENSES/MIT-Helio.txt`).
 - **indite** — <https://github.com/celphase/indite>, Copyright (c) 2025 CELPHASE, doble licencia
-  **Apache-2.0 OR MIT** (`LICENSE-APACHE` y `LICENSE-MIT` en el repositorio).
+  **Apache-2.0 OR MIT** (textos completos en `LICENSES/MIT-indite.txt` y
+  `LICENSES/Apache-2.0-indite.txt`).
 
-No se ha copiado ni vendorizado código fuente de Helio ni de indite en este repositorio; se
-consultaron como referencia y la implementación de `crates/horizon-xr-gpu` es propia. Cualquier
-porción que en el futuro se derive de ellos quedará disponible bajo MIT/Apache-2.0 con sus avisos de
-copyright, y se registrará en `LICENSES/IMPORTS` si aplica.
+Las adaptaciones a wgpu 30.0.1 y al renderer de Starling son propias de VRustCraft; el código y la
+estructura derivados de Helio/indite se distribuyen bajo los términos MIT (Helio/indite) y
+Apache-2.0 (indite), conservando estos avisos de copyright, y se registran en
+`LICENSES/IMPORTS`.
 
 ## LGPLv3 (Vivecraft)
 
-`crates/vr-vivecraft-options` es un portado a Rust de los ajustes de VR de
+`crates/vr-vivecraft-options` es un derivado/portado en Rust (no es reimplementación
+independiente) de los ajustes de VR de
 [Vivecraft](https://github.com/Vivecraft/VivecraftMod) /
 [jrbudda/Vivecraft_117](https://github.com/jrbudda/Vivecraft_117) (commit
 `b562f40c326c933b2a01a8268890332c4c43b3b4`), incluidos `VRSettings` (116 campos), `VrOptions`
 (86 opciones), perfiles `optionsviveprofiles.txt`, overrides de servidor, cámara externa y estilos
-de teletransporte.
+de teletransporte. El crate no vendoriza fuentes Java; publica su propio código fuente Rust.
 
-- Copyright (c) 2013 Mark Browning, StellaArtois y colaboradores de Vivecraft.
-- Licencia: **LGPL-3.0-only** (GNU Lesser General Public License, versión 3). Texto completo en
-  `crates/vr-vivecraft-options/LICENSE` y en `docs/vr/references/vivecraft/LICENSE.md`.
+- Copyright (c) 2013 Pete Tabram, Mark Browning, StellaArtois y colaboradores de
+  Vivecraft/Minecrift. El `LICENSE.md` original de Vivecraft 1.17 atribuye el código Minecrift a
+  Pete Tabram y Mark Browning 2013 y declara LGPL 3.0 o posterior; las cabeceras Java dicen
+  «Licensed under the LGPL 3.0 or later».
+- Licencia: **LGPL-3.0-or-later** (GNU Lesser General Public License, versión 3 o posterior).
+  Textos planos incluidos en este release: `LICENSE-LGPL-3.0.txt` (LGPLv3) y
+  `LICENSE-GPL-3.0.txt` (GNU GPLv3, incorporado por LGPLv3).
 - Código fuente: `crates/vr-vivecraft-options` en este repositorio; referencia original en
   <https://github.com/jrbudda/Vivecraft_117> (commit `b562f40`).
 - El crate es un módulo aislado con cabeceras SPDX propias y se distribuye como obra separada; el
   resto de VRustCraft sigue bajo PolyForm Shield 1.0.0 + Starling Additional Terms. Las
-  modificaciones de ese crate deben publicarse bajo LGPL-3.0-only y permitir su recompilación y
-  reenlazado con el resto del proyecto.
+  modificaciones de ese crate deben publicarse bajo LGPL-3.0-or-later, conservar estos avisos e
+  incluir el código fuente correspondiente y permitir su recompilación y reenlazado con el resto
+  del proyecto.
 
 `docs/vr/VIVECRAFT-REFERENCE.md` es una especificación de comportamiento elaborada a partir de
 documentación pública; el resto de `docs/vr/` no contiene código derivado de Vivecraft.

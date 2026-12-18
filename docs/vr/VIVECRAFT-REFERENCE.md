@@ -126,7 +126,7 @@
 
 ## 11. Licencia y alcance clean-room
 
-- **Licencia de Vivecraft:** LGPL-3.0 (Modrinth: LGPL-3.0-only; `LICENSE.md`: «Vivecraft itself is licensed under LGPLv3»; Minecrift original: LGPL 3.0 o posterior). [13][14]
+- **Licencia de Vivecraft:** el `LICENSE.md` de 1.17 atribuye el código Minecrift/Vivecraft a Pete Tabram y Mark Browning 2013 bajo **LGPL 3.0 or later**, confirmado por las cabeceras Java (`VRSettings.java`: «Licensed under the LGPL 3.0 or later»); el `LICENSE.md` de 26.3 dice «Vivecraft itself is licenced under LGPLv3» y Modrinth lo lista como LGPL-3.0-only; `crates/vr-vivecraft-options` usa el más permisivo de las fuentes portadas (LGPL-3.0-or-later). [13][14]
 - **Minecraft no se incluye:** el código de Minecraft es de Mojang y está sujeto a su EULA; la licencia de Vivecraft no concede derechos sobre él. Otros componentes (JNA, LWJGL, NightConfig, etc.) tienen sus propias licencias. [13]
 - **Uso de este informe:** es una especificación de comportamiento para diseño independiente. No contiene código, nombres de clases, firmas, estructuras de datos ni detalles de implementación de Vivecraft; cualquier implementación debe escribir su propio código a partir de estas reglas y de la especificación vanilla de Minecraft.
 

@@ -1,11 +1,13 @@
-// SPDX-License-Identifier: LGPL-3.0-only
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //
-// Vivecraft reference: Copyright 2013 Mark Browning, StellaArtois and
-// contributors, LGPL-3.0-only; this file is a clean-room Rust rewrite.
+// Rust port/derivative of Vivecraft 1.17 VR settings.
+// Copyright (c) 2013 Pete Tabram, Mark Browning, StellaArtois and
+// contributors. Licensed under the GNU Lesser General Public License
+// v3.0 or later (see LICENSE and COPYING).
 //
-// Clean-room Rust reimplementation of Vivecraft's `VRSettings.VrOptions`
+// Rust port of Vivecraft's `VRSettings.VrOptions`
 // metadata, slider conversions and key-color cycling. Reference:
-// https://github.com/jrbudda/Vivecraft_117 (commit b562f40), LGPL-3.0-only.
+// https://github.com/jrbudda/Vivecraft_117 (commit b562f40), LGPL-3.0-or-later.
 
 //! The `VrOptions` enum: option names, UI metadata, slider ranges and the
 //! special world-scale / rotation-increment conversions.

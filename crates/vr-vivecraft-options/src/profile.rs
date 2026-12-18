@@ -1,11 +1,13 @@
-// SPDX-License-Identifier: LGPL-3.0-only
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //
-// Vivecraft reference: Copyright 2013 Mark Browning, StellaArtois and
-// contributors, LGPL-3.0-only; this file is a clean-room Rust rewrite.
+// Rust port/derivative of Vivecraft 1.17 VR settings.
+// Copyright (c) 2013 Pete Tabram, Mark Browning, StellaArtois and
+// contributors. Licensed under the GNU Lesser General Public License
+// v3.0 or later (see LICENSE and COPYING).
 //
-// Clean-room Rust reimplementation of Vivecraft's `optionsviveprofiles.txt`
+// Rust port of Vivecraft's `optionsviveprofiles.txt`
 // profile store (`org.vivecraft.settings.profile.ProfileManager`). Reference:
-// https://github.com/jrbudda/Vivecraft_117 (commit b562f40), LGPL-3.0-only.
+// https://github.com/jrbudda/Vivecraft_117 (commit b562f40), LGPL-3.0-or-later.
 
 //! The JSON profile store (`optionsviveprofiles.txt`).
 //!
@@ -113,7 +115,9 @@ impl ProfileStore {
 
     /// Lenient loader matching `ProfileManager.load()`: invalid JSON yields
     /// a fresh default store; missing `Profiles`/`Default` entries are
-    /// created. If the selected profile does not exist it falls back to
+    /// created. A selected profile name that is absent from `Profiles` (or
+    /// empty) is kept as the current profile name, exactly like Java;
+    /// lookups for it return an empty map instead of falling back to
     /// `Default`.
     pub fn parse_lenient(json: &str) -> Self {
         let Ok(Value::Object(root)) = serde_json::from_str::<Value>(json) else {
@@ -143,16 +147,12 @@ impl ProfileStore {
             }
         }
 
-        let mut selected = root
+        let selected = root
             .get("selectedProfile")
             .and_then(Value::as_str)
-            .filter(|name| !name.is_empty())
             .unwrap_or(DEFAULT_PROFILE)
             .to_owned();
         profiles.entry(DEFAULT_PROFILE.to_owned()).or_default();
-        if !profiles.contains_key(&selected) {
-            selected = DEFAULT_PROFILE.to_owned();
-        }
 
         Self {
             selected_profile: selected,
@@ -352,14 +352,18 @@ impl ProfileStore {
     }
 
     /// Load the default controller bindings into the selected profile's
-    /// `Controller` set (`ProfileManager.loadControllerDefaults`).
+    /// `Controller` set (`ProfileManager.loadControllerDefaults`). No-op when
+    /// the selected profile does not exist (`getCurrentProfile() == null`).
     pub fn load_controller_defaults(&mut self) {
+        let profile = self.selected_profile.clone();
+        if !self.profile_exists(&profile) {
+            return;
+        }
         let mut entries = BTreeMap::new();
         for binding in DEFAULT_BINDINGS {
             let (key, value) = split_key_value(binding);
             entries.insert(key.to_owned(), value.to_owned());
         }
-        let profile = self.selected_profile.clone();
         self.set_profile_set(&profile, PROFILE_SET_CONTROLLER, entries);
     }
 }
@@ -514,10 +518,16 @@ mod tests {
         let store = ProfileStore::parse_lenient(
             r#"{"selectedProfile":"Missing","Profiles":{"Seated":{"Vr":{"seated":"true"},"Mc":{}}}}"#,
         );
-        assert_eq!(store.current_profile_name(), "Default");
+        assert_eq!(store.current_profile_name(), "Missing");
         assert!(store.profile_exists("Default"));
         assert!(store.profile_exists("Seated"));
+        assert!(store.get_vr_map("Missing").is_empty());
         assert_eq!(store.get_vr_map("Seated").get("seated").unwrap(), "true");
+
+        let store = ProfileStore::parse_lenient(r#"{"selectedProfile":"","Profiles":{}}"#);
+        assert_eq!(store.current_profile_name(), "");
+        assert!(store.profile_exists("Default"));
+        assert!(store.get_vr_map("").is_empty());
 
         let store = ProfileStore::parse_lenient(
             r#"{"Profiles":{"Default":{"Vr":{"worldScale":2.5,"seated":true}}}}"#,
@@ -550,6 +560,25 @@ mod tests {
         let controller = store.get_profile_set("Default", PROFILE_SET_CONTROLLER);
         assert_eq!(controller.len(), 26);
         assert_eq!(controller.get("key.attack").unwrap(), "a:4:-:Z ");
+        assert_eq!(store.profile_list().len(), 1);
+    }
+
+    #[test]
+    fn controller_defaults_are_noop_when_selected_profile_is_missing() {
+        let mut store =
+            ProfileStore::parse_lenient(r#"{"selectedProfile":"Missing","Profiles":{}}"#);
+        store.load_controller_defaults();
+        assert!(!store.profile_exists("Missing"));
+        assert!(
+            store
+                .get_profile_set("Missing", PROFILE_SET_CONTROLLER)
+                .is_empty()
+        );
+        assert_eq!(store.profile_list().len(), 1);
+
+        let mut store = ProfileStore::parse_lenient(r#"{"selectedProfile":"","Profiles":{}}"#);
+        store.load_controller_defaults();
+        assert!(!store.profile_exists(""));
         assert_eq!(store.profile_list().len(), 1);
     }
 

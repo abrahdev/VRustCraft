@@ -1,11 +1,13 @@
-// SPDX-License-Identifier: LGPL-3.0-only
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //
-// Vivecraft reference: Copyright 2013 Mark Browning, StellaArtois and
-// contributors, LGPL-3.0-only; this file is a clean-room Rust rewrite.
+// Rust port/derivative of Vivecraft 1.17 VR settings.
+// Copyright (c) 2013 Pete Tabram, Mark Browning, StellaArtois and
+// contributors. Licensed under the GNU Lesser General Public License
+// v3.0 or later (see LICENSE and COPYING).
 //
-// Clean-room Rust reimplementation of the small value types used by
+// Rust port of the small value types used by
 // Vivecraft's VR settings (Vector3, Quaternion, java.awt.Color). Reference:
-// https://github.com/jrbudda/Vivecraft_117 (commit b562f40), LGPL-3.0-only.
+// https://github.com/jrbudda/Vivecraft_117 (commit b562f40), LGPL-3.0-or-later.
 
 //! Small configuration value types: 3D vectors, quaternions and RGB colors.
 
@@ -238,18 +240,32 @@ fn parse_component(part: &str) -> Result<f32, String> {
 }
 
 /// Format a float the way Java's `Float.toString`/`Double.toString` does for
-/// ordinary config values: whole finite values keep a trailing `.0`.
+/// ordinary config values: whole finite values keep a trailing `.0` and
+/// non-finite values use Java's `NaN`, `Infinity` and `-Infinity` spellings.
 pub fn format_float(value: f32) -> String {
-    if value.is_finite() && value == value.trunc() && value.abs() < 10_000_000.0 {
+    if value.is_nan() {
+        "NaN".to_owned()
+    } else if value == f32::INFINITY {
+        "Infinity".to_owned()
+    } else if value == f32::NEG_INFINITY {
+        "-Infinity".to_owned()
+    } else if value == value.trunc() && value.abs() < 10_000_000.0 {
         format!("{value:.1}")
     } else {
         format!("{value:?}")
     }
 }
 
-/// Format a double with the same whole-value rule as [`format_float`].
+/// Format a double with the same whole-value and non-finite rules as
+/// [`format_float`].
 pub fn format_double(value: f64) -> String {
-    if value.is_finite() && value == value.trunc() && value.abs() < 10_000_000.0 {
+    if value.is_nan() {
+        "NaN".to_owned()
+    } else if value == f64::INFINITY {
+        "Infinity".to_owned()
+    } else if value == f64::NEG_INFINITY {
+        "-Infinity".to_owned()
+    } else if value == value.trunc() && value.abs() < 10_000_000.0 {
         format!("{value:.1}")
     } else {
         format!("{value:?}")
@@ -324,5 +340,15 @@ mod tests {
         assert_eq!(format_float(0.25), "0.25");
         assert_eq!(format_float(-2.0), "-2.0");
         assert_eq!(format_double(0.1), "0.1");
+    }
+
+    #[test]
+    fn float_formatting_uses_java_non_finite_names() {
+        assert_eq!(format_float(f32::NAN), "NaN");
+        assert_eq!(format_float(f32::INFINITY), "Infinity");
+        assert_eq!(format_float(f32::NEG_INFINITY), "-Infinity");
+        assert_eq!(format_double(f64::NAN), "NaN");
+        assert_eq!(format_double(f64::INFINITY), "Infinity");
+        assert_eq!(format_double(f64::NEG_INFINITY), "-Infinity");
     }
 }

@@ -1,12 +1,14 @@
-// SPDX-License-Identifier: LGPL-3.0-only
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //
-// Vivecraft reference: Copyright 2013 Mark Browning, StellaArtois and
-// contributors, LGPL-3.0-only; this file is a clean-room Rust rewrite.
+// Rust port/derivative of Vivecraft 1.17 VR settings.
+// Copyright (c) 2013 Pete Tabram, Mark Browning, StellaArtois and
+// contributors. Licensed under the GNU Lesser General Public License
+// v3.0 or later (see LICENSE and COPYING).
 //
-// Clean-room Rust reimplementation of the Vivecraft settings `key:value`
+// Rust port of the Vivecraft settings `key:value`
 // reader/writer (`VRSettings.loadOptions`/`saveOptions` and `ProfileReader`/
 // `ProfileWriter`). Reference: https://github.com/jrbudda/Vivecraft_117
-// (commit b562f40), LGPL-3.0-only.
+// (commit b562f40), LGPL-3.0-or-later.
 
 //! The `key:value` configuration format used inside VR profiles.
 //!
@@ -141,6 +143,22 @@ fn parse_legacy_enum<T: ViveEnum>(
     parse_enum(value)
 }
 
+/// Parse an exact Java `fieldConfigMap` array key (`PREFIX_0`..`PREFIX_(len-1)`).
+/// Non-canonical suffixes (`_01`, `_+1`) and out-of-range indices are not
+/// config fields and must be treated as unknown keys, matching Java's
+/// `fieldConfigMap.get(name) == null` check.
+fn canonical_array_index(key: &str, prefix: &str, len: usize) -> Option<usize> {
+    let suffix = key.strip_prefix(prefix)?;
+    if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if suffix.len() > 1 && suffix.starts_with('0') {
+        return None;
+    }
+    let index = suffix.parse::<usize>().ok()?;
+    (index < len).then_some(index)
+}
+
 impl VrSettings {
     /// Apply every known pair from a VR profile set map.
     ///
@@ -250,7 +268,12 @@ impl VrSettings {
                 "realisticSwimEnabled" => set!(key, value, self.realistic_swim_enabled, parse_bool),
                 "realisticRowEnabled" => set!(key, value, self.realistic_row_enabled, parse_bool),
                 "backpackSwitching" => set!(key, value, self.backpack_switching, parse_bool),
-                "physicalGuiEnabled" => set!(key, value, self.physical_gui_enabled, parse_bool),
+                // VrOptions.PHYSICAL_GUI.loadOption always returns false,
+                // ignoring the stored value.
+                "physicalGuiEnabled" => {
+                    self.physical_gui_enabled = false;
+                    report.applied(key);
+                }
                 "walkMultiplier" => set!(key, value, self.walk_multiplier, parse_f32),
                 "allowCrawling" => set!(key, value, self.allow_crawling, parse_bool),
                 "bcbOn" => set!(key, value, self.vr_show_blue_circle_buddy, parse_bool),
@@ -395,45 +418,27 @@ impl VrSettings {
                 "hideGUI" => set!(key, value, self.hide_gui, parse_bool),
                 "monoFOV" => set!(key, value, self.mono_fov, parse_f32),
                 _ if key.starts_with("QUICKCOMMAND_") => {
-                    let suffix = &key["QUICKCOMMAND_".len()..];
-                    match suffix.parse::<usize>() {
-                        Ok(index) if index < QUICK_COMMANDS_LEN => {
-                            set!(key, value, self.vr_quick_commands[index], parse_string)
-                        }
-                        Ok(index) => report.error(
-                            key,
-                            value,
-                            format!("array index {index} out of range 0..{QUICK_COMMANDS_LEN}"),
-                        ),
-                        Err(_) => report.unknown.push(key.to_owned()),
+                    if let Some(index) =
+                        canonical_array_index(key, "QUICKCOMMAND_", QUICK_COMMANDS_LEN)
+                    {
+                        set!(key, value, self.vr_quick_commands[index], parse_string)
+                    } else {
+                        report.unknown.push(key.to_owned());
                     }
                 }
                 _ if key.starts_with("RADIAL_") => {
-                    let suffix = &key["RADIAL_".len()..];
-                    match suffix.parse::<usize>() {
-                        Ok(index) if index < RADIAL_ITEMS_LEN => {
-                            set!(key, value, self.vr_radial_items[index], parse_string)
-                        }
-                        Ok(index) => report.error(
-                            key,
-                            value,
-                            format!("array index {index} out of range 0..{RADIAL_ITEMS_LEN}"),
-                        ),
-                        Err(_) => report.unknown.push(key.to_owned()),
+                    if let Some(index) = canonical_array_index(key, "RADIAL_", RADIAL_ITEMS_LEN) {
+                        set!(key, value, self.vr_radial_items[index], parse_string)
+                    } else {
+                        report.unknown.push(key.to_owned());
                     }
                 }
                 _ if key.starts_with("RADIALALT_") => {
-                    let suffix = &key["RADIALALT_".len()..];
-                    match suffix.parse::<usize>() {
-                        Ok(index) if index < RADIAL_ITEMS_LEN => {
-                            set!(key, value, self.vr_radial_items_alt[index], parse_string)
-                        }
-                        Ok(index) => report.error(
-                            key,
-                            value,
-                            format!("array index {index} out of range 0..{RADIAL_ITEMS_LEN}"),
-                        ),
-                        Err(_) => report.unknown.push(key.to_owned()),
+                    if let Some(index) = canonical_array_index(key, "RADIALALT_", RADIAL_ITEMS_LEN)
+                    {
+                        set!(key, value, self.vr_radial_items_alt[index], parse_string)
+                    } else {
+                        report.unknown.push(key.to_owned());
                     }
                 }
                 _ => report.unknown.push(key.to_owned()),
@@ -735,8 +740,12 @@ impl VrSettings {
     }
 
     /// Deserialize the struct from serde JSON (missing fields use defaults).
+    /// `physicalGuiEnabled` is forced to `false`, matching
+    /// `VrOptions.PHYSICAL_GUI.loadOption`.
     pub fn from_json_str(json: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(json)
+        let mut settings: Self = serde_json::from_str(json)?;
+        settings.physical_gui_enabled = false;
+        Ok(settings)
     }
 }
 
@@ -892,12 +901,66 @@ mod tests {
     }
 
     #[test]
-    fn out_of_range_array_index_is_reported() {
+    fn noncanonical_and_out_of_range_array_keys_are_unknown() {
         let mut pairs = BTreeMap::new();
-        pairs.insert("QUICKCOMMAND_12".to_owned(), "nope".to_owned());
-        pairs.insert("RADIAL_8".to_owned(), "nope".to_owned());
-        let (_, report) = VrSettings::from_config_pairs(&pairs);
-        assert_eq!(report.errors.len(), 2);
+        for key in [
+            "QUICKCOMMAND_01",
+            "QUICKCOMMAND_+1",
+            "QUICKCOMMAND_12",
+            "RADIAL_00",
+            "RADIAL_+2",
+            "RADIAL_8",
+            "RADIALALT_01",
+            "RADIALALT_8",
+        ] {
+            pairs.insert(key.to_owned(), "nope".to_owned());
+        }
+        let (settings, report) = VrSettings::from_config_pairs(&pairs);
+        assert!(report.applied.is_empty(), "applied: {:?}", report.applied);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        assert_eq!(report.unknown.len(), pairs.len());
+        assert_eq!(settings, VrSettings::default());
+    }
+
+    #[test]
+    fn physical_gui_loader_always_forces_false_and_reports_applied() {
+        let pairs = BTreeMap::from([("physicalGuiEnabled".to_owned(), "true".to_owned())]);
+        let (settings, report) = VrSettings::from_config_pairs(&pairs);
+        assert!(!settings.physical_gui_enabled);
+        assert_eq!(report.applied, vec!["physicalGuiEnabled".to_owned()]);
+        assert!(report.unknown.is_empty());
+        assert!(report.errors.is_empty());
+
+        let mut settings = VrSettings::default();
+        settings.physical_gui_enabled = true;
+        let report = settings.apply_config_pairs(&BTreeMap::from([(
+            "physicalGuiEnabled".to_owned(),
+            "not-a-bool".to_owned(),
+        )]));
+        assert!(!settings.physical_gui_enabled);
+        assert_eq!(report.applied, vec!["physicalGuiEnabled".to_owned()]);
+        assert!(report.unknown.is_empty());
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn from_json_str_forces_physical_gui_false() {
+        let settings = VrSettings::from_json_str(r#"{"physicalGuiEnabled":true}"#).unwrap();
+        assert!(!settings.physical_gui_enabled);
+        let settings = VrSettings::from_json_str(r#"{"physicalGuiEnabled":false}"#).unwrap();
+        assert!(!settings.physical_gui_enabled);
+    }
+
+    #[test]
+    fn non_finite_values_serialize_with_java_spellings() {
+        let mut settings = VrSettings::default();
+        settings.world_scale = f32::INFINITY;
+        settings.hud_scale = f32::NEG_INFINITY;
+        settings.head_to_hmd_length = f64::NAN;
+        let pairs = settings.to_config_pairs();
+        assert_eq!(pairs.get("worldScale").unwrap(), "Infinity");
+        assert_eq!(pairs.get("headHudScale").unwrap(), "-Infinity");
+        assert_eq!(pairs.get("headToHmdLength").unwrap(), "NaN");
     }
 
     #[test]

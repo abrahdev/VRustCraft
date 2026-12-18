@@ -2,10 +2,10 @@
 name = "vr-vivecraft-options"
 version = "0.1.0"
 edition.workspace = true
-license = "LGPL-3.0-only"
+license = "LGPL-3.0-or-later"
 rust-version.workspace = true
 publish = false
-description = "Pure-Rust schema, parsing, serialization and validation for Vivecraft VR settings (clean-room reimplementation)"
+description = "Rust port of Vivecraft 1.17 VR settings: schema, parsing, serialization, validation and profiles (LGPL-3.0-or-later derivative)"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

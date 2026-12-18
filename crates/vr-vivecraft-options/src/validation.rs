@@ -1,12 +1,14 @@
-// SPDX-License-Identifier: LGPL-3.0-only
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //
-// Vivecraft reference: Copyright 2013 Mark Browning, StellaArtois and
-// contributors, LGPL-3.0-only; this file is a clean-room Rust rewrite.
+// Rust port/derivative of Vivecraft 1.17 VR settings.
+// Copyright (c) 2013 Pete Tabram, Mark Browning, StellaArtois and
+// contributors. Licensed under the GNU Lesser General Public License
+// v3.0 or later (see LICENSE and COPYING).
 //
-// Clean-room Rust reimplementation of the value ranges and load-time
+// Rust port of the value ranges and load-time
 // normalization implied by Vivecraft's `VrOptions`, `VRSettings` and
 // `Minecraft` patches. Reference: https://github.com/jrbudda/Vivecraft_117
-// (commit b562f40), LGPL-3.0-only.
+// (commit b562f40), LGPL-3.0-or-later.
 
 //! Validation and sanitization of loaded VR settings.
 //!
@@ -418,13 +420,14 @@ impl VrSettings {
             0.82,
             &mut changes,
         );
-        // PHYSICAL_GUI's loader always returns false: the feature is disabled.
+        // VrOptions.PHYSICAL_GUI.loadOption always returns false: the feature
+        // is disabled (the codec already enforces this on load).
         if self.physical_gui_enabled {
             changes.push(SanitizeChange::new(
                 "physicalGuiEnabled",
                 "true",
                 "false",
-                "physical GUIs are force-disabled by the loader",
+                "physical GUIs are force-disabled by VrOptions.PHYSICAL_GUI.loadOption",
             ));
             self.physical_gui_enabled = false;
         }

@@ -6,16 +6,19 @@ it only uses `serde`, `serde_json` and `thiserror`.
 
 ## Licence and provenance
 
-This crate is a **clean-room Rust reimplementation** of the schema, defaults,
-ranges and conversions observed in Vivecraft for Minecraft 1.17. No Java source
-code is copied; the configuration keys, defaults, slider tables and profile
-format are re-expressed in Rust.
+This crate is a **Rust port/derivative of Vivecraft 1.17's VR settings**
+(schema, keys, defaults, ranges, profile format and behaviour). The Rust
+source files live in this crate; no Java source files are vendored here.
 
-Vivecraft itself is Copyright 2013 Mark Browning, StellaArtois and contributors
-and is licensed under the GNU Lesser General Public License v3.0. This
-crate is distributed under **LGPL-3.0-only** and every source file carries
-an SPDX header and the reference below. The full LGPLv3 text is in
-[`LICENSE`](LICENSE), and the attribution notice is in `THIRD_PARTY_NOTICES.md`.
+Vivecraft/Minecrift is Copyright 2013 Pete Tabram, Mark Browning, StellaArtois
+and contributors. The Vivecraft 1.17 Java headers state "Licensed under the
+LGPL 3.0 or later (See LICENSE.md for details)" and its `LICENSE.md` includes
+the LGPLv3 text. This crate is distributed under **LGPL-3.0-or-later**; every
+source file carries an SPDX header and the reference below, and the crate
+assumes the LGPL obligations (notice, corresponding source, licence texts and
+relinking). The full LGPLv3 text is in [`LICENSE`](LICENSE); the GPLv3 text it
+incorporates is in [`COPYING`](COPYING). The attribution notice is in
+[THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md).
 
 Reference source: [jrbudda/Vivecraft_117](https://github.com/jrbudda/Vivecraft_117)
 at commit `b562f40c326c933b2a01a8268890332c4c43b3b4` (`src/VR/org/vivecraft/`).
@@ -24,16 +27,16 @@ at commit `b562f40c326c933b2a01a8268890332c4c43b3b4` (`src/VR/org/vivecraft/`).
 
 | Vivecraft source | Rust module | Coverage |
 | --- | --- | --- |
-| `settings/VRSettings.java` | `settings`, `options`, `codec` | All 116 persisted `@SettingField` fields with equivalent defaults; all 86 `VrOptions`; split-key `key:value` map; legacy numeric enum codes |
+| `settings/VRSettings.java` | `settings`, `options`, `codec` | All 116 persisted `@SettingField` fields with equivalent defaults; all 86 `VrOptions` (including `PHYSICAL_GUI.loadOption` forcing `false`); split-key `key:value` map; legacy numeric enum codes |
 | `settings/OptionEnum.java` | `enums` | Language keys, next/previous cycling, config names and legacy conversions |
 | `PhysicalKeyboard.java` | `enums` | `KeyboardTheme` (10 themes) and keyboard character rows |
 | `settings/profile/ProfileManager.java`, `ProfileReader/Writer.java` | `profile` | `optionsviveprofiles.txt` JSON store (`selectedProfile`, `Profiles.<name>.<set>`), profile CRUD, legacy lines, default controller bindings |
-| `settings/VRSettings.ServerOverrides` + `ClientPacketListener` patch | `server` | `SETTING_OVERRIDE` names, values and `worldScale.min`/`max` bounds |
+| `settings/VRSettings.ServerOverrides` + `ClientPacketListener` patch | `server` | `SETTING_OVERRIDE` names, values and float-option `.min`/`.max` bounds (including the teleport limits) |
 | `settings/VRHotkeys.java` | `external_camera` | `ExternalCamera.cfg` parsing and application to fixed/moving camera settings |
 | `gameplay/VRMovementStyle.java` | `movement_style` | `Arc`, `Minimal`, `Beam`, `Tunnel`, `Grapple` teleport presets |
 | `settings/AutoCalibration.java` | `settings` | Default 1.52 m player height and manual calibration sentinel `-1` |
 | `utils/math/Quaternion.java`, `Vector3.java`, `Angle.java` | `math` | CSV codecs, Euler orders, quaternion products and normalization helpers |
-| `patches/VR/net/minecraft/client/Minecraft.java.patch` | `validation` | Provider fallback promotion, `PHYSICAL_GUI` forced off, smooth tick count minimum |
+| `patches/VR/net/minecraft/client/Minecraft.java.patch` | `validation` | Provider fallback promotion, smooth tick count minimum |
 
 Non-persisted runtime caches in `VRSettings` (`storeDebugAim`,
 `reverseShootingEye`, `worldRotationCached`, `shouldRenderSelf`,
@@ -217,7 +220,10 @@ Special behaviours preserved:
   (black, red, yellow, green, cyan, blue, magenta) via
   `KEY_COLOR_PRESETS` / `next_key_color`.
 - `MIRROR_DISPLAY` button cycling skips `MIXED_REALITY`.
-- `PHYSICAL_GUI` is forced to `false` by its Java loader hook.
+- `PHYSICAL_GUI` is forced to `false` by `VrOptions.PHYSICAL_GUI.loadOption`,
+  which ignores the stored value; the codec applies this on load (not
+  `Minecraft.java.patch`, which is only responsible for the other validation
+  rules).
 
 ### Enumerations
 
@@ -250,9 +256,10 @@ numeric converters for the enums that had `convertOption` in Java:
 - JSON fields `selectedProfile` and `Profiles`, each profile containing sets
   such as `Vr`, `Mc`, `Of` and `Controller`.
 - `parse_lenient` matches the Java loader (bad JSON resets to a fresh store,
-  missing `Default`/`Profiles` are created, a missing selected profile falls
-  back to `Default`); `from_json_str` is the strict typed loader with
-  validation.
+  missing `Default`/`Profiles` are created; a `selectedProfile` name absent
+  from `Profiles` is kept as the current name, with an empty profile map, and
+  an empty string is kept too -- there is no fallback to `Default`);
+  `from_json_str` is the strict typed loader with validation.
 - `to_json_string` serialises with Java's `JSONObject.toString(3)` three-space
   indentation.
 - Profile operations return `ProfileError` with Vivecraft's wording:
@@ -273,12 +280,15 @@ numeric converters for the enums that had `convertOption` in Java:
 `ServerOverrides` reproduces the five overridable settings and their network
 names: `limitedTeleport`, `teleportLimitUp`, `teleportLimitDown`,
 `teleportLimitHoriz` and `worldScale`. `apply_entry` accepts the
-`SETTING_OVERRIDE` key/value pairs, including `worldScale.min` and
-`worldScale.max`; unknown names/sub-keys are ignored, malformed values return
-`ServerOverrideError`, and min/max on non-float options is rejected like Java's
-`checkFloat`. Effective getters return the server value or fall back to the
-local setting; `worldScale` clamps to its optional bounds; `reset_all` clears
-every override on disconnect.
+`SETTING_OVERRIDE` key/value pairs, including `.min` and `.max` for the four
+Java float options (`worldScale` and the three teleport limits, whose stored
+values are integers); unknown names/sub-keys are ignored, malformed values
+return `ServerOverrideError`, and min/max on the non-float `limitedTeleport` is
+rejected like Java's `checkFloat`. Effective getters return the server value or
+fall back to the local setting; `worldScale` clamps with float bounds and the
+teleport limits clamp with `(int)`-cast bounds (`(int)Float.MIN_VALUE == 0`,
+`(int)Float.MAX_VALUE == i32::MAX` by default); `reset_all` clears every
+override and bound on disconnect.
 
 ## External camera (`ExternalCamera.cfg`)
 
@@ -304,7 +314,9 @@ and consuming code, replaces non-finite floats with their defaults, wraps
 `0/10/36/45/90/180`, normalizes invalid quaternions to identity, enforces
 positive `smoothRunTickCount`, clamps teleport limits and hardware detection,
 replaces empty provider/keyboard/notification strings with defaults, promotes
-`badStereoProviderPluginID`, and force-disables `physicalGuiEnabled`.
+`badStereoProviderPluginID`, and force-disables `physicalGuiEnabled` (the
+codec already ignores its stored value and forces it to `false` like
+`VrOptions.PHYSICAL_GUI.loadOption`).
 `validate()` returns the list of changes sanitizing would make, and
 `sanitize()` is idempotent.
 
@@ -312,7 +324,12 @@ The legacy `key:value` parser reports unknown keys and malformed values in
 `LoadReport` instead of failing the whole load; malformed values keep their
 previous value (Vivecraft's "Skipping bad VR option" behaviour), booleans follow
 Java's `value.equals("true")` rule, and unknown keys can be re-saved alongside
-the known ones by `write_into_config_map`.
+the known ones by `write_into_config_map`. Split-array keys are recognised only
+with the exact canonical suffix (`QUICKCOMMAND_0..11`, `RADIAL_0..7`,
+`RADIALALT_0..7`); non-canonical (`_01`, `_+1`) or out-of-range indices are
+reported as unknown and preserved, like Java's exact `fieldConfigMap` lookup.
+Non-finite floats/doubles are serialised with Java's `NaN`, `Infinity` and
+`-Infinity` spellings.
 
 ## Build and test
 
