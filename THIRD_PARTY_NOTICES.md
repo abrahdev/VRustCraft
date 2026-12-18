@@ -635,6 +635,65 @@ manifest also offers MIT. Source: <https://github.com/KhronosGroup/OpenXR-SDK-So
 
 ## OpenXR and ash Rust crates (VRustCraft VR builds)
 
-The VR probe and `horizon-xr-gpu` depend on `openxr` 0.23.0 / `openxr-sys` 0.15.0 (Ralith/openxrs,
-MIT OR Apache-2.0) and `ash` 0.38.0 (Vulkan bindings, Apache-2.0 OR MIT). Their licence texts are
-carried by the crates in Cargo's registry; no source from them is vendored in this repository.
+The VR probe and `horizon-xr-gpu` depend on `openxr` 0.23.0 / `openxr-sys` 0.15.0 and `ash`
+0.38.0+1.3.281. No source from them is vendored in this repository; the licence texts are carried by
+the crates in Cargo's registry.
+
+- **`openxr` 0.23.0 and `openxr-sys` 0.15.0** (Ralith/openxrs,
+  <https://github.com/Ralith/openxrs>): dual-licensed **MIT OR Apache-2.0**, Copyright (c) their
+  contributors (Benjamin Saunders and contributors). Both crates' manifests declare
+  `MIT OR Apache-2.0`; the upstream repository carries the MIT and Apache-2.0 licence texts.
+  `openxr-sys` also vendors generated bindings and OpenXR-SDK headers from Khronos
+  OpenXR-SDK-Source under their own licenses (Apache-2.0/MIT; see the loader section above).
+- **`ash` 0.38.0+1.3.281** (ash-rs, <https://github.com/ash-rs/ash>): dual-licensed
+  **Apache-2.0 OR MIT** (its `Cargo.toml` states `MIT OR Apache-2.0`), Copyright (c) the ash-rs
+  contributors. The crate archive ships both `LICENSE-APACHE` and `LICENSE-MIT` beside the source.
+
+The full Apache License 2.0 text is in `packaging/vr/vendor/openxr/LICENSE` in this repository and
+is shipped next to the probe APK as `LICENSE-OpenXR-Loader-Apache-2.0.txt`. The MIT licence text
+applies under the MIT option of both crates:
+
+```
+MIT License
+
+Copyright (c) the openxrs contributors (Benjamin Saunders and contributors)
+Copyright (c) the ash-rs contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Atribución a Helio/indite (patrón OpenXR↔wgpu-hal)
+
+`crates/horizon-xr-gpu` implementa su propio puente OpenXR↔wgpu-hal creando el `VkInstance` y el
+`VkDevice` a través de OpenXR (`XR_KHR_vulkan_enable2`) y adoptándolos con `wgpu-hal`/wgpu 30.0.1.
+El enfoque general (el patrón de integración OpenXR con `wgpu-hal` y la envoltura de imágenes de
+swapchain) se basó en la documentación pública y las notas de diseño de Helio/indite, y se verificó
+contra las fuentes locales de wgpu 30.0.1 y `third_party/wgpu-hal` de este repositorio. Es
+implementación propia: no se ha copiado código de Helio/indite. Si una revisión posterior confirma
+código derivado de ese proyecto, se añadirá aquí el aviso de copyright y la licencia MIT/Apache-2.0
+correspondiente (y se actualizará `LICENSES/IMPORTS` si aplica).
+
+## LGPLv3 (Vivecraft)
+
+VRustCraft no incorpora código derivado de [Vivecraft](https://github.com/Vivecraft/VivecraftMod)
+en este árbol; `docs/vr/VIVECRAFT-REFERENCE.md` es una especificación de comportamiento clean-room
+elaborada solo a partir de documentación pública. Vivecraft se distribuye bajo LGPL-3.0
+(`LGPLv3`). Si en el futuro se incorpora código derivado de Vivecraft, se añadirá en esta sección
+con los avisos de copyright correspondientes, el texto completo de la licencia LGPLv3 y la
+información de fuente/relinkado que exija la licencia, y se registrará en `LICENSES/IMPORTS`.

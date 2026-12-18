@@ -14,7 +14,7 @@ Fecha: 2026-12-18. Base: Starling `1541394` + rama `vr/mvp`.
 | `cargo check -p horizon-xr --target aarch64-linux-android` | OK |
 | `cargo check -p vr-probe --target aarch64-linux-android` | OK |
 | `spirv-val --target-env vulkan1.1` para los 8 `.spv` | OK |
-| Recompilar los 8 `.glsl` con `glslc --target-env=vulkan1.1` y comparar SHA-256 con los `.spv` versionados | 8/8 idénticos |
+| Recompilar los 8 shaders GLSL (`.vert`/`.frag`) con `glslc --target-env=vulkan1.1` y comparar SHA-256 con los `.spv` versionados | 8/8 idénticos |
 | `python3 packaging/vr/build_vr_apk.py --profile quick` | OK, APK firmado |
 | `python3 packaging/vr/verify_apk.py <apk>` | todas las comprobaciones OK |
 | `python3 packaging/android/build_apk.py --profile quick` (upstream plano, antes de los cambios VR) | OK, `starling-0.9.0-arm64-v8a.apk` |
@@ -104,9 +104,10 @@ corregidos antes de cerrar:
 - No hay FFR (`VK_EXT_fragment_density_map` no está en `wgpu-hal`), ni MSAA, ni passthrough, ni HUD/
   quad layer en el probe. Los mandos se dibujan como cubos en la pose `grip`.
 - **F2 no está completado**: el probe no renderiza Minecraft/Starling. Existen ya piezas F2:
-  `crates/horizon-xr-gpu` (puente OpenXR↔wgpu, compilado host/Android, sin probar en visor) y
-  `ViewSet::stereo` en el renderer. `docs/vr/INTEGRATION.md` contiene el plan para cablear renderer,
-  bucle VR-first, UI y juego.
+  `crates/horizon-xr-gpu` (puente OpenXR↔wgpu con `XrFrameDriver`, `create_vr`/UNORM y
+  `starling_eye_matrices`; compilado host/Android, sin probar en visor), `ViewSet::stereo` y la
+  costura `VrGpuInit` + `Renderer::render_eye` en el renderer. `docs/vr/INTEGRATION.md` describe el
+  estado y el pegamento que falta en `horizon-client` (arranque VR-first, UI, cámara e input).
 - El APK está firmado con clave de debug generada en `target/vr/debug.keystore`; para publicar
   hay que usar una clave propia y conservarla entre actualizaciones.
 
@@ -146,10 +147,17 @@ ciclo OpenXR/Vulkan completo y el empaquetado/upstream. Fallos encontrados y cor
    cubos de mando y el README raíz renombrado a “VRustCraft (basado en Starling)”. Notices de
    `openxr`/`ash` añadidos.
 
-Nuevo código F2 (sin probar en visor): `crates/horizon-xr-gpu` (1.200 líneas, `cargo check` OK en
-host y `aarch64-linux-android`, `cargo fmt --check` OK): creación de `VkInstance`/`VkDevice` por
-OpenXR envueltos en wgpu con `wgpu-hal`, `XrRuntime`/`XrSession` y `XrStereoSwapchain` con texturas
-`wgpu` sobre `VkImage` de OpenXR (`TextureMemory::External`, `TextureUses::UNINITIALIZED`).
+Código F2 (sin probar en visor): `crates/horizon-xr-gpu` tiene **2.469 líneas** reales en `src/`
+(~2.470; eran ~1.800 antes de `cbb43de`), 19 tests unitarios, `cargo check` OK en host y
+`aarch64-linux-android`, `cargo fmt --check`/clippy OK: creación de `VkInstance`/`VkDevice` por
+OpenXR envueltos en wgpu con `wgpu-hal`, `XrRuntime`/`XrSession`, `XrStereoSwapchain` con texturas
+`wgpu` sobre `VkImage` de OpenXR (`TextureMemory::External`) y `create_vr`/`negotiate_vr_format`
+UNORM no-sRGB, `XrFrameDriver::run_frame` con `EyeFrame`/`EyeTarget` por capa y
+`starling_eye_matrices`. Últimos commits: `bdfae9c` (driver), `f3f4152` (lentes), `0a1711d`
+(UNORM), `c1048aa` (costura VR del renderer) y `cbb43de` (endurecimiento del puente/driver:
+orden de drop, vistas por capa, versión Vulkan, límite multiview real, swapchain rota y cierre de
+frames en errores). La costura del renderer añade `VrGpuInit` +
+`Renderer::new(..., vr: Option<VrGpuInit>)` + `Renderer::render_eye`.
 
 ### Cierre del tercer revisor (OpenXR/Vulkan)
 
@@ -161,3 +169,41 @@ OpenXR envueltos en wgpu con `wgpu-hal`, `XrRuntime`/`XrSession` y `XrStereoSwap
 - **Dependencia de render pass**: se añadió `LATE_FRAGMENT_TESTS` a las máscaras de la dependencia
   externa→subpaso junto a `EARLY_FRAGMENT_TESTS`, para ordenar también el depth test/store tardío.
 - APK regenerado y verificado tras estos cambios.
+
+## Revisión adicional — auditoría del probe (7 fixes) (2026-12-18)
+
+Correcciones aplicadas en `crates/vr-probe/src/{app,lib}.rs`:
+
+1. **Reset A por flanco**: `XrInput` tiene `reset_latched`; A solo recentra en el flanco de
+   pulsación y `blur()` lo rearma, igual que pausa/B.
+2. **Muestreo tardío**: `acquire_image` + `wait_image` y la espera del fence del slot
+   (`wait_frame_slot`) ocurren antes de `xrLocateViews`, `XrInput::read`, transformaciones y
+   cálculo de uniforms/marcadores; `render_frame` solo resetea el fence y sube datos/renderiza.
+   Los frames descartados tras esperar la imagen la liberan con `release_image()`.
+3. **Estado VISIBLE**: el único salto por estado es `!frame_state.should_render`; en `VISIBLE`
+   se renderiza y se lee input (los latches siguen al día), pero solo se aplican acciones si
+   `session_state == FOCUSED`. En `VISIBLE` la cámara/rig y `anim_time` quedan congelados en su
+   último estado con foco mientras el frame sigue la pose de cabeza trackeada; documentado en el
+   bucle.
+4. **Stick izquierdo**: se reutiliza `horizon_xr::input::apply_radial_deadzone`, que reescala el
+   radio y clampea la magnitud resultante a 1 (un diagonal ya no es más rápido que un cardinal).
+5. **Fallback `arraySize=1`**: en monoscópico ambas `CompositionLayerProjectionView` usan la
+   pose/FOV de `views[0]` y ambas subimágenes apuntan a `image_array_index(0)`, y los uniforms de
+   ambos ojos se calculan con `views[0]` (mono real, sin mezclar dos proyecciones sobre la misma
+   imagen).
+6. **Rearmar latches**: `input.blur()` se llama al salir y al entrar en `FOCUSED`, en las
+   transiciones `READY`/`STOPPING` (también antes de `session.begin`) y en frames
+   `!should_render`, aunque no haya frame sin foco intermedio; evita flancos obsoletos.
+7. **Ciclo de vida Android**: `android_main` sondea `app.poll_events(Some(Duration::ZERO), …)`
+   (API de `android-activity` reexportada por `winit::platform::android::activity`) y detecta
+   `MainEvent::Destroy`; `app::run` recibe el callback de parada, sale del bucle y destruye
+   OpenXR/Vulkan ordenadamente antes de volver y soltar `app`/`platform_info`, sin dejar punteros
+   de la actividad colgando. El sondeo también permite completar los callbacks de ciclo de vida
+   del hilo Java.
+
+Verificación tras los cambios: `cargo fmt -p vr-probe`, `cargo test -p vr-probe` (7 tests + doc
+tests OK), `cargo clippy -p vr-probe --target aarch64-linux-android -- -D warnings` OK, `cargo
+check -p vr-probe --target aarch64-linux-android` OK. APK reconstruido con
+`python3 packaging/vr/build_vr_apk.py --profile quick`, `verify_apk.py` con todas las
+comprobaciones OK, copiado a `releases/0.1.0-probe/` con `SHA256SUMS.txt` y README actualizados:
+`2c89d5721567c0e8b77310655bdc2057727843c23abc72c6ce14084395974f44`, 3 494 387 bytes.

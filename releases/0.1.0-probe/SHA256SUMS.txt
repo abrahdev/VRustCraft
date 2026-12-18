@@ -1,1 +1,1 @@
-0a4c7f2ac6829ac7c60d9efdae5fc507bd7158ae1f63d59d262387ffef961a0e  VRustCraft-0.1.0-probe-arm64-v8a.apk
+2c89d5721567c0e8b77310655bdc2057727843c23abc72c6ce14084395974f44  VRustCraft-0.1.0-probe-arm64-v8a.apk

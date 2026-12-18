@@ -2,7 +2,7 @@
 """Build VRustCraft's OpenXR Android APK.
 
     python3 packaging/vr/build_vr_apk.py                 # build vr-probe + APK
-    python3 packaging/vr/build_vr_apk.py --no-build      # package the library built last
+    python3 packaging/vr/build_vr_apk.py --no-build      # package the library already built for --profile (skip cargo ndk)
     python3 packaging/vr/build_vr_apk.py --install       # adb install -r the APK
 
 The APK declares the platform NativeActivity directly (``android:hasCode="false"``, no dex, no
@@ -217,7 +217,11 @@ def package_apk(profile: str, out: Path, sdk: Path, ndk: Path, env: dict,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", default="quick", help="Cargo profile (default: quick)")
-    parser.add_argument("--no-build", action="store_true", help="package the library built last")
+    parser.add_argument(
+        "--no-build",
+        action="store_true",
+        help="skip cargo ndk and package the library already built for --profile",
+    )
     parser.add_argument("--install", action="store_true", help="adb install -r the APK")
     parser.add_argument("--application-id", default=APPLICATION_ID)
     parser.add_argument("--label", default=LABEL)

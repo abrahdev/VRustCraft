@@ -1,9 +1,13 @@
 # Integración F2 — Minecraft de Starling en VR (VR-first)
 
 Estado: **en implementación**. El APK VR actual es el probe F1 jugable (`crates/vr-probe`: escena
-inmersiva, mandos y colocación de bloques). El puente `crates/horizon-xr-gpu` (contexto wgpu sobre
-el `VkInstance`/`VkDevice` de OpenXR y swapchains envueltas) ya existe y compila para host y
-Android, pero **no se ha probado en visor**. El renderer ya expone la costura `VrGpuInit` + `Renderer::render_eye` (ver abajo); falta el driver de juego/entrada/UI que la use.
+inmersiva, mandos y colocación de bloques). El puente `crates/horizon-xr-gpu` ya implementa el
+contexto wgpu sobre el `VkInstance`/`VkDevice` de OpenXR, las swapchains UNORM envueltas
+(`XrStereoSwapchain::create_vr`) y el driver de frame (`XrFrameDriver::run_frame`, que entrega por
+ojo `EyeFrame`/`EyeTarget` y `starling_eye_matrices`); compila para host y Android pero **no se ha
+probado en visor**. El renderer ya expone la costura `VrGpuInit` + `Renderer::render_eye` (ver
+abajo). Falta el pegamento en `horizon-client` (arranque VR-first, bucle XR, cámara/input/UI) que
+use esas piezas.
 
 ## Requisito de arranque (aclaración de producto)
 
@@ -38,27 +42,38 @@ VrGameActivity (NativeActivity, sin surface propio)
 - Las pantallas de boot/carga se dibujan desde el primer momento en una capa quad (o en el mundo)
   mediante `HudRenderer` sobre una textura wgpu; nunca se muestra la surface Android.
 
-## 1. Puente OpenXR ↔ wgpu (`crates/horizon-xr`, nuevo módulo FFI)
+## 1. Puente OpenXR ↔ wgpu (`crates/horizon-xr-gpu`)
 
 El renderer de Starling es wgpu 30.0.1; no se reescribe en `ash`. El `VkInstance`/`VkDevice` los
 crea OpenXR (`XR_KHR_vulkan_enable2`) y wgpu los envuelve con `wgpu-hal` (patrón documentado por
-Helio/indite y verificado en la API local de wgpu 30.0.1):
+Helio/indite y verificado en la API local de wgpu 30.0.1). El puente está implementado en
+`crates/horizon-xr-gpu/src/{context,session,swapchain,driver}.rs`:
 
-1. `openxr::Entry::load(&AndroidPlatformInfo)`; extensiones `khr_vulkan_enable2`,
-   `khr_android_create_instance`, `fb_display_refresh_rate` (72 Hz por defecto, 90 opcional),
-   `khr_vulkan_swapchain_format_list` y, si existe, familia `fb_foveation*` (spike aparte).
-2. `graphics_requirements::<Vulkan>` antes de crear nada; `VkInstance` con las extensiones que
-   `wgpu-hal` pide (`Instance::desired_extensions`), `VkPhysicalDevice` y `VkDevice` con
-   `multiview` + features/límites que wgpu necesita (`max_buffer_size <= u32::MAX`, etc.).
+1. `openxr::Entry::load(&AndroidPlatformInfo)` mediante `XrRuntime::load`; extensiones
+   `khr_vulkan_enable2`, `khr_android_create_instance`, `fb_display_refresh_rate` (72 Hz por
+   defecto, 90 opcional), `khr_vulkan_swapchain_format_list` y, si existe, familia
+   `fb_foveation*` (spike aparte).
+2. `graphics_requirements::<Vulkan>` antes de crear nada; `create_wgpu_instance` crea el
+   `VkInstance` con las extensiones que `wgpu-hal` pide (`Instance::desired_extensions`) y negociando
+   la versión Vulkan en el rango del loader/runtime; `create_wgpu_device` obtiene el
+   `VkPhysicalDevice` y crea el `VkDevice` con `multiview` + features/límites que wgpu necesita
+   (`max_buffer_size <= u32::MAX`, `max_multiview_view_count >= 2` real).
 3. Envolver con `wgpu::Instance::from_hal::<Vulkan>`, `expose_adapter`,
-   `adapter.device_from_raw`, `create_adapter_from_hal`, `create_device_from_hal`.
-4. Swapchains: `texture_from_raw(VkImage, …, TextureMemory::External)` +
-   `Device::create_texture_from_hal::<Vulkan>(…, TextureUses::UNINITIALIZED)`; nunca liberar el
-   `VkImage` (lo posee OpenXR).
-5. `unsafe` concentrado en `crates/horizon-xr-gpu/src/{context,session,swapchain}.rs`
-   (`create_wgpu_instance`, `create_wgpu_device`, `XrRuntime`, `XrStereoSwapchain`), con
-   comentarios `SAFETY`. El crate puro `crates/horizon-xr` (`math`, `config`, `input`, `comfort`)
-   sigue sin depender de OpenXR/wgpu.
+   `adapter.device_from_raw`, `create_adapter_from_hal`, `create_device_from_hal` y devolver
+   `DeviceHandles`.
+4. `XrStereoSwapchain` envuelve cada `VkImage` con `texture_from_raw(..., TextureMemory::External)`
+   y `Device::create_texture_from_hal::<Vulkan>(...)`; nunca libera el `VkImage` (lo posee OpenXR).
+   Para `Renderer::render_eye`, `XrStereoSwapchain::create_vr` usa `negotiate_vr_format` para exigir
+   un formato UNORM no-sRGB (`Bgra8Unorm` o `Rgba8Unorm`) acorde al frame/config del renderer
+   (falla con `NoVrUnormFormat` si el runtime solo ofrece sRGB).
+5. `XrFrameDriver::run_frame(draw_eye)` gestiona eventos/estado de sesión, `wait_frame`/
+   `begin_frame`, `locate_views` con validación de flags, adquisición/espera/liberación de la
+   swapchain y `end_frame` con `CompositionLayerProjection`; entrega por ojo `EyeFrame` y
+   `EyeTarget` (textura completa + vista `D2` de su capa) y `starling_eye_matrices` calcula
+   vista/proyección asimétrica reverse-Z de Starling.
+6. `unsafe` está concentrado en `crates/horizon-xr-gpu/src/{context,session,swapchain,driver}.rs`,
+   con comentarios `SAFETY`. El crate puro `crates/horizon-xr` (`math`, `config`, `input`,
+   `comfort`) sigue sin depender de OpenXR/wgpu.
 
 Verificado en el árbol: `third_party/wgpu-hal` ya trae `texture_from_raw`, `device_from_raw`,
 `expose_adapter`, `MULTIVIEW` y `multiview_mask`; `Cargo.lock` ya incluye `openxr 0.23.0`, `ash` y
@@ -91,30 +106,28 @@ Verificado en el árbol: `third_party/wgpu-hal` ya trae `texture_from_raw`, `dev
 
 ## 3. Cambios por archivo (F2)
 
-- `crates/horizon-xr/`: añadir módulos FFI `xr.rs` (instancia/sesión/espacios/eventos/refresh
-  rate), `gpu.rs` (contexto wgpu sobre VkDevice de OpenXR), `targets.rs` (swapchains y vistas),
-  `actions.rs` (action sets Oculus Touch → `input::VrInputFrame`), `ui_layer.rs` (quad layer).
-  `math/config/input/comfort` ya existen y tienen tests.
+- `crates/horizon-xr/`: módulos puros `math/config/input/comfort` ya existentes y con tests; sin
+  FFI (el puente OpenXR/wgpu y el driver de frame viven en `crates/horizon-xr-gpu`). Queda para el
+  pegamento VR de `horizon-client` el adaptador de acciones Oculus Touch → `input::VrInputFrame` y
+  la capa quad de UI.
 - `crates/horizon-client-render/src/gfx/view.rs`: **`ViewSet::stereo(left, right, cull)` implementado**.
 - `crates/horizon-client-render/src/gfx.rs`: **costura VR implementada** — `VrGpuInit { instance,
   adapter, device, queue, device_lost, format, width, height }`, `Renderer::new(..., vr:
-  Option<VrGpuInit>)` (todos los call sites pasan `None` salvo el futuro driver VR) y
-  `Renderer::render_eye(&mut self, frame, target: &wgpu::Texture, view: View)`. En VR el renderer
-  no abre device/surface, usa SDR, desactiva TAA/FXAA/upscale/frame-gen/GPU culling/shader packs y
-  espera a la GPU (`device.poll(Wait)`) antes de devolver, para poder liberar la imagen OpenXR.
-  Requisito: el formato de la textura OpenXR debe coincidir con `output.frame.format` (negociar
-  UNORM no-sRGB en `horizon-xr-gpu`). Test puro `gfx::vr_eye_tests` OK; `cargo ndk check
-  -p horizon-android` OK. **Falta** el driver VR (bucle XR + `render_eye` por ojo + swapchains) y
-  construir las `View` por ojo desde `xrLocateViews`/`horizon_xr::math`.
-- `crates/horizon-client-render/src/gfx.rs`: `GpuContext` inyectable; `Renderer::views` usa el
-  `ViewSet` externo cuando hay XR; dividir adquisición/presentación de `draw_frame`; desactivar TAA/FXAA/
-  upscaling/HDR/frame-gen/dynamic-resolution en VR; objetivos por ojo; post-proceso por ojo.
-  Defaults seguros en VR: sin shader packs, sin packs nativos, sin occlusion graph, sin espejo de
-  agua, sin world views de mods, sin frame generation.
-- `crates/horizon-client/src/vr/` (nuevo): driver de bucle XR, rig de cámara (`StageWorld`),
-  inyección de cámara en `Frame` (yaw/pitch desde orientación XR), acciones de juego (mover,
-  snap/smooth turn, ataque/uso, agarre, salto, sneak, inventario, pausa, drop), teletransporte,
-  viñeta, calibración de suelo, carga de recursos del usuario y selección de mundo.
+  Option<VrGpuInit>)` (todos los call sites pasan `None` salvo el futuro arranque VR) y
+  `Renderer::render_eye(&mut self, frame: &Frame, target: &wgpu::Texture, view: View)`. En VR el
+  renderer valida formato UNORM no-sRGB y tamaño, no abre device/surface, usa SDR, desactiva
+  TAA/FXAA/upscale/frame-gen/GPU culling/shader packs y espera a la GPU (`device.poll(Wait)`) antes
+  de devolver, para poder liberar la imagen OpenXR; restaura su estado mutable por ojo. Test puro
+  `gfx::vr_eye_tests` OK; `cargo ndk check -p horizon-android` OK. El bucle XR y las swapchains ya
+  están en `crates/horizon-xr-gpu` (`XrFrameDriver::run_frame`, `XrStereoSwapchain::create_vr`);
+  **falta** en `horizon-client` construir las `View` por ojo desde `EyeFrame`/
+  `starling_eye_matrices`, llamar a `render_eye` y el arranque/UI/cámara/input.
+- `crates/horizon-client/src/vr/` (nuevo): pegamento del bucle XR sobre
+  `horizon_xr_gpu::XrFrameDriver` (llamar a `run_frame`, construir `View` desde `EyeFrame` y llamar
+  a `Renderer::render_eye`), rig de cámara (`StageWorld`), inyección de cámara en `Frame`
+  (yaw/pitch desde orientación XR), acciones de juego (mover, snap/smooth turn, ataque/uso, agarre,
+  salto, sneak, inventario, pausa, drop), teletransporte, viñeta, calibración de suelo, carga de
+  recursos del usuario y selección de mundo.
 - `crates/horizon-client/src/android_lib.rs` (el crate `horizon-android` apunta su `[lib] path`
   ahí): segundo entrypoint VR (`starling_vr_on_create`) que marca modo VR antes de
   `android-activity` y llama a `horizon_client::vr::main`; el `android_main` normal sigue intacto
@@ -161,17 +174,18 @@ Verificado en el árbol: `third_party/wgpu-hal` ya trae `texture_from_raw`, `dev
 - **`#![forbid(unsafe_code)]`** en `crates/horizon-client-render/src/lib.rs` y en
   `horizon-official`: el puente `wgpu-hal`/OpenXR (`Instance::from_hal`,
   `expose_adapter`, `device_from_raw`, `create_device_from_hal`, `texture_from_raw`,
-  `create_texture_from_hal`, `as_hal`) debe vivir en un crate wrapper con `unsafe` aislado (p.
-  ej. `horizon-xr` o un `horizon-xr-gpu`), que entregue a `gfx.rs` objetos wgpu ya construidos.
+  `create_texture_from_hal`, `as_hal`) ya vive aislado en `crates/horizon-xr-gpu` (`context`,
+  `session`, `swapchain`, `driver`), que entrega a `gfx.rs` objetos wgpu ya construidos.
   Precedente: `crates/horizon-hdr`.
-- **`Renderer::new`** (`gfx.rs:2954-5680`) mezcla apertura de device y construcción de recursos;
-  tiene 16 llamadas. No cambiar su firma: extraer un constructor interno a partir de un
-  `GpuContext` y añadir `Renderer::new_vr(gpu_context, size, format, …, target)` que fabrique
-  `Opened { surface: None, configured: None, … }`, un `SurfaceConfiguration` manual, SDR forzado
-  (`hdr=None`, `FrameRequest::default()`, `DisplayReading::default()`, `output_caps.hdr=None`),
-  `offscreen=Some(target)` y `window` opcional/oculta. `draw_scaled_frame` (`gfx.rs:8394-8452`)
-  ya es la plantilla para guardar/restaurar `config`, `depth`, `offscreen`, `surface`, `hdr`,
-  `world_post.scale` y `hud.zoom` alrededor de un `draw_frame` alternativo.
+- **`Renderer::new`** ya tiene como último parámetro `vr: Option<VrGpuInit>` (los call sites
+  planos pasan `None`) y expone `Renderer::render_eye(&mut self, frame: &Frame, target:
+  &wgpu::Texture, view: View)`; no hay que cambiar su firma. `VrGpuInit` describe el device
+  OpenXR y el formato/tamaño de ojo; el renderer VR valida formato UNORM
+  no-sRGB y tamaño (`validate_vr_gpu`), no abre device ni surface, fuerza SDR/sin packs y
+  `render_eye` dibuja un ojo en `target` (una textura de swapchain OpenXR envuelta) restaurando
+  `config`, `depth` cacheado por tamaño, `offscreen`, `vr_eye`, `paced_elsewhere`, `hud.zoom` y
+  `world_post.scale` incluso al error, y deja la GPU terminada (`device.poll(Wait)`) antes de
+  devolver.
 - **`window: Arc<Window>` no es opcional** (`gfx.rs:1282`); solo se usa en `Renderer::new`
   (`:3045`), `recreate_surface` (`:5924`), frame generation (`:8551`) y
   `pre_present_notify` (`:12670`/`:12770`). Con `surface=None`, frame-gen off y HDR off no se
@@ -207,9 +221,10 @@ Verificado en el árbol: `third_party/wgpu-hal` ya trae `texture_from_raw`, `dev
   rutas internas que usa el control socket (`control.rs:752-943`, `control_key_down`,
   `mapped_key_event`, `socket_key_input`). El pitch de Starling es positivo hacia abajo;
   `horizon_xr::math::look_yaw_pitch` devuelve pitch positivo hacia arriba (negarlo).
-- **`Renderer::render` es `replaceable`** (`gfx.rs:8303`) para mixins de mods nativos; añadir
-  `render_stereo`/`render_to` sin cambiar la firma de `render`, y desactivar hooks de mods que
-  asumen una vista. `render_slots::SLOTS` es un `OnceLock`: gatear llamadas, no desinstalar.
+- **`Renderer::render` es `replaceable`** (`gfx.rs:8303`) para mixins de mods nativos;
+  `render_eye` ya existe como camino VR sin cambiar la firma de `render`, y en VR se desactivan
+  los hooks de mods que asumen una vista. `render_slots::SLOTS` es un `OnceLock`: gatear llamadas,
+  no desinstalar.
 
 ## 6. Criterios de aceptación F2
 
@@ -221,14 +236,29 @@ Verificado en el árbol: `third_party/wgpu-hal` ya trae `texture_from_raw`, `dev
 - Pausa/reanudación, pérdida de foco y cambio de frecuencia sin fugas de swapchain ni errores de
   validación; pruebas unitarias de matemática/mapeo/config y prueba en visor documentada.
 
-## Estado actual del driver (nuevo)
+## Estado actual del driver y del puente
 
-`crates/horizon-xr-gpu/src/driver.rs` implementa `XrFrameDriver::run_frame(draw_eye)`: gestiona
-eventos/estado de sesión, `wait_frame`/`begin_frame`, `locate_views` con validación de flags,
-adquisición/espera/liberación de la swapchain y `end_frame` con `CompositionLayerProjection`; por
-cada ojo entrega `EyeFrame { index, pose, fov, pose_xr, fov_xr }` y la textura `wgpu` de la
-swapchain al callback `draw_eye`, que es donde el juego debe construir la `View` y llamar a
-`Renderer::render_eye`. Compila host y Android; sigue sin probarse en visor. Con esto quedan
-implementadas las tres piezas del puente (contexto wgpu, swapchain y bucle de frame); falta el
-pegamento en `horizon-client` (arranque VR-first, llamada a `render_eye`, cámara/input/UI) para
-tener Minecraft jugable en VR.
+`crates/horizon-xr-gpu` implementa las tres piezas del puente y compila host/Android (19 tests
+unitarios; sin probar aún en visor):
+
+- **Contexto** (`context.rs`): `create_wgpu_instance`/`create_wgpu_device` negocian la versión
+  Vulkan entre loader y runtime, exigen `Features::MULTIVIEW` y el límite real
+  `max_multiview_view_count >= 2`, y devuelven `DeviceHandles`.
+- **Swapchain** (`swapchain.rs`): `XrStereoSwapchain::create_vr` + `negotiate_vr_format` eligen
+  `Bgra8Unorm`/`Rgba8Unorm` no-sRGB o fallan con `NoVrUnormFormat`; mantienen vivo el `wgpu::Device`
+  hasta después de destruir la swapchain OpenXR, validan geometría/formato y marcan la swapchain
+  como no usable tras un fallo de `wait_image`/`release_image`.
+- **Driver de frame** (`driver.rs`): `XrFrameDriver::run_frame(draw_eye)` gestiona eventos/estado
+  de sesión, `wait_frame`/`begin_frame`, `locate_views` con validación de flags,
+  adquisición/espera/liberación de la swapchain y `end_frame` con `CompositionLayerProjection`; por
+  cada ojo entrega `EyeFrame { index, pose, fov, pose_xr, fov_xr }` y
+  `EyeTarget { image_index, layer, texture, view }`. `PRIMARY_STEREO` exige `array_size >= 2`
+  (capas 0/1) y `PRIMARY_MONO` usa la capa 0; `starling_eye_matrices` produce vista/proyección
+  reverse-Z de Starling.
+
+La costura del renderer (`VrGpuInit`, `Renderer::render_eye`, `ViewSet::stereo`) está implementada
+y endurecida en `c1048aa` (validación UNORM/tamaño, SDR/sin packs, cola de uploads compartida,
+profundidad por ojo). Últimos commits: `bdfae9c` (driver), `f3f4152` (lentes), `0a1711d` (UNORM),
+`c1048aa` (renderer) y `cbb43de` (endurecimiento del puente/driver). Falta el pegamento en
+`horizon-client` (arranque VR-first, llamada a `render_eye`, cámara/input/UI) para tener Minecraft
+jugable en VR.

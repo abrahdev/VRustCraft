@@ -23,7 +23,8 @@ adb logcat -s VRustCraftProbe:V VRustCraftProbe:E AndroidRuntime:E OpenXR:V
 - [ ] El botón de sistema (menú de Horizon) pausa la escena sin colgarse; al volver, sigue
       renderizando.
 - [ ] Salir desde el menú de sistema termina la actividad sin fallo nativo en logcat.
-- [ ] Frecuencia reportada por el runtime: 72 Hz por defecto.
+- [ ] Frecuencia: se solicitan 72 Hz cuando el runtime ofrece `XR_FB_display_refresh_rate`
+      (si no lo ofrece o lo rechaza, se usa la frecuencia por defecto del runtime).
 - [ ] Gatillo derecho: coloca un bloque en el suelo apuntado por el rayo del mando derecho
       (rejilla 0.2 m, se ve un cubo de color); mantener pulsado acelera los cubos animados.
 - [ ] Gatillo izquierdo: elimina el último bloque colocado.
