@@ -1,0 +1,934 @@
+//! Pure mapping of Meta Quest Touch Plus controllers (as OpenXR exposes them) to game
+//! actions.
+//!
+//! The types here intentionally do not depend on `horizon-client-input` or its `PadState`:
+//! an adapter in the game builds [`VrInputFrame`] from OpenXR actions and consumes
+//! [`action_bits`], [`move_vector`], [`look_delta`], [`Edges`] and [`snap_requested`].
+//!
+//! # Default layout
+//!
+//! | Control | Action |
+//! |---|---|
+//! | left stick | [`GameAction::Move`] |
+//! | right stick | [`GameAction::Turn`] (comfort's snap/smooth policy decides how) |
+//! | right trigger | [`GameAction::Attack`] |
+//! | left trigger | [`GameAction::Use`] |
+//! | right grip | [`GameAction::Use`] (use / place) |
+//! | left grip | [`GameAction::Sprint`] |
+//! | A (right) | [`GameAction::Jump`] |
+//! | B (right) | [`GameAction::Sneak`] (latch with [`Edges`] when `sneak_toggle` is set) |
+//! | X (left) | [`GameAction::Drop`] |
+//! | Y (left) | [`GameAction::Inventory`] |
+//! | Menu (either) | [`GameAction::Pause`] |
+//! | Oculus (either) | [`GameAction::Back`] (system Menu/Back) |
+//! | right stick click | [`GameAction::Sneak`] |
+//!
+//! All bindings live in serde-serializable [`InputConfig`] and can be overridden or
+//! disabled (`null`) from JSON.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+pub use crate::comfort::SnapTurnState;
+
+/// A Touch Plus controller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum VrHand {
+    Left = 0,
+    Right = 1,
+}
+
+impl VrHand {
+    pub const ALL: [VrHand; 2] = [VrHand::Left, VrHand::Right];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// A digital Touch Plus control.
+///
+/// Triggers and grips are also available as analog values on [`VrInputFrame`]; their bits
+/// here let a caller forward a digital OpenXR action or synthesize one from the analog
+/// value. `ThumbRest` is exposed for input layers that use it and has no default binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum VrButton {
+    Trigger = 0,
+    Grip = 1,
+    StickClick = 2,
+    A = 3,
+    B = 4,
+    X = 5,
+    Y = 6,
+    Menu = 7,
+    Oculus = 8,
+    ThumbRest = 9,
+}
+
+impl VrButton {
+    pub const COUNT: usize = 10;
+    pub const ALL: [VrButton; 10] = [
+        VrButton::Trigger,
+        VrButton::Grip,
+        VrButton::StickClick,
+        VrButton::A,
+        VrButton::B,
+        VrButton::X,
+        VrButton::Y,
+        VrButton::Menu,
+        VrButton::Oculus,
+        VrButton::ThumbRest,
+    ];
+
+    /// The bit this button uses in a [`VrInputFrame`]'s `pressed` mask.
+    pub const fn bit(self) -> u32 {
+        1u32 << (self as u8)
+    }
+}
+
+/// One frame of Touch Plus input in a layout independent of any engine pad type.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VrInputFrame {
+    /// Left stick: x right, y up (forward), each `-1..=1`.
+    pub left_stick: [f32; 2],
+    /// Right stick: x right, y up, each `-1..=1`.
+    pub right_stick: [f32; 2],
+    pub left_trigger: f32,
+    pub right_trigger: f32,
+    pub left_grip: f32,
+    pub right_grip: f32,
+    /// Per-hand bitmasks of [`VrButton::bit`], indexed by [`VrHand::index`].
+    pub pressed: [u32; 2],
+}
+
+impl VrInputFrame {
+    pub fn is_pressed(&self, hand: VrHand, button: VrButton) -> bool {
+        self.pressed[hand.index()] & button.bit() != 0
+    }
+
+    pub fn set_pressed(&mut self, hand: VrHand, button: VrButton, down: bool) {
+        let mask = &mut self.pressed[hand.index()];
+        if down {
+            *mask |= button.bit();
+        } else {
+            *mask &= !button.bit();
+        }
+    }
+
+    /// Builder form of [`VrInputFrame::set_pressed`] with `down = true`.
+    pub fn with_pressed(mut self, hand: VrHand, button: VrButton) -> Self {
+        self.set_pressed(hand, button, true);
+        self
+    }
+
+    pub fn stick(&self, hand: VrHand) -> [f32; 2] {
+        match hand {
+            VrHand::Left => self.left_stick,
+            VrHand::Right => self.right_stick,
+        }
+    }
+
+    /// Analog trigger value clamped to `0..=1` (non-finite is `0`).
+    pub fn trigger(&self, hand: VrHand) -> f32 {
+        sanitize_analog(match hand {
+            VrHand::Left => self.left_trigger,
+            VrHand::Right => self.right_trigger,
+        })
+    }
+
+    /// Analog grip value clamped to `0..=1` (non-finite is `0`).
+    pub fn grip(&self, hand: VrHand) -> f32 {
+        sanitize_analog(match hand {
+            VrHand::Left => self.left_grip,
+            VrHand::Right => self.right_grip,
+        })
+    }
+}
+
+fn sanitize_analog(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// A game action a VR control can drive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameAction {
+    Move,
+    Turn,
+    Attack,
+    Use,
+    Sprint,
+    Jump,
+    Sneak,
+    Inventory,
+    Menu,
+    Pause,
+    Drop,
+    Back,
+    Teleport,
+    Radial,
+}
+
+impl GameAction {
+    pub const COUNT: usize = 14;
+    pub const ALL: [GameAction; 14] = [
+        GameAction::Move,
+        GameAction::Turn,
+        GameAction::Attack,
+        GameAction::Use,
+        GameAction::Sprint,
+        GameAction::Jump,
+        GameAction::Sneak,
+        GameAction::Inventory,
+        GameAction::Menu,
+        GameAction::Pause,
+        GameAction::Drop,
+        GameAction::Back,
+        GameAction::Teleport,
+        GameAction::Radial,
+    ];
+
+    /// The bit this action uses in the action masks returned by [`action_bits`] and
+    /// [`Edges`].
+    pub const fn bit(self) -> u32 {
+        1u32 << (self as u8)
+    }
+
+    /// The canonical snake_case name, matching the serde representation.
+    pub const fn name(self) -> &'static str {
+        match self {
+            GameAction::Move => "move",
+            GameAction::Turn => "turn",
+            GameAction::Attack => "attack",
+            GameAction::Use => "use",
+            GameAction::Sprint => "sprint",
+            GameAction::Jump => "jump",
+            GameAction::Sneak => "sneak",
+            GameAction::Inventory => "inventory",
+            GameAction::Menu => "menu",
+            GameAction::Pause => "pause",
+            GameAction::Drop => "drop",
+            GameAction::Back => "back",
+            GameAction::Teleport => "teleport",
+            GameAction::Radial => "radial",
+        }
+    }
+
+    /// Parses a name case-insensitively, trimming surrounding whitespace.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let lower = name.trim().to_ascii_lowercase();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|action| action.name() == lower)
+    }
+}
+
+impl fmt::Display for GameAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Error returned when parsing an unknown [`GameAction`] name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseGameActionError {
+    input: String,
+}
+
+impl ParseGameActionError {
+    pub fn input(&self) -> &str {
+        &self.input
+    }
+}
+
+impl fmt::Display for ParseGameActionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "unknown game action {:?} (expected one of: move, turn, attack, use, sprint, jump, sneak, inventory, menu, pause, drop, back, teleport, radial)",
+            self.input
+        )
+    }
+}
+
+impl std::error::Error for ParseGameActionError {}
+
+impl FromStr for GameAction {
+    type Err = ParseGameActionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_name(s).ok_or_else(|| ParseGameActionError {
+            input: s.to_string(),
+        })
+    }
+}
+
+/// What each physical control does. `None` disables a control.
+///
+/// Missing JSON fields keep their defaults, so a config only lists overrides.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionBindings {
+    pub left_stick: Option<GameAction>,
+    pub right_stick: Option<GameAction>,
+    pub right_trigger: Option<GameAction>,
+    pub left_trigger: Option<GameAction>,
+    pub right_grip: Option<GameAction>,
+    pub left_grip: Option<GameAction>,
+    pub a: Option<GameAction>,
+    pub b: Option<GameAction>,
+    pub x: Option<GameAction>,
+    pub y: Option<GameAction>,
+    pub menu: Option<GameAction>,
+    pub oculus: Option<GameAction>,
+    pub right_stick_click: Option<GameAction>,
+}
+
+impl Default for ActionBindings {
+    fn default() -> Self {
+        Self {
+            left_stick: Some(GameAction::Move),
+            right_stick: Some(GameAction::Turn),
+            right_trigger: Some(GameAction::Attack),
+            left_trigger: Some(GameAction::Use),
+            right_grip: Some(GameAction::Use),
+            left_grip: Some(GameAction::Sprint),
+            a: Some(GameAction::Jump),
+            b: Some(GameAction::Sneak),
+            x: Some(GameAction::Drop),
+            y: Some(GameAction::Inventory),
+            menu: Some(GameAction::Pause),
+            oculus: Some(GameAction::Back),
+            right_stick_click: Some(GameAction::Sneak),
+        }
+    }
+}
+
+/// Serde configuration for Touch Plus input mapping.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InputConfig {
+    /// Radial deadzone for both sticks, `0..=0.9` (default `0.15`).
+    pub deadzone: f32,
+    /// Analog trigger/grip press threshold, `0.01..=1.0` (default `0.5`).
+    pub trigger_threshold: f32,
+    /// When true, the game should latch Sneak on B's rising edge (instead of holding it
+    /// while B is down). [`Edges`] supplies that edge.
+    pub sneak_toggle: bool,
+    pub bindings: ActionBindings,
+}
+
+impl Default for InputConfig {
+    fn default() -> Self {
+        Self {
+            deadzone: 0.15,
+            trigger_threshold: 0.5,
+            sneak_toggle: true,
+            bindings: ActionBindings::default(),
+        }
+    }
+}
+
+impl InputConfig {
+    /// Clamps deadzone and trigger threshold into their supported ranges.
+    pub fn sanitize(&mut self) {
+        self.deadzone = sanitize_range(self.deadzone, 0.15, 0.0, 0.9);
+        self.trigger_threshold = sanitize_range(self.trigger_threshold, 0.5, 0.01, 1.0);
+    }
+
+    pub fn action_bits(&self, frame: &VrInputFrame) -> u32 {
+        action_bits(self, frame)
+    }
+
+    pub fn move_vector(&self, frame: &VrInputFrame) -> [f32; 2] {
+        move_vector(frame.left_stick, self.deadzone)
+    }
+
+    pub fn look_delta(&self, frame: &VrInputFrame, speed_rad_s: f32, dt: f32) -> [f32; 2] {
+        look_delta(frame.right_stick, self.deadzone, speed_rad_s, dt)
+    }
+}
+
+fn sanitize_range(value: f32, default: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default
+    }
+}
+
+/// Applies a radial deadzone and rescales the remaining travel to `0..=1`.
+///
+/// Inside (or on) the deadzone the result is `[0.0, 0.0]`. Direction is preserved, values
+/// outside the unit circle are clamped to unit length, and invalid inputs produce zero.
+pub fn apply_radial_deadzone(stick: [f32; 2], deadzone: f32) -> [f32; 2] {
+    if !stick[0].is_finite() || !stick[1].is_finite() || !deadzone.is_finite() || deadzone >= 1.0 {
+        return [0.0, 0.0];
+    }
+    let deadzone = deadzone.max(0.0);
+    let length = (stick[0] * stick[0] + stick[1] * stick[1]).sqrt();
+    if !length.is_finite() || length <= deadzone {
+        return [0.0, 0.0];
+    }
+    let rescaled = ((length - deadzone) / (1.0 - deadzone)).clamp(0.0, 1.0);
+    let scale = rescaled / length;
+    [stick[0] * scale, stick[1] * scale]
+}
+
+/// Left-stick movement vector ([x] strafe right, [y] forward) with a radial deadzone.
+pub fn move_vector(left_stick: [f32; 2], deadzone: f32) -> [f32; 2] {
+    apply_radial_deadzone(left_stick, deadzone)
+}
+
+/// Right-stick look delta `[yaw, pitch]` in radians for this frame.
+///
+/// Both axes use the same radial deadzone as movement, then scale by `speed_rad_s * dt`.
+/// Positive yaw turns right in this crate's yaw convention and positive pitch looks up;
+/// match [`crate::math::look_yaw_pitch`]. Non-positive `speed_rad_s` or `dt` yields zero.
+pub fn look_delta(right_stick: [f32; 2], deadzone: f32, speed_rad_s: f32, dt: f32) -> [f32; 2] {
+    if !speed_rad_s.is_finite() || !dt.is_finite() || speed_rad_s <= 0.0 || dt <= 0.0 {
+        return [0.0, 0.0];
+    }
+    let stick = apply_radial_deadzone(right_stick, deadzone);
+    let yaw = stick[0] * speed_rad_s * dt;
+    let pitch = stick[1] * speed_rad_s * dt;
+    if yaw.is_finite() && pitch.is_finite() {
+        [yaw, pitch]
+    } else {
+        [0.0, 0.0]
+    }
+}
+
+fn trigger_down(frame: &VrInputFrame, hand: VrHand, threshold: f32) -> bool {
+    frame.trigger(hand) >= threshold || frame.is_pressed(hand, VrButton::Trigger)
+}
+
+fn grip_down(frame: &VrInputFrame, hand: VrHand, threshold: f32) -> bool {
+    frame.grip(hand) >= threshold || frame.is_pressed(hand, VrButton::Grip)
+}
+
+fn or_action(bits: &mut u32, action: Option<GameAction>, held: bool) {
+    if held && let Some(action) = action {
+        *bits |= action.bit();
+    }
+}
+
+/// The held game actions as a bitmask of [`GameAction::bit`] values.
+///
+/// Sticks contribute their bound action whenever the deadzoned stick is deflected. Triggers
+/// and grips count as down at `trigger_threshold` or when their digital button bit is set.
+/// A/B are read from the right controller, X/Y from the left, Menu and Oculus from either.
+/// This function is stateless: a `sneak_toggle` latch or snap-turn hysteresis belongs in the
+/// caller (see [`Edges`] and [`snap_requested`]).
+pub fn action_bits(config: &InputConfig, frame: &VrInputFrame) -> u32 {
+    let deadzone = sanitize_range(config.deadzone, 0.15, 0.0, 0.9);
+    let threshold = sanitize_range(config.trigger_threshold, 0.5, 0.01, 1.0);
+    let bindings = &config.bindings;
+    let mut bits = 0u32;
+
+    let movement = move_vector(frame.left_stick, deadzone);
+    or_action(
+        &mut bits,
+        bindings.left_stick,
+        movement[0] != 0.0 || movement[1] != 0.0,
+    );
+    let look = apply_radial_deadzone(frame.right_stick, deadzone);
+    or_action(
+        &mut bits,
+        bindings.right_stick,
+        look[0] != 0.0 || look[1] != 0.0,
+    );
+
+    or_action(
+        &mut bits,
+        bindings.left_trigger,
+        trigger_down(frame, VrHand::Left, threshold),
+    );
+    or_action(
+        &mut bits,
+        bindings.right_trigger,
+        trigger_down(frame, VrHand::Right, threshold),
+    );
+    or_action(
+        &mut bits,
+        bindings.left_grip,
+        grip_down(frame, VrHand::Left, threshold),
+    );
+    or_action(
+        &mut bits,
+        bindings.right_grip,
+        grip_down(frame, VrHand::Right, threshold),
+    );
+
+    or_action(
+        &mut bits,
+        bindings.a,
+        frame.is_pressed(VrHand::Right, VrButton::A),
+    );
+    or_action(
+        &mut bits,
+        bindings.b,
+        frame.is_pressed(VrHand::Right, VrButton::B),
+    );
+    or_action(
+        &mut bits,
+        bindings.x,
+        frame.is_pressed(VrHand::Left, VrButton::X),
+    );
+    or_action(
+        &mut bits,
+        bindings.y,
+        frame.is_pressed(VrHand::Left, VrButton::Y),
+    );
+    or_action(
+        &mut bits,
+        bindings.menu,
+        frame.is_pressed(VrHand::Left, VrButton::Menu)
+            || frame.is_pressed(VrHand::Right, VrButton::Menu),
+    );
+    or_action(
+        &mut bits,
+        bindings.oculus,
+        frame.is_pressed(VrHand::Left, VrButton::Oculus)
+            || frame.is_pressed(VrHand::Right, VrButton::Oculus),
+    );
+    or_action(
+        &mut bits,
+        bindings.right_stick_click,
+        frame.is_pressed(VrHand::Right, VrButton::StickClick),
+    );
+
+    bits
+}
+
+/// Rising/falling edges of held action masks across updates.
+///
+/// Feed [`Edges::update`] with the result of [`action_bits`] (or use
+/// [`Edges::update_actions`]); read the masks or the per-action helpers for the transition
+/// that update observed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Edges {
+    held: u32,
+    pressed: u32,
+    released: u32,
+}
+
+impl Edges {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a new held mask and returns the actions that became held this update.
+    pub fn update(&mut self, held: u32) -> u32 {
+        self.pressed = held & !self.held;
+        self.released = self.held & !held;
+        self.held = held;
+        self.pressed
+    }
+
+    /// Evaluates `config`/`frame` and advances the edges.
+    pub fn update_actions(&mut self, config: &InputConfig, frame: &VrInputFrame) -> u32 {
+        let held = action_bits(config, frame);
+        self.update(held)
+    }
+
+    /// Held action mask after the last update.
+    pub fn held(&self) -> u32 {
+        self.held
+    }
+
+    /// Actions that rose on the last update.
+    pub fn pressed(&self) -> u32 {
+        self.pressed
+    }
+
+    /// Actions that fell on the last update.
+    pub fn released(&self) -> u32 {
+        self.released
+    }
+
+    pub fn is_held(&self, action: GameAction) -> bool {
+        self.held & action.bit() != 0
+    }
+
+    pub fn just_pressed(&self, action: GameAction) -> bool {
+        self.pressed & action.bit() != 0
+    }
+
+    pub fn just_released(&self, action: GameAction) -> bool {
+        self.released & action.bit() != 0
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Right-stick snap-turn request with hysteresis, returning the turn direction.
+///
+/// Returns `Some(1.0)` for a right push and `Some(-1.0)` for a left push at most once per
+/// push; the state stays disarmed (also across a threshold crossing in a new direction)
+/// until the stick returns within `release` of centre. Multiply the direction by the snap
+/// step in radians.
+pub fn snap_requested(
+    state: &mut SnapTurnState,
+    stick_x: f32,
+    threshold: f32,
+    release: f32,
+) -> Option<f32> {
+    state.snap_turn_direction(stick_x, threshold, release)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_close(a: f32, b: f32, eps: f32) {
+        assert!((a - b).abs() <= eps, "{a} != {b} (eps {eps})");
+    }
+
+    #[test]
+    fn default_bindings_map_every_touch_plus_control() {
+        let config = InputConfig::default();
+        assert_eq!(config.deadzone, 0.15);
+        assert_eq!(config.trigger_threshold, 0.5);
+        assert!(config.sneak_toggle);
+        let bindings = &config.bindings;
+        assert_eq!(bindings.left_stick, Some(GameAction::Move));
+        assert_eq!(bindings.right_stick, Some(GameAction::Turn));
+        assert_eq!(bindings.right_trigger, Some(GameAction::Attack));
+        assert_eq!(bindings.left_trigger, Some(GameAction::Use));
+        assert_eq!(bindings.right_grip, Some(GameAction::Use));
+        assert_eq!(bindings.left_grip, Some(GameAction::Sprint));
+        assert_eq!(bindings.a, Some(GameAction::Jump));
+        assert_eq!(bindings.b, Some(GameAction::Sneak));
+        assert_eq!(bindings.x, Some(GameAction::Drop));
+        assert_eq!(bindings.y, Some(GameAction::Inventory));
+        assert_eq!(bindings.menu, Some(GameAction::Pause));
+        assert_eq!(bindings.oculus, Some(GameAction::Back));
+        assert_eq!(bindings.right_stick_click, Some(GameAction::Sneak));
+
+        let bits = |frame: VrInputFrame| action_bits(&config, &frame);
+        assert_eq!(bits(VrInputFrame::default()), 0);
+        assert_eq!(
+            bits(VrInputFrame {
+                left_stick: [1.0, 0.0],
+                ..Default::default()
+            }),
+            GameAction::Move.bit()
+        );
+        assert_eq!(
+            bits(VrInputFrame {
+                right_stick: [0.0, 1.0],
+                ..Default::default()
+            }),
+            GameAction::Turn.bit()
+        );
+        assert_eq!(
+            bits(VrInputFrame {
+                right_trigger: 1.0,
+                ..Default::default()
+            }),
+            GameAction::Attack.bit()
+        );
+        assert_eq!(
+            bits(VrInputFrame {
+                left_trigger: 1.0,
+                ..Default::default()
+            }),
+            GameAction::Use.bit()
+        );
+        assert_eq!(
+            bits(VrInputFrame {
+                right_grip: 1.0,
+                ..Default::default()
+            }),
+            GameAction::Use.bit()
+        );
+        assert_eq!(
+            bits(VrInputFrame {
+                left_grip: 1.0,
+                ..Default::default()
+            }),
+            GameAction::Sprint.bit()
+        );
+        assert_eq!(
+            bits(VrInputFrame::default().with_pressed(VrHand::Right, VrButton::A)),
+            GameAction::Jump.bit()
+        );
+        assert_eq!(
+            bits(VrInputFrame::default().with_pressed(VrHand::Right, VrButton::B)),
+            GameAction::Sneak.bit()
+        );
+        assert_eq!(
+            bits(VrInputFrame::default().with_pressed(VrHand::Left, VrButton::X)),
+            GameAction::Drop.bit()
+        );
+        assert_eq!(
+            bits(VrInputFrame::default().with_pressed(VrHand::Left, VrButton::Y)),
+            GameAction::Inventory.bit()
+        );
+        assert_eq!(
+            bits(VrInputFrame::default().with_pressed(VrHand::Left, VrButton::Menu)),
+            GameAction::Pause.bit()
+        );
+        assert_eq!(
+            bits(VrInputFrame::default().with_pressed(VrHand::Right, VrButton::Menu)),
+            GameAction::Pause.bit()
+        );
+        assert_eq!(
+            bits(VrInputFrame::default().with_pressed(VrHand::Left, VrButton::Oculus)),
+            GameAction::Back.bit()
+        );
+        assert_eq!(
+            bits(VrInputFrame::default().with_pressed(VrHand::Right, VrButton::Oculus)),
+            GameAction::Back.bit()
+        );
+        assert_eq!(
+            bits(VrInputFrame::default().with_pressed(VrHand::Right, VrButton::StickClick)),
+            GameAction::Sneak.bit()
+        );
+        // Digital trigger/grip bits mirror the analog inputs.
+        assert_eq!(
+            bits(VrInputFrame::default().with_pressed(VrHand::Right, VrButton::Trigger)),
+            GameAction::Attack.bit()
+        );
+        assert_eq!(
+            bits(VrInputFrame::default().with_pressed(VrHand::Left, VrButton::Grip)),
+            GameAction::Sprint.bit()
+        );
+        // Hand-specific buttons don't fire from the wrong controller.
+        assert_eq!(
+            bits(VrInputFrame::default().with_pressed(VrHand::Left, VrButton::A)),
+            0
+        );
+        assert_eq!(
+            bits(VrInputFrame::default().with_pressed(VrHand::Left, VrButton::StickClick)),
+            0
+        );
+        assert_eq!(
+            bits(VrInputFrame::default().with_pressed(VrHand::Right, VrButton::ThumbRest)),
+            0
+        );
+    }
+
+    #[test]
+    fn config_overrides_and_unbinds_bindings() {
+        let config: InputConfig = serde_json::from_str(
+            r#"{
+                "deadzone": 0.3,
+                "bindings": {
+                    "a": "use",
+                    "right_trigger": null,
+                    "right_stick_click": "radial"
+                }
+            }"#,
+        )
+        .expect("valid partial input config");
+        assert_eq!(config.deadzone, 0.3);
+        assert_eq!(config.trigger_threshold, 0.5);
+        assert!(config.sneak_toggle);
+        assert_eq!(config.bindings.a, Some(GameAction::Use));
+        assert_eq!(config.bindings.left_stick, Some(GameAction::Move));
+        assert_eq!(config.bindings.right_trigger, None);
+        assert_eq!(config.bindings.right_stick_click, Some(GameAction::Radial));
+        assert_eq!(
+            action_bits(
+                &config,
+                &VrInputFrame::default().with_pressed(VrHand::Right, VrButton::A)
+            ),
+            GameAction::Use.bit()
+        );
+        assert_eq!(
+            action_bits(
+                &config,
+                &VrInputFrame {
+                    right_trigger: 1.0,
+                    ..Default::default()
+                }
+            ),
+            0
+        );
+        assert_eq!(
+            action_bits(
+                &config,
+                &VrInputFrame::default().with_pressed(VrHand::Right, VrButton::StickClick)
+            ),
+            GameAction::Radial.bit()
+        );
+        // The overridden deadzone also applies to the stick->action threshold.
+        assert_eq!(
+            action_bits(
+                &config,
+                &VrInputFrame {
+                    left_stick: [0.25, 0.0],
+                    ..Default::default()
+                }
+            ),
+            0
+        );
+        assert_eq!(
+            action_bits(
+                &config,
+                &VrInputFrame {
+                    left_stick: [0.8, 0.0],
+                    ..Default::default()
+                }
+            ),
+            GameAction::Move.bit()
+        );
+
+        // Round-trip through serde.
+        let json = serde_json::to_string(&config).expect("serialize input config");
+        let back: InputConfig = serde_json::from_str(&json).expect("deserialize input config");
+        assert_eq!(back, config);
+        let mut sanitized = config;
+        sanitized.deadzone = 5.0;
+        sanitized.trigger_threshold = f32::NAN;
+        sanitized.sanitize();
+        assert_eq!(sanitized.deadzone, 0.9);
+        assert_eq!(sanitized.trigger_threshold, 0.5);
+    }
+
+    #[test]
+    fn deadzone_shapes_move_and_look_vectors() {
+        let dz = 0.2;
+        assert_eq!(move_vector([0.1, 0.1], dz), [0.0, 0.0]);
+        assert_eq!(move_vector([0.2, 0.0], dz), [0.0, 0.0]);
+        assert_eq!(move_vector([f32::NAN, 0.0], dz), [0.0, 0.0]);
+        assert_eq!(move_vector([1.0, 0.0], 1.0), [0.0, 0.0]);
+        let moved = move_vector([0.5, 0.0], dz);
+        assert_close(moved[0], 0.375, 1e-6);
+        assert_eq!(moved[1], 0.0);
+        let negative = move_vector([-0.6, 0.0], dz);
+        assert_close(negative[0], -0.5, 1e-6);
+        let diagonal = move_vector([1.0, 1.0], dz);
+        assert_close(
+            (diagonal[0] * diagonal[0] + diagonal[1] * diagonal[1]).sqrt(),
+            1.0,
+            1e-6,
+        );
+        assert_close(diagonal[0], diagonal[1], 1e-6);
+        assert_eq!(move_vector([-0.5, 0.0], -1.0), [-0.5, 0.0]);
+
+        let rate = 90f32.to_radians();
+        let turn = look_delta([1.0, 0.0], dz, rate, 0.5);
+        assert_close(turn[0], rate * 0.5, 1e-6);
+        assert_eq!(turn[1], 0.0);
+        let up = look_delta([0.0, 1.0], dz, rate, 0.5);
+        assert_eq!(up[0], 0.0);
+        assert_close(up[1], rate * 0.5, 1e-6);
+        assert_eq!(look_delta([0.1, 0.1], dz, rate, 0.5), [0.0, 0.0]);
+        assert_eq!(look_delta([1.0, 0.0], dz, rate, 0.0), [0.0, 0.0]);
+        assert_eq!(look_delta([1.0, 0.0], dz, rate, -0.5), [0.0, 0.0]);
+        assert_eq!(look_delta([1.0, 0.0], dz, -rate, 0.5), [0.0, 0.0]);
+
+        let config = InputConfig::default();
+        let frame = VrInputFrame {
+            left_stick: [1.0, 0.0],
+            right_stick: [0.0, -1.0],
+            ..Default::default()
+        };
+        assert!(config.move_vector(&frame)[0] > 0.0);
+        assert!(config.look_delta(&frame, rate, 0.25)[1] < 0.0);
+    }
+
+    #[test]
+    fn edges_detect_trigger_and_click_flanks() {
+        let config = InputConfig::default();
+        let mut edges = Edges::new();
+        let mut frame = VrInputFrame::default();
+        assert_eq!(edges.update_actions(&config, &frame), 0);
+        assert!(!edges.just_pressed(GameAction::Attack));
+
+        // Analog trigger rising through the threshold is a single flank.
+        frame.right_trigger = 0.4;
+        assert_eq!(edges.update_actions(&config, &frame), 0);
+        frame.right_trigger = 0.7;
+        assert_eq!(
+            edges.update_actions(&config, &frame),
+            GameAction::Attack.bit()
+        );
+        assert!(edges.just_pressed(GameAction::Attack));
+        assert!(edges.is_held(GameAction::Attack));
+        assert!(!edges.just_pressed(GameAction::Jump));
+        frame.right_trigger = 0.9;
+        assert_eq!(edges.update_actions(&config, &frame), 0);
+        assert!(!edges.just_pressed(GameAction::Attack));
+        // Releasing drops the action and reports the falling edge.
+        frame.right_trigger = 0.0;
+        assert_eq!(edges.update_actions(&config, &frame), 0);
+        assert!(edges.just_released(GameAction::Attack));
+        assert!(!edges.is_held(GameAction::Attack));
+
+        // Digital click A: pressed once, held, released, pressed again.
+        frame = VrInputFrame::default().with_pressed(VrHand::Right, VrButton::A);
+        assert_eq!(
+            edges.update_actions(&config, &frame),
+            GameAction::Jump.bit()
+        );
+        assert!(edges.just_pressed(GameAction::Jump));
+        assert_eq!(edges.update_actions(&config, &frame), 0);
+        assert!(!edges.just_pressed(GameAction::Jump));
+        frame.set_pressed(VrHand::Right, VrButton::A, false);
+        assert_eq!(edges.update_actions(&config, &frame), 0);
+        assert!(edges.just_released(GameAction::Jump));
+        frame.set_pressed(VrHand::Right, VrButton::A, true);
+        assert_eq!(
+            edges.update_actions(&config, &frame),
+            GameAction::Jump.bit()
+        );
+        assert!(edges.just_pressed(GameAction::Jump));
+        // Masks match the helpers.
+        assert_eq!(edges.held(), GameAction::Jump.bit());
+        assert_eq!(edges.pressed(), GameAction::Jump.bit());
+        assert_eq!(edges.released(), 0);
+        edges.reset();
+        assert_eq!(edges.held(), 0);
+    }
+
+    #[test]
+    fn snap_requested_fires_once_per_push_until_released() {
+        let mut state = SnapTurnState::new();
+        assert_eq!(snap_requested(&mut state, 0.3, 0.6, 0.25), None);
+        assert_eq!(snap_requested(&mut state, 0.7, 0.6, 0.25), Some(1.0));
+        // Holding or pushing harder does not repeat the snap.
+        assert_eq!(snap_requested(&mut state, 0.9, 0.6, 0.25), None);
+        assert_eq!(snap_requested(&mut state, 0.4, 0.6, 0.25), None);
+        // Returning to release re-arms silently.
+        assert_eq!(snap_requested(&mut state, 0.2, 0.6, 0.25), None);
+        assert_eq!(snap_requested(&mut state, 0.7, 0.6, 0.25), Some(1.0));
+        assert_eq!(snap_requested(&mut state, 0.0, 0.6, 0.25), None);
+        // Left push gives the opposite sign.
+        assert_eq!(snap_requested(&mut state, -0.8, 0.6, 0.25), Some(-1.0));
+        assert_eq!(snap_requested(&mut state, -0.9, 0.6, 0.25), None);
+        assert_eq!(snap_requested(&mut state, -0.1, 0.6, 0.25), None);
+        assert_eq!(snap_requested(&mut state, 0.65, 0.6, 0.25), Some(1.0));
+    }
+
+    #[test]
+    fn game_action_round_trips_name_and_serde() {
+        for action in GameAction::ALL {
+            let name = action.to_string();
+            assert_eq!(name, action.name());
+            assert_eq!(name.parse::<GameAction>(), Ok(action));
+            let json = serde_json::to_string(&action).expect("serialize action");
+            assert_eq!(json, format!("\"{name}\""));
+            let parsed: GameAction = serde_json::from_str(&json).expect("deserialize action");
+            assert_eq!(parsed, action);
+        }
+        assert_eq!("  Attack ".parse::<GameAction>(), Ok(GameAction::Attack));
+        let error = "warp".parse::<GameAction>().expect_err("unknown action");
+        assert_eq!(error.input(), "warp");
+        assert!(error.to_string().contains("warp"));
+    }
+}

@@ -624,3 +624,11 @@ Copyright (c) 2026 Ludovic Marie and the Horizon contributors.
   load (`loading_frame_due` in `game/runtime/loading_screen.rs`), from its commit f5cf0231bc.
 - Shadow maps of at most 4096 on Android (`shadow_side_limit` in `gfx/pack_shadow.rs`), from
   `max_shadow` in its `gfx/pack_shadow.rs` and `gfx/native_shadow.rs`.
+
+## Khronos OpenXR loader (VRustCraft VR builds)
+
+`packaging/vr/vendor/openxr/libopenxr_loader.so` is the Android arm64-v8a loader from the Khronos
+OpenXR-SDK-Source release 1.1.65 (`openxr_loader_for_android-1.1.65.aar`), copied unmodified.
+Copyright (c) 2017-2026 The Khronos Group Inc. and contributors. Licensed under the Apache License,
+Version 2.0 (the full license text is in `packaging/vr/vendor/openxr/LICENSE`); the loader AAR's
+manifest also offers MIT. Source: <https://github.com/KhronosGroup/OpenXR-SDK-Source>.

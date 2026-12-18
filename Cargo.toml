@@ -6,6 +6,7 @@ members = [
     "crates/horizon-mod-vocab",
     "crates/horizon-game-discovery",
     "crates/horizon-cosmetics",
+    "crates/horizon-xr",
     "crates/horizon-telemetry",
     "crates/horizon-hooks",
     "crates/horizon-mod-host",
@@ -76,6 +77,7 @@ members = [
     "crates/horizon-shader-api",
     "crates/horizon-release-sign",
     "crates/starling-account",
+    "crates/vr-probe",
     "crates/horizon-mod-deps",
     "xtask",
 ]

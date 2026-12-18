@@ -1,0 +1,16 @@
+#version 450
+
+// Fullscreen triangle: no vertex buffer, covers the viewport in one draw.
+const vec2 POSITIONS[3] = vec2[3](
+    vec2(-1.0, -1.0),
+    vec2( 3.0, -1.0),
+    vec2(-1.0,  3.0)
+);
+
+layout(location = 0) out vec2 v_ndc;
+
+void main() {
+    vec2 p = POSITIONS[gl_VertexIndex];
+    v_ndc = p;
+    gl_Position = vec4(p, 1.0, 1.0);
+}
