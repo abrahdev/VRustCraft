@@ -1256,6 +1256,9 @@ pub struct Renderer {
     vr: bool,
     /// The eye `render_eye` is drawing right now (`views` uses it instead of the screen view).
     vr_eye: Option<View>,
+    /// Depth target for a VR eye target whose size differs from `config`, cached by size
+    /// across `render_eye` calls instead of made anew for every eye of every frame.
+    vr_depth: Option<([u32; 2], wgpu::TextureView)>,
     /// Offscreen submissions still on the GPU: at most two frames run ahead.
     in_flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
     /// Splitscreen: the caller waits for the GPU once every player has submitted
@@ -2343,6 +2346,33 @@ pub struct VrGpuInit {
     pub width: u32,
     pub height: u32,
 }
+/// Checks the eye format and size of a `VrGpuInit` (`render_eye`'s target contract): a
+/// non-sRGB format and a non-zero size within `max_side`, the device's texture limit.
+fn validate_vr_gpu(
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    max_side: u32,
+) -> Result<()> {
+    if format != format.remove_srgb_suffix() {
+        return Err(format!(
+            "VR GPU format {format:?} has an sRGB suffix; render_eye requires a non-sRGB format"
+        )
+        .into());
+    }
+    if width == 0 || height == 0 {
+        return Err(
+            format!("VR GPU eye texture size must be non-zero (got {width}x{height})").into(),
+        );
+    }
+    if width > max_side || height > max_side {
+        return Err(format!(
+            "VR GPU eye texture size {width}x{height} exceeds this device's maximum {max_side}"
+        )
+        .into());
+    }
+    Ok(())
+}
 /// Logs the adapter and records it for crash reports.
 #[derive(Clone, Debug, Default)]
 pub struct Adapter {
@@ -3002,10 +3032,30 @@ impl Renderer {
         vr: Option<VrGpuInit>,
     ) -> Result<Self> {
         let vr_mode = vr.is_some();
+        if let Some(vr) = vr.as_ref() {
+            validate_vr_gpu(
+                vr.format,
+                vr.width,
+                vr.height,
+                vr.device.limits().max_texture_dimension_2d,
+            )?;
+        }
         let vr_format = vr.as_ref().map(|vr| vr.format);
         let vr_size = vr
             .as_ref()
-            .map(|vr| winit::dpi::PhysicalSize::new(vr.width.max(1), vr.height.max(1)));
+            .map(|vr| winit::dpi::PhysicalSize::new(vr.width, vr.height));
+        // VR draws an SDR eye target with no shader pack: force the request's SDR/no-pack
+        // flags and the flat-draw pack state whatever the picked pack asked for.
+        let request = if vr_mode {
+            output::FrameRequest {
+                linear_pack: false,
+                linear_blend: false,
+                hdr_float: false,
+            }
+        } else {
+            request
+        };
+        let shader_pack = shader_pack && !vr_mode;
         // VR brings its own device and eye textures; there is no window surface to wait for
         // and neither the boot renderer nor a previous renderer takes part.
         let boot = if vr_mode { None } else { boot };
@@ -3135,8 +3185,16 @@ impl Renderer {
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::COPY_DST,
                 format,
-                width: size.width.clamp(1, max_side),
-                height: size.height.clamp(1, max_side),
+                width: if vr_mode {
+                    size.width
+                } else {
+                    size.width.clamp(1, max_side)
+                },
+                height: if vr_mode {
+                    size.height
+                } else {
+                    size.height.clamp(1, max_side)
+                },
                 present_mode: wgpu::PresentMode::Immediate,
                 desired_maximum_frame_latency: 2,
                 alpha_mode: wgpu::CompositeAlphaMode::Opaque,
@@ -3159,7 +3217,9 @@ impl Renderer {
             }
             (config, Vec::new(), hdr_output)
         };
-        let offscreen = (surface.is_none() && !waits_for_window)
+        // A VR renderer draws into the per-eye texture `render_eye` hands it; no internal
+        // offscreen target is made for it.
+        let offscreen = (surface.is_none() && !waits_for_window && !vr_mode)
             .then(|| Self::offscreen_target(&device, &config));
         let wide_ok = draws_wide_frame(
             device.features(),
@@ -3189,6 +3249,13 @@ impl Renderer {
             held: output::held(settings, hdr_driver.as_deref()),
         };
         let frame = output::resolve_frame(settings, request, output_caps, display, config.format);
+        if vr_mode && frame.format != config.format {
+            return Err(format!(
+                "VR frame format {:?} does not match the eye target format {:?}",
+                frame.format, config.format
+            )
+            .into());
+        }
         let (frame_format, hud_coverage, overlay_format) =
             (frame.format, frame.hud_layer, frame.overlay_format);
         let linear_light = frame.linear_light;
@@ -5415,6 +5482,7 @@ impl Renderer {
             offscreen,
             vr: vr_mode,
             vr_eye: None,
+            vr_depth: None,
             in_flight: std::collections::VecDeque::new(),
             paced_elsewhere: false,
             first_frame: if previous.is_none() {
@@ -7460,12 +7528,21 @@ impl Renderer {
     }
     /// The frame a renderer made now would draw in (`output::resolve_frame`) for `settings`
     /// and the pack's `request`, with what this renderer's destination offers and its display
-    /// reports.
+    /// reports. A VR renderer always resolves the SDR, no-pack frame it was made with.
     pub fn requested_frame(
         &self,
         settings: &crate::graphics::Graphics,
         request: output::FrameRequest,
     ) -> output::FrameConfiguration {
+        let request = if self.vr {
+            output::FrameRequest {
+                linear_pack: false,
+                linear_blend: false,
+                hdr_float: false,
+            }
+        } else {
+            request
+        };
         output::resolve_frame(
             settings,
             request,
@@ -8206,10 +8283,15 @@ impl Renderer {
         self.mipmaps = levels;
         self.rebuild_terrain_group();
     }
+    /// The views a draw uses: the VR eye while `render_eye` is drawing one, else the flat
+    /// screen view. `ViewSet::stereo` is not consumed by `draw_frame` yet: each eye draws in
+    /// its own `render_eye` call with a single view, whose frustum is the conservative cull.
     fn eye_views(vr_eye: Option<View>, screen: impl FnOnce() -> View) -> ViewSet {
         ViewSet::single(vr_eye.unwrap_or_else(screen))
     }
     /// The views `render` draws `frame` from (a VR eye alone while `render_eye` is drawing one).
+    /// `ViewSet::stereo` is not consumed by `draw_frame` yet: each eye is a single-view draw
+    /// with its own conservative `cull` view.
     pub fn views(&self, frame: &Frame) -> ViewSet {
         Self::eye_views(self.vr_eye, || {
             self.screen_view(frame.fov_degrees, frame.yaw, frame.pitch, frame.depth_far)
@@ -8217,7 +8299,9 @@ impl Renderer {
     }
     /// The frusta `render` will cull with from `camera`, for culling geometry built before the
     /// frame (entities, block entities) the same way: the camera's and this frame's world
-    /// views', which it asks the mods for (once a frame, `view_sections`).
+    /// views', which it asks the mods for (once a frame, `view_sections`). Uses the fixed VR
+    /// eye while `render_eye` draws one, else the flat screen view (and `ViewSet::stereo` is
+    /// not consumed by `draw_frame` yet: each eye culls with its own view).
     pub fn camera_frustum(
         &mut self,
         camera: DVec3,
@@ -8227,14 +8311,15 @@ impl Renderer {
         bob: Mat4,
         depth_far: f32,
     ) -> JoinedFrusta {
-        let views = ViewSet::single(self.screen_view(fov_degrees, yaw, pitch, depth_far));
+        let screen = self.screen_view(fov_degrees, yaw, pitch, depth_far);
+        let views = Self::eye_views(self.vr_eye, || screen);
         let planes = frustum(views.cull().view_proj(bob));
         self.ask_world_views(camera, depth_far, Frustum { planes })
     }
     /// A conservative view for geometry built before TAA chooses this frame's
     /// jitter. Cover a whole rendered pixel on each side, at the configured
     /// resolution scale/upscale, rather than borrowing the previous frame's size.
-    /// With `camera_frustum`'s world views.
+    /// With `camera_frustum`'s world views (and its fixed VR eye, if any).
     pub fn camera_frustum_with_jitter(
         &self,
         fov_degrees: f32,
@@ -8243,7 +8328,8 @@ impl Renderer {
         bob: Mat4,
         depth_far: f32,
     ) -> JoinedFrusta {
-        let views = ViewSet::single(self.screen_view(fov_degrees, yaw, pitch, depth_far));
+        let screen = self.screen_view(fov_degrees, yaw, pitch, depth_far);
+        let views = Self::eye_views(self.vr_eye, || screen);
         let size = self
             .world_post
             .taa_render_size([self.config.width, self.config.height]);
@@ -8404,12 +8490,19 @@ impl Renderer {
             None => self.draw_frame(frame, None, self.output),
         };
         self.finish_prepared_frame();
-        // A frame that was not drawn still submits the section copies and
-        // atlas patches (glyphs, skins, maps), which the caller already took.
         if self.device_lost() {
             return Err("the graphics device was lost".into());
         }
-        if !matches!(rendered, Ok(true)) && !frame.hud.patches.is_empty() {
+        self.finish_frame_uploads(frame, matches!(rendered, Ok(true)));
+        // A scaled screenshot's frame never reached the window.
+        rendered.map(|drawn| drawn && scaled.is_none())
+    }
+    /// The post-frame queue shared by `render` and `render_eye`: a frame that did not draw
+    /// (`drawn` false: `draw_frame` returned early or failed) still submits the section copies
+    /// and atlas patches (glyphs, skins, maps) the caller already staged, a drawn frame's frame
+    /// left only the section copies; both poll a pending screenshot readback.
+    fn finish_frame_uploads(&mut self, frame: &Frame, drawn: bool) {
+        if !drawn && !frame.hud.patches.is_empty() {
             let section_copies = self.section_copies.take();
             let has_section_copies = section_copies.is_some();
             let mut encoder = section_copies.unwrap_or_else(|| {
@@ -8429,18 +8522,20 @@ impl Renderer {
         } else if let Some(copies) = self.take_section_copies() {
             self.queue.submit([copies]);
         }
-        // A scaled screenshot's frame never reached the window.
-        rendered.map(|drawn| drawn && scaled.is_none())
+        if self.screenshot_result.is_none() {
+            self.screenshot_result = self.screenshot_readbacks.poll();
+        }
     }
     /// Draws `frame` for one VR eye from `view` into `target`, an eye texture of the external
     /// VR GPU (`VrGpuInit`; an OpenXR swapchain image wrapped as a `wgpu::Texture`), without
-    /// touching the window or presenting.
+    /// touching the window or presenting. Only a renderer made with `VrGpuInit` and no window
+    /// surface can draw an eye; any other returns an error.
     ///
     /// `target` must be non-zero sized and have the renderer's frame and output format
     /// (`output.frame.format` and `config.format`). Its size becomes the frame size for this
-    /// draw and every field this call changes (`config` size, `offscreen`, `depth` when the
-    /// size changes, `vr_eye`, `paced_elsewhere`, `hud.zoom`, `world_post.scale`) is restored
-    /// before returning, also on error.
+    /// draw and every field this call changes (`config` size, `offscreen`, `depth` via the
+    /// cached eye depth when the size changes, `vr_eye`, `paced_elsewhere`, `hud.zoom`,
+    /// `world_post.scale`) is restored before returning, also on error.
     ///
     /// Guarantee: on `Ok`, the submission is landed and the GPU has finished with `target`
     /// (`device.poll(Wait)` after draining the submit thread), so the caller may release or
@@ -8451,6 +8546,12 @@ impl Renderer {
         target: &wgpu::Texture,
         view: View,
     ) -> Result<bool> {
+        if !self.vr {
+            return Err("render_eye requires a renderer made with VrGpuInit".into());
+        }
+        if self.surface.is_some() {
+            return Err("render_eye cannot draw to a window surface; use render instead".into());
+        }
         let width = target.width();
         let height = target.height();
         if width == 0 || height == 0 {
@@ -8471,19 +8572,27 @@ impl Renderer {
         let old_size = [self.config.width, self.config.height];
         let resized = [width, height] != old_size;
         let saved_offscreen = self.offscreen.clone();
-        let old_depth = resized.then(|| {
-            let mut config = self.config.clone();
-            config.width = width;
-            config.height = height;
-            let depth = Self::depth(&self.device, &config);
+        let saved_depth = resized.then(|| {
+            let cached = self
+                .vr_depth
+                .as_ref()
+                .is_some_and(|(size, _)| *size == [width, height]);
+            if !cached {
+                let mut config = self.config.clone();
+                config.width = width;
+                config.height = height;
+                let depth = Self::depth(&self.device, &config);
+                self.vr_depth = Some(([width, height], depth));
+            }
+            let depth = self.vr_depth.as_ref().expect("cached above").1.clone();
             std::mem::replace(&mut self.depth, depth)
         });
         let saved_eye = self.vr_eye.replace(view);
         let saved_paced = std::mem::replace(&mut self.paced_elsewhere, true);
-        let saved_zoom =
-            std::mem::replace(&mut self.hud.zoom, width as f32 / old_size[0].max(1) as f32);
-        let saved_scale = self.world_post.scale;
-        self.world_post.scale = saved_scale / saved_scale.max(1.0);
+        // The frame is laid out at the eye target's size with `config` set to it below: HUD
+        // zoom and resolution scale stay at 1 so neither is applied twice.
+        let saved_zoom = std::mem::replace(&mut self.hud.zoom, 1.0);
+        let saved_scale = std::mem::replace(&mut self.world_post.scale, 1.0);
         self.config.width = width;
         self.config.height = height;
         self.offscreen = Some(target.clone());
@@ -8493,32 +8602,42 @@ impl Renderer {
         self.rt_sync(frame.camera);
         let drawn = self.draw_frame(frame, None, self.output);
         self.finish_prepared_frame();
-        let result: Result<bool> = match drawn {
-            Ok(drawn) => {
-                // Land a frame the submit thread took and drain it, then wait for the GPU
-                // itself: `queue.wait()` only waits for the submit thread to submit.
-                self.land_frame();
-                self.queue.wait();
-                let waited = self.device.poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: None,
-                });
-                // Every submission up to this frame is complete on the GPU.
-                self.in_flight.clear();
-                match waited {
-                    Ok(_) => Ok(drawn),
-                    Err(error) => {
-                        Err(format!("the VR eye frame didn't finish on the GPU: {error}").into())
+        let result: Result<bool> = if self.device_lost() {
+            Err("the graphics device was lost".into())
+        } else {
+            // Keep the same post-frame queue as `render` when `draw_frame` returned early or
+            // failed: staged atlas patches, section copies and screenshot readback polling.
+            self.finish_frame_uploads(frame, matches!(drawn, Ok(true)));
+            match drawn {
+                Ok(drawn) => {
+                    // Land a frame the submit thread took and drain it, then wait for the GPU
+                    // itself: `queue.wait()` only waits for the submit thread to submit.
+                    self.land_frame();
+                    self.queue.wait();
+                    let waited = self.device.poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: None,
+                    });
+                    match waited {
+                        Ok(_) => {
+                            // Every submission up to this frame is complete on the GPU.
+                            self.in_flight.clear();
+                            Ok(drawn)
+                        }
+                        Err(error) => Err(format!(
+                            "the VR eye frame didn't finish on the GPU: {error}"
+                        )
+                        .into()),
                     }
                 }
+                Err(error) => Err(error),
             }
-            Err(error) => Err(error),
         };
         // Restore everything this eye draw changed, also when it failed.
         self.config.width = old_size[0];
         self.config.height = old_size[1];
         self.offscreen = saved_offscreen;
-        if let Some(depth) = old_depth {
+        if let Some(depth) = saved_depth {
             self.depth = depth;
         }
         self.vr_eye = saved_eye;
@@ -16089,5 +16208,25 @@ mod vr_eye_tests {
         let flat = Renderer::eye_views(None, || screen);
         assert_eq!(flat.views(), &[screen]);
         assert_eq!(*flat.cull(), screen);
+    }
+
+    #[test]
+    fn vr_gpu_init_requires_a_non_srgb_format_and_a_valid_eye_size() {
+        use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb};
+        assert!(validate_vr_gpu(Bgra8Unorm, 1280, 720, 8192).is_ok());
+        let error = validate_vr_gpu(Bgra8UnormSrgb, 1280, 720, 8192)
+            .expect_err("sRGB eye target")
+            .to_string();
+        assert!(error.contains("non-sRGB"), "{error}");
+        for [width, height] in [[0, 720], [1280, 0]] {
+            let error = validate_vr_gpu(Bgra8Unorm, width, height, 8192)
+                .expect_err("zero-size eye target")
+                .to_string();
+            assert!(error.contains("non-zero"), "{error}");
+        }
+        let error = validate_vr_gpu(Bgra8Unorm, 8193, 720, 8192)
+            .expect_err("oversized eye target")
+            .to_string();
+        assert!(error.contains("exceeds"), "{error}");
     }
 }

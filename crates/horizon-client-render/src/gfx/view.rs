@@ -62,6 +62,8 @@ impl ViewSet {
     /// A stereo frame drawn from `left` and `right`. `cull` is the view whose frustum covers
     /// both eyes (the VR runtime's conservative culling view); `primary` stays the left eye,
     /// which drives the HUD, hand and screen-space effects until the quad-layer UI lands.
+    /// Not consumed by `Renderer::draw_frame` yet: `render_eye` draws one eye at a time with
+    /// a single view and culls with that eye's view.
     pub fn stereo(left: View, right: View, cull: View) -> Self {
         Self {
             views: [left, right],
