@@ -118,6 +118,77 @@ fn negotiate_vk_format(
     Ok(fallback)
 }
 
+/// Non-sRGB UNORM formats the renderer can draw its SDR frame in, in default
+/// preference order. `Renderer::render_eye` requires
+/// `target.format() == output.frame.format == config.format`; for SDR the
+/// frame format is the swapchain format without its sRGB suffix.
+const VR_UNORM_FORMATS: [wgpu::TextureFormat; 2] = [
+    wgpu::TextureFormat::Bgra8Unorm,
+    wgpu::TextureFormat::Rgba8Unorm,
+];
+
+fn is_vr_unorm_format(format: wgpu::TextureFormat) -> bool {
+    VR_UNORM_FORMATS.contains(&format)
+}
+
+/// Negotiate a VR swapchain format from the runtime's supported formats for
+/// `Renderer::render_eye` rendering.
+///
+/// Only non-sRGB UNORM formats are returned (`Bgra8Unorm` or `Rgba8Unorm`):
+/// `render_eye` requires `target.format() == output.frame.format ==
+/// config.format`, and for SDR that format is the swapchain format without
+/// the sRGB suffix. `preferred` (with any sRGB suffix removed) is chosen
+/// first when offered, then `Bgra8Unorm`, then `Rgba8Unorm`. sRGB formats are
+/// never returned while a UNORM format is offered; if the runtime offers
+/// only sRGB (or unknown) formats, [`XrGpuError::NoVrUnormFormat`] is
+/// returned explaining that `render_eye` validation/format would have to
+/// accept sRGB or convert.
+///
+/// Returns `(vk_format, wgpu_format)`: the Vulkan `VkFormat` value from
+/// `runtime_formats` and the matching wgpu texture format for both the
+/// swapchain and the renderer's `VrGpuInit::format`.
+pub fn negotiate_vr_format(
+    runtime_formats: &[u32],
+    preferred: wgpu::TextureFormat,
+) -> Result<(u32, wgpu::TextureFormat), XrGpuError> {
+    let preferred_unorm = preferred.remove_srgb_suffix();
+    for format in [
+        preferred_unorm,
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Rgba8Unorm,
+    ] {
+        if !is_vr_unorm_format(format) {
+            continue;
+        }
+        let Some(vk_format) = wgpu_format_to_vk(format) else {
+            continue;
+        };
+        if runtime_formats.contains(&vk_format) {
+            if format != preferred_unorm {
+                log::warn!(
+                    "OpenXR runtime does not offer preferred VR format {preferred:?}; using {format:?} (VkFormat {vk_format})"
+                );
+            }
+            return Ok((vk_format, format));
+        }
+    }
+    Err(XrGpuError::NoVrUnormFormat {
+        preferred,
+        offered: runtime_formats.to_vec(),
+    })
+}
+
+fn validated_geometry(width: u32, height: u32, array_size: u32) -> Result<(u32, u32), XrGpuError> {
+    if array_size == 0 {
+        return Err(XrGpuError::InvalidSwapchainGeometry {
+            width,
+            height,
+            array_size,
+        });
+    }
+    Ok((width.max(1), height.max(1)))
+}
+
 fn swapchain_create_info(
     vk_format: u32,
     width: u32,
@@ -269,6 +340,11 @@ impl XrStereoSwapchain {
     /// `array_size` is requested verbatim from the runtime (2 for multiview
     /// stereo, 1 for a single-layer swapchain). The runtime may reject a
     /// layer count it does not support; that error is returned to the caller.
+    ///
+    /// For VR rendering through `Renderer::render_eye`, use [`Self::create_vr`]
+    /// instead: it negotiates a non-sRGB UNORM format that matches the
+    /// renderer's frame format, while this constructor keeps its historical
+    /// fallback to any known runtime format.
     pub fn create(
         session: &openxr::Session<openxr::Vulkan>,
         device: &wgpu::Device,
@@ -277,21 +353,64 @@ impl XrStereoSwapchain {
         format: wgpu::TextureFormat,
         array_size: u32,
     ) -> Result<Self, XrGpuError> {
-        if array_size == 0 {
-            return Err(XrGpuError::InvalidSwapchainGeometry {
-                width,
-                height,
-                array_size,
-            });
-        }
-        let width = width.max(1);
-        let height = height.max(1);
-
+        let (width, height) = validated_geometry(width, height, array_size)?;
         let runtime_formats = session.enumerate_swapchain_formats()?;
         let vk_format = negotiate_vk_format(format, &runtime_formats)?;
         let actual_format =
             vk_format_to_wgpu(vk_format).ok_or(XrGpuError::UnsupportedFormat(format))?;
+        Self::create_with_format(
+            session,
+            device,
+            width,
+            height,
+            array_size,
+            vk_format,
+            actual_format,
+        )
+    }
 
+    /// Create a VR swapchain using [`negotiate_vr_format`], guaranteeing a
+    /// non-sRGB UNORM format (`Bgra8Unorm` or `Rgba8Unorm`) that
+    /// `Renderer::render_eye` accepts for its SDR frame and output formats.
+    ///
+    /// `preferred_format` is tried first (with any sRGB suffix removed), then
+    /// `Bgra8Unorm`, then `Rgba8Unorm`. If the runtime only offers formats
+    /// that cannot match `render_eye`, creation fails with
+    /// [`XrGpuError::NoVrUnormFormat`].
+    ///
+    /// `array_size` and geometry follow [`Self::create`]. [`Self::format`]
+    /// reports the negotiated wgpu format; pass it to `VrGpuInit::format`.
+    pub fn create_vr(
+        session: &openxr::Session<openxr::Vulkan>,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        preferred_format: wgpu::TextureFormat,
+        array_size: u32,
+    ) -> Result<Self, XrGpuError> {
+        let (width, height) = validated_geometry(width, height, array_size)?;
+        let runtime_formats = session.enumerate_swapchain_formats()?;
+        let (vk_format, actual_format) = negotiate_vr_format(&runtime_formats, preferred_format)?;
+        Self::create_with_format(
+            session,
+            device,
+            width,
+            height,
+            array_size,
+            vk_format,
+            actual_format,
+        )
+    }
+
+    fn create_with_format(
+        session: &openxr::Session<openxr::Vulkan>,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        array_size: u32,
+        vk_format: u32,
+        actual_format: wgpu::TextureFormat,
+    ) -> Result<Self, XrGpuError> {
         let swapchain = session
             .create_swapchain(&swapchain_create_info(vk_format, width, height, array_size))?;
         let images = swapchain.enumerate_images()?;
@@ -521,5 +640,95 @@ impl std::fmt::Debug for XrStereoSwapchain {
             .field("image_count", &self.image_count)
             .field("image_index", &self.image_index())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod vr_format_tests {
+    use super::*;
+    use wgpu::TextureFormat::*;
+
+    // Raw Vulkan VkFormat values from the Vulkan specification.
+    const VK_RGBA8_UNORM: u32 = 37;
+    const VK_BGRA8_UNORM: u32 = 44;
+    const VK_RGBA8_SRGB: u32 = 43;
+    const VK_BGRA8_SRGB: u32 = 50;
+
+    #[test]
+    fn picks_bgra8_unorm_when_offered_and_preferred() {
+        assert_eq!(
+            negotiate_vr_format(&[VK_RGBA8_UNORM, VK_BGRA8_UNORM], Bgra8Unorm).unwrap(),
+            (VK_BGRA8_UNORM, Bgra8Unorm)
+        );
+    }
+
+    #[test]
+    fn respects_a_supported_unorm_preference() {
+        assert_eq!(
+            negotiate_vr_format(&[VK_BGRA8_UNORM, VK_RGBA8_UNORM], Rgba8Unorm).unwrap(),
+            (VK_RGBA8_UNORM, Rgba8Unorm)
+        );
+    }
+
+    #[test]
+    fn falls_back_to_rgba8_unorm_when_bgra_is_absent() {
+        assert_eq!(
+            negotiate_vr_format(&[VK_BGRA8_SRGB, VK_RGBA8_UNORM], Bgra8Unorm).unwrap(),
+            (VK_RGBA8_UNORM, Rgba8Unorm)
+        );
+    }
+
+    #[test]
+    fn never_returns_srgb_while_unorm_is_offered() {
+        assert_eq!(
+            negotiate_vr_format(
+                &[VK_BGRA8_SRGB, VK_RGBA8_SRGB, VK_BGRA8_UNORM],
+                Bgra8UnormSrgb
+            )
+            .unwrap(),
+            (VK_BGRA8_UNORM, Bgra8Unorm)
+        );
+        assert_eq!(
+            negotiate_vr_format(&[VK_RGBA8_SRGB, VK_RGBA8_UNORM], Rgba8UnormSrgb).unwrap(),
+            (VK_RGBA8_UNORM, Rgba8Unorm)
+        );
+    }
+
+    #[test]
+    fn ignores_unknown_formats_around_a_valid_one() {
+        assert_eq!(
+            negotiate_vr_format(&[9999, VK_RGBA8_SRGB, VK_RGBA8_UNORM, u32::MAX], Bgra8Unorm)
+                .unwrap(),
+            (VK_RGBA8_UNORM, Rgba8Unorm)
+        );
+    }
+
+    #[test]
+    fn srgb_only_runtime_reports_that_render_eye_must_change() {
+        let error = negotiate_vr_format(&[VK_BGRA8_SRGB, VK_RGBA8_SRGB], Bgra8Unorm)
+            .expect_err("sRGB-only runtime cannot satisfy render_eye's non-sRGB frame format");
+        assert!(matches!(
+            error,
+            XrGpuError::NoVrUnormFormat {
+                preferred: Bgra8Unorm,
+                ..
+            }
+        ));
+        let message = error.to_string();
+        assert!(message.contains("render_eye"), "{message}");
+        assert!(message.contains("sRGB"), "{message}");
+        assert!(message.contains("convert"), "{message}");
+    }
+
+    #[test]
+    fn unknown_only_or_empty_runtime_formats_are_rejected() {
+        assert!(matches!(
+            negotiate_vr_format(&[9999, 12345], Bgra8Unorm),
+            Err(XrGpuError::NoVrUnormFormat { .. })
+        ));
+        assert!(matches!(
+            negotiate_vr_format(&[], Bgra8Unorm),
+            Err(XrGpuError::NoVrUnormFormat { .. })
+        ));
     }
 }

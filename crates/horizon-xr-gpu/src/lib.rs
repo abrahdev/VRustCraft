@@ -61,6 +61,14 @@ pub enum XrGpuError {
     /// The runtime offers no swapchain format known to this crate.
     #[error("no OpenXR swapchain format is compatible with wgpu")]
     NoCompatibleFormat,
+    /// The runtime offers no non-sRGB UNORM swapchain format for VR rendering.
+    #[error(
+        "OpenXR runtime offers no non-sRGB UNORM swapchain format (preferred {preferred:?}, offered VkFormats {offered:?}); render_eye requires target.format() == frame_format == config.format without sRGB, so render_eye must accept sRGB/convert or the runtime must offer a UNORM format"
+    )]
+    NoVrUnormFormat {
+        preferred: wgpu::TextureFormat,
+        offered: Vec<u32>,
+    },
     /// Width, height or array size cannot describe a swapchain image.
     #[error("invalid swapchain geometry: {width}x{height}, array_size={array_size}")]
     InvalidSwapchainGeometry {
@@ -89,5 +97,6 @@ pub use context::{DeviceHandles, create_wgpu_device, create_wgpu_instance};
 pub use driver::{EyeFrame, FrameOutcome, XrFrameDriver};
 pub use session::{XrRuntime, XrSession, create_vulkan_session, fov_from_openxr, pose_from_openxr};
 pub use swapchain::{
-    XrStereoSwapchain, map_texture_usage_to_hal, vk_format_to_wgpu, wgpu_format_to_vk,
+    XrStereoSwapchain, map_texture_usage_to_hal, negotiate_vr_format, vk_format_to_wgpu,
+    wgpu_format_to_vk,
 };
