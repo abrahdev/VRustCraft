@@ -220,3 +220,15 @@ Verificado en el árbol: `third_party/wgpu-hal` ya trae `texture_from_raw`, `dev
   de ojo configurable (objetivo de presupuesto GPU documentado).
 - Pausa/reanudación, pérdida de foco y cambio de frecuencia sin fugas de swapchain ni errores de
   validación; pruebas unitarias de matemática/mapeo/config y prueba en visor documentada.
+
+## Estado actual del driver (nuevo)
+
+`crates/horizon-xr-gpu/src/driver.rs` implementa `XrFrameDriver::run_frame(draw_eye)`: gestiona
+eventos/estado de sesión, `wait_frame`/`begin_frame`, `locate_views` con validación de flags,
+adquisición/espera/liberación de la swapchain y `end_frame` con `CompositionLayerProjection`; por
+cada ojo entrega `EyeFrame { index, pose, fov, pose_xr, fov_xr }` y la textura `wgpu` de la
+swapchain al callback `draw_eye`, que es donde el juego debe construir la `View` y llamar a
+`Renderer::render_eye`. Compila host y Android; sigue sin probarse en visor. Con esto quedan
+implementadas las tres piezas del puente (contexto wgpu, swapchain y bucle de frame); falta el
+pegamento en `horizon-client` (arranque VR-first, llamada a `render_eye`, cámara/input/UI) para
+tener Minecraft jugable en VR.

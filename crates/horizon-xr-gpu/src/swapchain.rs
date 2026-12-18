@@ -346,6 +346,22 @@ impl XrStereoSwapchain {
         })
     }
 
+    /// The underlying OpenXR swapchain handle.
+    pub fn handle(&self) -> &openxr::Swapchain<openxr::Vulkan> {
+        &self.swapchain
+    }
+
+    /// Number of array layers per swapchain image (2 for multiview, 1 for
+    /// per-eye).
+    pub fn array_size(&self) -> u32 {
+        self.array_size
+    }
+
+    /// Width and height of each swapchain image, in pixels.
+    pub fn resolution(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     /// Wrap every image as a wgpu texture, one per swapchain image.
     pub fn textures(&self) -> &[Texture] {
         &self.textures

@@ -14,6 +14,9 @@
 //! - [`swapchain::XrStereoSwapchain`] — an OpenXR swapchain whose images are
 //!   wrapped as [`wgpu::Texture`]s (multiview `D2Array` and per-layer `D2`
 //!   views) without transferring ownership of the Vulkan images from OpenXR.
+//! - [`driver::XrFrameDriver`] — the per-frame OpenXR loop joining session
+//!   events, reference space, stereo view location, swapchain lifecycle and
+//!   the caller's per-eye draw callback.
 //!
 //! See `crates/horizon-xr-gpu/README.md` and `docs/vr/INTEGRATION.md` for the
 //! intended integration order. Nothing here has been exercised on a headset
@@ -22,6 +25,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod context;
+pub mod driver;
 pub mod session;
 pub mod swapchain;
 
@@ -76,9 +80,13 @@ pub enum XrGpuError {
     /// The runtime offers neither `PRIMARY_STEREO` nor `PRIMARY_MONO`.
     #[error("OpenXR runtime offers no supported view configuration")]
     NoViewConfiguration,
+    /// The caller's per-eye draw callback returned an error.
+    #[error("per-eye draw failed: {0}")]
+    EyeDraw(String),
 }
 
 pub use context::{DeviceHandles, create_wgpu_device, create_wgpu_instance};
+pub use driver::{EyeFrame, FrameOutcome, XrFrameDriver};
 pub use session::{XrRuntime, XrSession, create_vulkan_session, fov_from_openxr, pose_from_openxr};
 pub use swapchain::{
     XrStereoSwapchain, map_texture_usage_to_hal, vk_format_to_wgpu, wgpu_format_to_vk,
