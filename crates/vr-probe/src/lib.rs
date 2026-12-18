@@ -24,7 +24,28 @@ pub extern "Rust" fn android_main(app: winit::platform::android::activity::Andro
         openxr::AndroidPlatformInfo::new(app.vm_as_ptr().cast(), app.activity_as_ptr().cast())
     };
 
-    if let Err(error) = app::run(&platform_info) {
+    // Poll android-activity lifecycle events from this thread (the android_main thread).
+    // `poll_events` is also what lets the Java main thread finish its lifecycle callbacks; when
+    // Android destroys the activity it delivers `MainEvent::Destroy`, and `app::run` stops,
+    // destroys its OpenXR/Vulkan objects and returns before `app` (and the activity pointers in
+    // `platform_info`) go out of scope.
+    let mut activity_destroyed = false;
+    let result = app::run(&platform_info, || {
+        if activity_destroyed {
+            return true;
+        }
+        app.poll_events(Some(std::time::Duration::ZERO), |event| {
+            if let winit::platform::android::activity::PollEvent::Main(
+                winit::platform::android::activity::MainEvent::Destroy,
+            ) = event
+            {
+                log::info!("Android activity destroy event received");
+                activity_destroyed = true;
+            }
+        });
+        activity_destroyed
+    });
+    if let Err(error) = result {
         log::error!("VRustCraft probe failed: {error}");
     }
 }

@@ -118,10 +118,13 @@ impl RigState {
 }
 
 impl SceneUniforms {
-    fn from_views(views: &[xr::View], rig: &RigState, time: f32) -> Self {
+    /// Builds per-eye uniforms from two views. The monoscopic `arraySize = 1` fallback passes
+    /// view 0 for both eyes: the swapchain has only one image, so both eyes must sample that
+    /// same rendering rather than two different poses/FOVs.
+    fn from_views(views: [&xr::View; 2], rig: &RigState, time: f32) -> Self {
         let mut uniforms = SceneUniforms::zeroed();
         let scene_from_stage = rig.scene_from_stage();
-        for (eye, view) in views.iter().take(VIEW_COUNT as usize).enumerate() {
+        for (eye, view) in views.into_iter().enumerate() {
             let position = Vec3::new(
                 view.pose.position.x,
                 view.pose.position.y,
@@ -218,6 +221,7 @@ struct XrInput {
     right_aim_space: xr::Space,
     snap_latched: bool,
     pause_latched: bool,
+    reset_latched: bool,
     right_trigger_latched: bool,
     left_trigger_latched: bool,
 }
@@ -329,6 +333,7 @@ impl XrInput {
             right_aim_space,
             snap_latched: false,
             pause_latched: false,
+            reset_latched: false,
             right_trigger_latched: false,
             left_trigger_latched: false,
         })
@@ -340,11 +345,13 @@ impl XrInput {
             .map_err(|error| format!("xrSyncActions: {error}"))
     }
 
-    /// Called on every frame that is not focused/drawn: arm the edge latches so a press that
-    /// happened while the system menu was up cannot fire as a stale edge on return.
+    /// Called when focus is lost/not drawn and on READY/STOPPING transitions: arm the edge
+    /// latches so a press that happened while the system menu was up (or across a session
+    /// transition without an intermediate frame) cannot fire as a stale edge on return.
     fn blur(&mut self) {
         self.snap_latched = true;
         self.pause_latched = true;
+        self.reset_latched = true;
         self.right_trigger_latched = true;
         self.left_trigger_latched = true;
     }
@@ -395,14 +402,9 @@ impl XrInput {
         } else {
             [0.0, 0.0]
         };
-        let magnitude = raw_move[0].hypot(raw_move[1]);
-        let movement = if magnitude > STICK_MOVE_DEADZONE {
-            let scale =
-                ((magnitude - STICK_MOVE_DEADZONE) / (1.0 - STICK_MOVE_DEADZONE)) / magnitude;
-            [raw_move[0] * scale, raw_move[1] * scale]
-        } else {
-            [0.0, 0.0]
-        };
+        // Radial deadzone with the remaining travel rescaled and clamped to unit length so a
+        // diagonal stick push is never faster than a cardinal one (shared with horizon-xr).
+        let movement = horizon_xr::input::apply_radial_deadzone(raw_move, STICK_MOVE_DEADZONE);
 
         let turn_x = if turn_state.is_active {
             stick_axis(turn_state.current_state.x)
@@ -420,10 +422,14 @@ impl XrInput {
             self.snap_latched = false;
         }
 
-        // B toggles pause on the press edge only, not on every frame the button is held.
+        // B toggles pause and A resets the rig on the press edge only, not on every frame the
+        // button is held.
         let pause_down = pause_state.is_active && pause_state.current_state;
         let toggle_pause = pause_down && !self.pause_latched;
         self.pause_latched = pause_down;
+        let reset_down = reset_state.is_active && reset_state.current_state;
+        let reset_rig = reset_down && !self.reset_latched;
+        self.reset_latched = reset_down;
 
         // Controller grip poses in the reference space. An inactive action or a failed locate
         // simply hides that hand for this frame.
@@ -495,7 +501,7 @@ impl XrInput {
             movement,
             snap_turn_radians,
             right_trigger,
-            reset_rig: reset_state.is_active && reset_state.current_state,
+            reset_rig,
             toggle_pause,
             place_block,
             remove_block,
@@ -837,7 +843,13 @@ impl SwapchainState {
     }
 }
 
-pub fn run(platform_info: &(impl xr::PlatformInfo + ?Sized)) -> Result<(), String> {
+/// Runs the OpenXR probe until the runtime exits, a fatal error occurs, or
+/// `android_activity_destroyed` reports that Android is destroying the activity (which must stop
+/// using the JVM/activity pointers before returning from `android_main`).
+pub fn run(
+    platform_info: &(impl xr::PlatformInfo + ?Sized),
+    mut android_activity_destroyed: impl FnMut() -> bool,
+) -> Result<(), String> {
     log::info!("VRustCraft OpenXR probe starting");
 
     // SAFETY: `platform_info` is valid for the loader on this thread (Android JVM/activity).
@@ -1158,15 +1170,36 @@ pub fn run(platform_info: &(impl xr::PlatformInfo + ?Sized)) -> Result<(), Strin
     let mut last_input_time = Instant::now();
 
     'main: loop {
+        // Poll Android lifecycle events from the android_main thread. On activity destruction
+        // leave the loop and shut down OpenXR/Vulkan before returning, rather than letting the
+        // activity pointers in `platform_info` dangle under a still-running render loop.
+        if android_activity_destroyed() {
+            log::info!("Android activity destroyed; exiting probe loop");
+            break 'main;
+        }
         loop {
             match xr_instance.poll_event(&mut event_storage) {
                 Ok(Some(event)) => match event {
                     xr::Event::SessionStateChanged(changed) => {
                         let state = changed.state();
                         log::info!("OpenXR session state: {state:?}");
+                        // Leaving focus (even if no non-focused frame arrives before the next
+                        // focused one) re-arms every edge latch so a press made behind a system
+                        // overlay cannot fire as a stale edge.
+                        if (session_state == xr::SessionState::FOCUSED
+                            && state != xr::SessionState::FOCUSED)
+                            || (state == xr::SessionState::FOCUSED
+                                && session_state != xr::SessionState::FOCUSED)
+                        {
+                            input.blur();
+                        }
                         session_state = state;
                         match state {
                             xr::SessionState::READY => {
+                                // Rearm latches before resuming the session; no edge from
+                                // before a STOPPING/READY transition may survive into the first
+                                // resumed frame.
+                                input.blur();
                                 if !session_running {
                                     if let Err(error) = session.begin(VIEW_TYPE) {
                                         log::error!("xrBeginSession: {error}");
@@ -1176,6 +1209,7 @@ pub fn run(platform_info: &(impl xr::PlatformInfo + ?Sized)) -> Result<(), Strin
                                 }
                             }
                             xr::SessionState::STOPPING => {
+                                input.blur();
                                 if session_running {
                                     if let Err(error) = session.end() {
                                         log::error!("xrEndSession: {error}");
@@ -1230,17 +1264,18 @@ pub fn run(platform_info: &(impl xr::PlatformInfo + ?Sized)) -> Result<(), Strin
             break 'main;
         }
         // Action state is only valid between xrBeginFrame and xrEndFrame; sync every frame,
-        // including frames that end up not rendering because the session is not focused.
+        // including frames that end up not rendering because the runtime did not ask for one.
         if let Err(error) = input.sync(&session) {
             log::error!("{error}");
             let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
             break 'main;
         }
 
-        // Not focused/visible: keep the frame lifecycle (begin/end) but submit no layers and do
-        // not touch the swapchain. Re-arm every edge latch so buttons pressed while the system
-        // menu was up cannot fire a stale placement/pause/snap on the first focused frame.
-        if !frame_state.should_render || session_state != xr::SessionState::FOCUSED {
+        // Only `should_render` gates drawing: VISIBLE frames are still presented (the runtime
+        // asks for them while a system overlay is up), but input actions are only applied while
+        // FOCUSED below. A frame that is not rendered keeps the lifecycle and re-arms all
+        // latches so buttons pressed while the system menu was up cannot fire stale edges.
+        if !frame_state.should_render {
             input.blur();
             if let Err(error) =
                 frame_stream.end(frame_state.predicted_display_time, blend_mode, &[])
@@ -1282,94 +1317,9 @@ pub fn run(platform_info: &(impl xr::PlatformInfo + ?Sized)) -> Result<(), Strin
             }
         }
 
-        let (view_flags, views) =
-            match session.locate_views(VIEW_TYPE, frame_state.predicted_display_time, &space) {
-                Ok(result) => result,
-                Err(error) => {
-                    log::error!("xrLocateViews: {error}");
-                    let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
-                    continue;
-                }
-            };
-        if views.len() < VIEW_COUNT as usize {
-            log::warn!("xrLocateViews returned {} views (expected 2)", views.len());
-            let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
-            continue;
-        }
-        if !view_flags.contains(xr::ViewStateFlags::ORIENTATION_VALID)
-            || !view_flags.contains(xr::ViewStateFlags::POSITION_VALID)
-        {
-            // Tracking is momentarily invalid (headset off, tracking loss): submit no layer
-            // rather than drawing from a stale or garbage pose.
-            log::debug!("view pose invalid ({view_flags:?}); skipping frame");
-            let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
-            continue;
-        }
-
-        // Read controller state only after the frame is known to be drawable, so a tracking-loss
-        // frame cannot consume a trigger/snap/pause edge that would never be applied.
-        // `dt` is clamped so a long pause cannot teleport the player on the first frame back.
-        let input_frame = match input.read(&session, &space, frame_state.predicted_display_time) {
-            Ok(frame) => frame,
-            Err(error) => {
-                log::error!("{error}");
-                let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
-                continue;
-            }
-        };
-        let now = Instant::now();
-        let dt = now
-            .saturating_duration_since(last_input_time)
-            .as_secs_f32()
-            .clamp(0.0, 0.1);
-        last_input_time = now;
-        if input_frame.reset_rig {
-            rig.reset();
-        }
-        if input_frame.toggle_pause {
-            rig.paused = !rig.paused;
-        }
-        let (sin_yaw, cos_yaw) = rig.yaw.sin_cos();
-        let forward = Vec3::new(-sin_yaw, 0.0, -cos_yaw);
-        let right = Vec3::new(cos_yaw, 0.0, -sin_yaw);
-        rig.position += (forward * input_frame.movement[1] + right * input_frame.movement[0])
-            * (MOVE_SPEED_METRES_PER_SECOND * dt);
-        rig.position.y = 0.0;
-        if !rig.paused {
-            rig.anim_time += dt * (1.0 + 2.0 * input_frame.right_trigger);
-        }
-
-        if input_frame.snap_turn_radians != 0.0 {
-            let head = views[0].pose.position;
-            rig.snap_turn_about_head(
-                Vec3::new(head.x, head.y, head.z),
-                input_frame.snap_turn_radians,
-            );
-        }
-
-        // Block building: left trigger removes the last block; right trigger places one where
-        // the right aim ray hits the floor. The aim pose is in stage space, so move its origin
-        // and direction into scene space with the current (post-snap) rig.
-        if input_frame.remove_block {
-            sandbox.remove_last();
-        }
-        if input_frame.place_block
-            && let Some((aim_position, aim_rotation)) = input_frame.right_aim
-        {
-            let origin = rig.scene_from_stage().transform_point3(aim_position);
-            let direction = Quat::from_rotation_y(rig.yaw) * (aim_rotation * Vec3::NEG_Z);
-            if direction.length_squared() > 1e-6
-                && sandbox.place_from_ray(origin, direction.normalize())
-            {
-                log::debug!("placed block ({} total)", sandbox.blocks.len());
-            }
-        }
-
-        let uniforms = SceneUniforms::from_views(&views, &rig, rig.anim_time);
-        // Controller and block cubes are built in scene space after any snap turn.
-        let marker_vertices = build_marker_vertices(&input_frame.hands, &rig, &sandbox.blocks);
-
         let swapchain = swapchain_state.as_mut().expect("swapchain created above");
+        // Acquire and wait for the image first, then sample views/input as late as possible,
+        // just before uploading uniforms and rendering.
         let image_index = match swapchain.handle.acquire_image() {
             Ok(index) => index,
             Err(error) => {
@@ -1385,6 +1335,114 @@ pub fn run(platform_info: &(impl xr::PlatformInfo + ?Sized)) -> Result<(), Strin
             let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
             break 'main;
         }
+        if let Err(error) = unsafe { wait_frame_slot(&vk_device, &render, frame_slot) } {
+            log::error!("{error}");
+            let _ = swapchain.handle.release_image();
+            let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
+            break 'main;
+        }
+
+        let (view_flags, views) =
+            match session.locate_views(VIEW_TYPE, frame_state.predicted_display_time, &space) {
+                Ok(result) => result,
+                Err(error) => {
+                    log::error!("xrLocateViews: {error}");
+                    let _ = swapchain.handle.release_image();
+                    let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
+                    continue;
+                }
+            };
+        if views.len() < VIEW_COUNT as usize {
+            log::warn!("xrLocateViews returned {} views (expected 2)", views.len());
+            let _ = swapchain.handle.release_image();
+            let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
+            continue;
+        }
+        if !view_flags.contains(xr::ViewStateFlags::ORIENTATION_VALID)
+            || !view_flags.contains(xr::ViewStateFlags::POSITION_VALID)
+        {
+            // Tracking is momentarily invalid (headset off, tracking loss): submit no layer
+            // rather than drawing from a stale or garbage pose.
+            log::debug!("view pose invalid ({view_flags:?}); skipping frame");
+            let _ = swapchain.handle.release_image();
+            let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
+            continue;
+        }
+
+        // Read controller state only after the frame is known to be drawable, so a tracking-loss
+        // frame cannot consume a trigger/snap/pause edge that would never be applied. The read
+        // also runs in VISIBLE so edge latches track the buttons; only FOCUSED applies actions.
+        // In VISIBLE the rig and animation stay frozen at their last focused state while the
+        // frame still renders at the current tracked head pose.
+        // `dt` is clamped so a long pause cannot teleport the player on the first frame back.
+        let input_frame = match input.read(&session, &space, frame_state.predicted_display_time) {
+            Ok(frame) => frame,
+            Err(error) => {
+                log::error!("{error}");
+                let _ = swapchain.handle.release_image();
+                let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
+                continue;
+            }
+        };
+        let focused = session_state == xr::SessionState::FOCUSED;
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(last_input_time)
+            .as_secs_f32()
+            .clamp(0.0, 0.1);
+        last_input_time = now;
+        if focused {
+            if input_frame.reset_rig {
+                rig.reset();
+            }
+            if input_frame.toggle_pause {
+                rig.paused = !rig.paused;
+            }
+            let (sin_yaw, cos_yaw) = rig.yaw.sin_cos();
+            let forward = Vec3::new(-sin_yaw, 0.0, -cos_yaw);
+            let right = Vec3::new(cos_yaw, 0.0, -sin_yaw);
+            rig.position += (forward * input_frame.movement[1] + right * input_frame.movement[0])
+                * (MOVE_SPEED_METRES_PER_SECOND * dt);
+            rig.position.y = 0.0;
+            if !rig.paused {
+                rig.anim_time += dt * (1.0 + 2.0 * input_frame.right_trigger);
+            }
+
+            if input_frame.snap_turn_radians != 0.0 {
+                let head = views[0].pose.position;
+                rig.snap_turn_about_head(
+                    Vec3::new(head.x, head.y, head.z),
+                    input_frame.snap_turn_radians,
+                );
+            }
+
+            // Block building: left trigger removes the last block; right trigger places one
+            // where the right aim ray hits the floor. The aim pose is in stage space, so move
+            // its origin and direction into scene space with the current (post-snap) rig.
+            if input_frame.remove_block {
+                sandbox.remove_last();
+            }
+            if input_frame.place_block
+                && let Some((aim_position, aim_rotation)) = input_frame.right_aim
+            {
+                let origin = rig.scene_from_stage().transform_point3(aim_position);
+                let direction = Quat::from_rotation_y(rig.yaw) * (aim_rotation * Vec3::NEG_Z);
+                if direction.length_squared() > 1e-6
+                    && sandbox.place_from_ray(origin, direction.normalize())
+                {
+                    log::debug!("placed block ({} total)", sandbox.blocks.len());
+                }
+            }
+        }
+
+        let multiview = swapchain.multiview;
+        // Monoscopic fallback (arraySize = 1): one swapchain image cannot hold separate eye
+        // views, so both eyes use view 0's pose/FOV and view 0's uniforms (no stereo parallax)
+        // instead of submitting two different projections over the same image.
+        let eye_one_view = if multiview { &views[1] } else { &views[0] };
+        let uniforms = SceneUniforms::from_views([&views[0], eye_one_view], &rig, rig.anim_time);
+        // Controller and block cubes are built in scene space after any snap turn.
+        let marker_vertices = build_marker_vertices(&input_frame.hands, &rig, &sandbox.blocks);
 
         let render_result = unsafe {
             render_frame(
@@ -1428,12 +1486,20 @@ pub fn run(platform_info: &(impl xr::PlatformInfo + ?Sized)) -> Result<(), Strin
                         .image_rect(rect),
                 ),
             xr::CompositionLayerProjectionView::new()
-                .pose(views[1].pose)
-                .fov(views[1].fov)
+                .pose(if multiview {
+                    views[1].pose
+                } else {
+                    views[0].pose
+                })
+                .fov(if multiview {
+                    views[1].fov
+                } else {
+                    views[0].fov
+                })
                 .sub_image(
                     xr::SwapchainSubImage::new()
                         .swapchain(&swapchain.handle)
-                        .image_array_index(if swapchain.multiview { 1 } else { 0 })
+                        .image_array_index(if multiview { 1 } else { 0 })
                         .image_rect(rect),
                 ),
         ];
@@ -2290,6 +2356,20 @@ fn find_memory_type(
     ))
 }
 
+/// Waits until the previous submission using `slot` has finished, before views/input are
+/// sampled for the new frame.
+unsafe fn wait_frame_slot(
+    device: &Device,
+    render: &RenderResources,
+    slot: usize,
+) -> Result<(), String> {
+    unsafe {
+        device
+            .wait_for_fences(&[render.fences[slot]], true, u64::MAX)
+            .map_err(|error| format!("wait_for_fences: {error:?}"))
+    }
+}
+
 unsafe fn render_frame(
     device: &Device,
     queue: vk::Queue,
@@ -2301,9 +2381,6 @@ unsafe fn render_frame(
     markers: &[MarkerVertex],
 ) -> Result<(), String> {
     unsafe {
-        device
-            .wait_for_fences(&[render.fences[slot]], true, u64::MAX)
-            .map_err(|error| format!("wait_for_fences: {error:?}"))?;
         device
             .reset_fences(&[render.fences[slot]])
             .map_err(|error| format!("reset_fences: {error:?}"))?;
