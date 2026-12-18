@@ -182,6 +182,15 @@ fn pose_to_glam(pose: xr::Posef) -> Option<(Vec3, Quat)> {
     Some((position, raw.normalize()))
 }
 
+/// Converts a located action pose only when both its position and orientation are tracked.
+fn located_pose(location: xr::SpaceLocation) -> Option<(Vec3, Quat)> {
+    let valid = xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID;
+    if !location.location_flags.contains(valid) {
+        return None;
+    }
+    pose_to_glam(location.pose)
+}
+
 /// Analog trigger/stick values must be finite; NaN/Inf from a bad driver becomes zero.
 fn unit_analog(value: f32) -> f32 {
     if value.is_finite() {
@@ -425,7 +434,7 @@ impl XrInput {
             grip_space
                 .locate(space, predicted_display_time)
                 .ok()
-                .and_then(|location| pose_to_glam(location.pose))
+                .and_then(located_pose)
         };
         let left_active = self
             .left_grip_action
@@ -473,7 +482,7 @@ impl XrInput {
                 self.right_aim_space
                     .locate(space, predicted_display_time)
                     .ok()
-                    .and_then(|location| pose_to_glam(location.pose))
+                    .and_then(located_pose)
             })
             .flatten();
 
@@ -1370,10 +1379,11 @@ pub fn run(platform_info: &(impl xr::PlatformInfo + ?Sized)) -> Result<(), Strin
             }
         };
         if let Err(error) = swapchain.handle.wait_image(xr::Duration::INFINITE) {
+            // `release_image` asserts that `wait_image` succeeded, so never call it on this path;
+            // the runtime is in an unrecoverable wait state for this frame.
             log::error!("xrWaitSwapchainImage: {error}");
-            let _ = swapchain.handle.release_image();
             let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
-            continue;
+            break 'main;
         }
 
         let render_result = unsafe {
@@ -1748,9 +1758,11 @@ unsafe fn create_render_pass(
         src_subpass: vk::SUBPASS_EXTERNAL,
         dst_subpass: 0,
         src_stage_mask: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-            | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+            | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
         dst_stage_mask: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-            | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+            | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
         src_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE
             | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
         dst_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE

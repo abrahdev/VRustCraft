@@ -150,3 +150,14 @@ Nuevo código F2 (sin probar en visor): `crates/horizon-xr-gpu` (1.200 líneas, 
 host y `aarch64-linux-android`, `cargo fmt --check` OK): creación de `VkInstance`/`VkDevice` por
 OpenXR envueltos en wgpu con `wgpu-hal`, `XrRuntime`/`XrSession` y `XrStereoSwapchain` con texturas
 `wgpu` sobre `VkImage` de OpenXR (`TextureMemory::External`, `TextureUses::UNINITIALIZED`).
+
+### Cierre del tercer revisor (OpenXR/Vulkan)
+
+- **`xrWaitSwapchainImage` fallido**: se llamaba `release_image()` tras el error; el wrapper de
+  `openxr` hace `assert!(self.waited)` y abortaba. Ahora se cierra el frame con capas vacías y se
+  sale del bucle sin liberar la imagen.
+- **Poses de mando**: se exige `SpaceLocationFlags::POSITION_VALID | ORIENTATION_VALID`
+  (`located_pose`) antes de usar grip/aim; una pose parcialmente inválida oculta la mano o el rayo.
+- **Dependencia de render pass**: se añadió `LATE_FRAGMENT_TESTS` a las máscaras de la dependencia
+  externa→subpaso junto a `EARLY_FRAGMENT_TESTS`, para ordenar también el depth test/store tardío.
+- APK regenerado y verificado tras estos cambios.
