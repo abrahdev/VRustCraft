@@ -61,6 +61,15 @@ pub fn vk_format_to_wgpu(vk_format: u32) -> Option<wgpu::TextureFormat> {
 
 /// Map wgpu texture usages to wgpu-hal's `TextureUses` resource state flags
 /// (mirroring wgpu-core's `map_texture_usage` for colour swapchain images).
+///
+/// VR swapchains wrapped by this crate only request `RENDER_ATTACHMENT` and
+/// `TEXTURE_BINDING` (OpenXR swapchain usage flags `COLOR_ATTACHMENT` and
+/// `SAMPLED`), whose mapping is exact: `COLOR_TARGET` and `RESOURCE`.
+/// `COPY_SRC`/`COPY_DST` map directly. This helper intentionally only covers
+/// colour textures: unlike wgpu-core, it does not have the format's feature
+/// flags or aspects, so `STORAGE_BINDING` is conservatively mapped to
+/// `STORAGE_READ_WRITE` (rather than splitting read-only/write-only) and
+/// `RENDER_ATTACHMENT` always maps to `COLOR_TARGET`, never depth/stencil.
 pub fn map_texture_usage_to_hal(usage: wgpu::TextureUsages) -> wgpu::wgt::TextureUses {
     use wgpu::TextureUsages as U;
     use wgpu::wgt::TextureUses as H;
@@ -99,10 +108,10 @@ fn negotiate_vk_format(
     requested: wgpu::TextureFormat,
     runtime_formats: &[u32],
 ) -> Result<u32, XrGpuError> {
-    if let Some(vk_format) = wgpu_format_to_vk(requested) {
-        if runtime_formats.contains(&vk_format) {
-            return Ok(vk_format);
-        }
+    if let Some(vk_format) = wgpu_format_to_vk(requested)
+        && runtime_formats.contains(&vk_format)
+    {
+        return Ok(vk_format);
     }
     let fallback = runtime_formats
         .iter()
@@ -179,14 +188,43 @@ pub fn negotiate_vr_format(
 }
 
 fn validated_geometry(width: u32, height: u32, array_size: u32) -> Result<(u32, u32), XrGpuError> {
-    if array_size == 0 {
+    if width == 0 || height == 0 || array_size == 0 {
         return Err(XrGpuError::InvalidSwapchainGeometry {
             width,
             height,
             array_size,
         });
     }
-    Ok((width.max(1), height.max(1)))
+    Ok((width, height))
+}
+
+/// Reject formats the wgpu device cannot use for an OpenXR swapchain image
+/// (`RENDER_ATTACHMENT | TEXTURE_BINDING`).
+fn validate_swapchain_format(
+    format: wgpu::TextureFormat,
+    features: wgpu::Features,
+) -> Result<(), XrGpuError> {
+    let required = format.required_features();
+    if !features.contains(required) {
+        return Err(XrGpuError::SwapchainFormatUnsupported {
+            format,
+            reason: format!("requires wgpu feature(s) {required:?} which are not enabled"),
+        });
+    }
+    let needed = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+    let guaranteed = format.guaranteed_format_features(features);
+    if !guaranteed.allowed_usages.contains(needed)
+        && !features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+    {
+        return Err(XrGpuError::SwapchainFormatUnsupported {
+            format,
+            reason: format!(
+                "does not guarantee {needed:?} (guaranteed usages: {:?}); enable TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES if the adapter supports rendering to it",
+                guaranteed.allowed_usages
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn swapchain_create_info(
@@ -295,6 +333,8 @@ enum AcquireState {
     Idle,
     Acquired(u32),
     Waited(u32),
+    /// A wait/release call failed; this swapchain must not be reused.
+    Broken,
 }
 
 /// An OpenXR swapchain whose images are wrapped as wgpu textures and views.
@@ -305,7 +345,15 @@ enum AcquireState {
 /// [`Self::acquire`]/[`Self::release`]) to drive the image lifecycle.
 ///
 /// Field drop order matters: the wgpu textures/views are declared before
-/// `swapchain`, so they are released before OpenXR destroys the images.
+/// `swapchain`, so they are released before OpenXR destroys the images. A
+/// cloned [`wgpu::Device`] is declared *after* `swapchain` so the underlying
+/// `VkDevice` stays alive until OpenXR has finished destroying the swapchain
+/// and its images, even if the caller dropped its own device handle first.
+///
+/// If `wait_image` or `release_image` fails, the swapchain transitions to an
+/// unusable state (see [`Self::is_usable`]) and all later acquire/wait/release
+/// calls return [`XrGpuError::SwapchainState`] until the caller destroys and
+/// recreates it.
 pub struct XrStereoSwapchain {
     /// One wgpu texture per OpenXR swapchain image.
     textures: Vec<Texture>,
@@ -313,9 +361,13 @@ pub struct XrStereoSwapchain {
     array_views: Vec<TextureView>,
     /// One `D2` view per (image, array layer), image-major.
     layer_views: Vec<TextureView>,
-    /// The underlying OpenXR swapchain (declared last so it outlives the
-    /// textures/views during drop).
+    /// The underlying OpenXR swapchain (declared after the views so it is
+    /// destroyed after them).
     pub swapchain: openxr::Swapchain<openxr::Vulkan>,
+    /// Keeps the Vulkan device alive through the OpenXR swapchain drop; must
+    /// remain declared after `swapchain` (Rust drops fields in declaration
+    /// order).
+    _device: wgpu::Device,
     /// Actual wgpu format of the wrapped textures.
     pub format: wgpu::TextureFormat,
     /// Width of each swapchain image.
@@ -340,6 +392,15 @@ impl XrStereoSwapchain {
     /// `array_size` is requested verbatim from the runtime (2 for multiview
     /// stereo, 1 for a single-layer swapchain). The runtime may reject a
     /// layer count it does not support; that error is returned to the caller.
+    /// Zero `width`, `height` or `array_size` is rejected with
+    /// [`XrGpuError::InvalidSwapchainGeometry`].
+    ///
+    /// The negotiated format is validated against `device.features()`: a
+    /// format whose required features (for example `TEXTURE_FORMAT_16BIT_NORM`
+    /// for `Rgba16Unorm`) are not enabled, or that does not guarantee
+    /// `RENDER_ATTACHMENT | TEXTURE_BINDING` on this device, fails with
+    /// [`XrGpuError::SwapchainFormatUnsupported`] instead of returning a
+    /// swapchain whose textures wgpu would later reject.
     ///
     /// For VR rendering through `Renderer::render_eye`, use [`Self::create_vr`]
     /// instead: it negotiates a non-sRGB UNORM format that matches the
@@ -374,12 +435,15 @@ impl XrStereoSwapchain {
     /// `Renderer::render_eye` accepts for its SDR frame and output formats.
     ///
     /// `preferred_format` is tried first (with any sRGB suffix removed), then
-    /// `Bgra8Unorm`, then `Rgba8Unorm`. If the runtime only offers formats
-    /// that cannot match `render_eye`, creation fails with
-    /// [`XrGpuError::NoVrUnormFormat`].
+    /// `Bgra8Unorm`, then `Rgba8Unorm`. sRGB is never accepted as the result.
+    /// If the runtime only offers formats that cannot match `render_eye`,
+    /// creation fails with [`XrGpuError::NoVrUnormFormat`].
     ///
-    /// `array_size` and geometry follow [`Self::create`]. [`Self::format`]
-    /// reports the negotiated wgpu format; pass it to `VrGpuInit::format`.
+    /// `array_size` and geometry follow [`Self::create`]. For a stereo frame
+    /// driver each eye needs its own layer, so pass `array_size >= 2` for
+    /// `PRIMARY_STEREO` (1 layer is enough for `PRIMARY_MONO`).
+    /// [`Self::format`] reports the negotiated wgpu format; pass it to
+    /// `VrGpuInit::format`.
     pub fn create_vr(
         session: &openxr::Session<openxr::Vulkan>,
         device: &wgpu::Device,
@@ -391,6 +455,12 @@ impl XrStereoSwapchain {
         let (width, height) = validated_geometry(width, height, array_size)?;
         let runtime_formats = session.enumerate_swapchain_formats()?;
         let (vk_format, actual_format) = negotiate_vr_format(&runtime_formats, preferred_format)?;
+        if actual_format.is_srgb() {
+            return Err(XrGpuError::NoVrUnormFormat {
+                preferred: preferred_format,
+                offered: runtime_formats,
+            });
+        }
         Self::create_with_format(
             session,
             device,
@@ -411,6 +481,8 @@ impl XrStereoSwapchain {
         vk_format: u32,
         actual_format: wgpu::TextureFormat,
     ) -> Result<Self, XrGpuError> {
+        let (width, height) = validated_geometry(width, height, array_size)?;
+        validate_swapchain_format(actual_format, device.features())?;
         let swapchain = session
             .create_swapchain(&swapchain_create_info(vk_format, width, height, array_size))?;
         let images = swapchain.enumerate_images()?;
@@ -456,6 +528,9 @@ impl XrStereoSwapchain {
             array_views,
             layer_views,
             swapchain,
+            // Declared after `swapchain`: dropped after OpenXR destroys the
+            // swapchain, keeping the VkDevice alive through that call.
+            _device: device.clone(),
             format: actual_format,
             width,
             height,
@@ -537,9 +612,23 @@ impl XrStereoSwapchain {
     /// The index of the currently acquired (or waited) image, if any.
     pub fn image_index(&self) -> Option<u32> {
         match self.state {
-            AcquireState::Idle => None,
+            AcquireState::Idle | AcquireState::Broken => None,
             AcquireState::Acquired(index) | AcquireState::Waited(index) => Some(index),
         }
+    }
+
+    /// Whether this swapchain can still be used for acquire/wait/release.
+    ///
+    /// Becomes `false` after a failed `wait_image` or `release_image`; the
+    /// caller must then destroy and recreate the swapchain.
+    pub fn is_usable(&self) -> bool {
+        !matches!(self.state, AcquireState::Broken)
+    }
+
+    fn broken_error(&self) -> XrGpuError {
+        XrGpuError::SwapchainState(
+            "swapchain is unusable after a failed wait_image or release_image; recreate it".into(),
+        )
     }
 
     /// Acquire the next swapchain image without waiting for the compositor.
@@ -547,18 +636,30 @@ impl XrStereoSwapchain {
     /// Returns the image index into [`Self::textures`] /
     /// [`Self::array_views`] / [`Self::layer_views`].
     pub fn acquire_image(&mut self) -> Result<u32, XrGpuError> {
-        if !matches!(self.state, AcquireState::Idle) {
-            return Err(XrGpuError::SwapchainState(
-                "acquire_image called while an image is already acquired".into(),
-            ));
+        match self.state {
+            AcquireState::Idle => {}
+            AcquireState::Acquired(_) | AcquireState::Waited(_) => {
+                return Err(XrGpuError::SwapchainState(
+                    "acquire_image called while an image is already acquired".into(),
+                ));
+            }
+            AcquireState::Broken => return Err(self.broken_error()),
         }
         let index = self.swapchain.acquire_image()?;
         let count = self.image_count;
         if index >= count {
-            // OpenXR should never hand back an out-of-range index; release it
-            // before surfacing the error so the swapchain is not wedged.
-            let _ = self.swapchain.wait_image(openxr::Duration::INFINITE);
-            let _ = self.swapchain.release_image();
+            // OpenXR should never hand back an out-of-range index; try to
+            // wait and release it before surfacing the error so the swapchain
+            // is not wedged. Never call release_image without a successful
+            // wait_image (openxr's wrapper asserts on that ordering).
+            match self.swapchain.wait_image(openxr::Duration::INFINITE) {
+                Ok(()) => {
+                    if self.swapchain.release_image().is_err() {
+                        self.state = AcquireState::Broken;
+                    }
+                }
+                Err(_) => self.state = AcquireState::Broken,
+            }
             return Err(XrGpuError::ImageIndexOutOfRange { index, count });
         }
         self.state = AcquireState::Acquired(index);
@@ -566,36 +667,56 @@ impl XrStereoSwapchain {
     }
 
     /// Wait for the acquired image to become available for rendering.
+    ///
+    /// If OpenXR reports an error, the swapchain is marked unusable: the
+    /// underlying `openxr::Swapchain` did not record the image as waited, so
+    /// it cannot be released and the swapchain must be recreated rather than
+    /// leaving it permanently stuck in the acquired state.
     pub fn wait_image(&mut self, timeout: openxr::Duration) -> Result<(), XrGpuError> {
         match self.state {
-            AcquireState::Acquired(index) => {
-                self.swapchain.wait_image(timeout)?;
-                self.state = AcquireState::Waited(index);
-                Ok(())
-            }
+            AcquireState::Acquired(index) => match self.swapchain.wait_image(timeout) {
+                Ok(()) => {
+                    self.state = AcquireState::Waited(index);
+                    Ok(())
+                }
+                Err(error) => {
+                    self.state = AcquireState::Broken;
+                    Err(error.into())
+                }
+            },
             AcquireState::Idle => Err(XrGpuError::SwapchainState(
                 "wait_image called before acquire_image".into(),
             )),
             AcquireState::Waited(_) => Err(XrGpuError::SwapchainState(
                 "wait_image called while the acquired image is already waited".into(),
             )),
+            AcquireState::Broken => Err(self.broken_error()),
         }
     }
 
     /// Release the waited image back to the compositor.
+    ///
+    /// If OpenXR reports an error, the swapchain is marked unusable and must
+    /// be recreated.
     pub fn release_image(&mut self) -> Result<(), XrGpuError> {
         match self.state {
-            AcquireState::Waited(_) => {
-                self.swapchain.release_image()?;
-                self.state = AcquireState::Idle;
-                Ok(())
-            }
+            AcquireState::Waited(_) => match self.swapchain.release_image() {
+                Ok(()) => {
+                    self.state = AcquireState::Idle;
+                    Ok(())
+                }
+                Err(error) => {
+                    self.state = AcquireState::Broken;
+                    Err(error.into())
+                }
+            },
             AcquireState::Idle => Err(XrGpuError::SwapchainState(
                 "release_image called before acquire_image".into(),
             )),
             AcquireState::Acquired(_) => Err(XrGpuError::SwapchainState(
                 "release_image called before wait_image".into(),
             )),
+            AcquireState::Broken => Err(self.broken_error()),
         }
     }
 
@@ -730,5 +851,86 @@ mod vr_format_tests {
             negotiate_vr_format(&[], Bgra8Unorm),
             Err(XrGpuError::NoVrUnormFormat { .. })
         ));
+    }
+
+    #[test]
+    fn srgb_preference_is_normalized_to_unorm_and_never_returned() {
+        let (vk, format) = negotiate_vr_format(
+            &[VK_RGBA8_SRGB, VK_RGBA8_UNORM, VK_BGRA8_UNORM],
+            Bgra8UnormSrgb,
+        )
+        .unwrap();
+        assert_eq!((vk, format), (VK_BGRA8_UNORM, Bgra8Unorm));
+        assert!(!format.is_srgb());
+    }
+}
+
+#[cfg(test)]
+mod geometry_and_format_tests {
+    use super::*;
+    use wgpu::Features;
+    use wgpu::TextureFormat::*;
+
+    #[test]
+    fn geometry_rejects_zero_width_height_and_array_size() {
+        for (w, h, array) in [(0, 64, 2), (64, 0, 2), (64, 64, 0), (0, 0, 0)] {
+            let error = validated_geometry(w, h, array)
+                .expect_err("zero swapchain geometry must be rejected");
+            assert!(matches!(
+                error,
+                XrGpuError::InvalidSwapchainGeometry {
+                    width,
+                    height,
+                    array_size,
+                } if width == w && height == h && array_size == array
+            ));
+        }
+        assert_eq!(validated_geometry(1024, 2048, 2).unwrap(), (1024, 2048));
+    }
+
+    #[test]
+    fn format_validation_checks_required_features_and_usage() {
+        assert!(validate_swapchain_format(Bgra8Unorm, Features::empty()).is_ok());
+        assert!(validate_swapchain_format(Rgba8Unorm, Features::empty()).is_ok());
+        assert!(validate_swapchain_format(Bgra8UnormSrgb, Features::empty()).is_ok());
+
+        // 16-bit unorm needs TEXTURE_FORMAT_16BIT_NORM, and even then its
+        // guaranteed WebGPU usages exclude RENDER_ATTACHMENT unless adapter
+        // specific format features are enabled.
+        assert!(matches!(
+            validate_swapchain_format(Rgba16Unorm, Features::empty()),
+            Err(XrGpuError::SwapchainFormatUnsupported { .. })
+        ));
+        assert!(matches!(
+            validate_swapchain_format(Rgba16Unorm, Features::TEXTURE_FORMAT_16BIT_NORM),
+            Err(XrGpuError::SwapchainFormatUnsupported { .. })
+        ));
+        assert!(
+            validate_swapchain_format(
+                Rgba16Unorm,
+                Features::TEXTURE_FORMAT_16BIT_NORM
+                    | Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn maps_vr_colour_usages_to_hal() {
+        use wgpu::TextureUsages as U;
+        use wgpu::wgt::TextureUses as H;
+
+        let hal = map_texture_usage_to_hal(
+            U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC | U::COPY_DST,
+        );
+        assert_eq!(
+            hal,
+            H::COLOR_TARGET | H::RESOURCE | H::COPY_SRC | H::COPY_DST
+        );
+        assert_eq!(
+            map_texture_usage_to_hal(U::RENDER_ATTACHMENT | U::TEXTURE_BINDING),
+            H::COLOR_TARGET | H::RESOURCE
+        );
+        assert!(map_texture_usage_to_hal(U::empty()).is_empty());
     }
 }

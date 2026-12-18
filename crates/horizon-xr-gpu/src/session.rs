@@ -33,6 +33,22 @@ pub fn fov_from_openxr(fov: &openxr::Fovf) -> horizon_xr::Fov {
     }
 }
 
+/// Number of views expected for a view configuration supported by this crate.
+pub(crate) fn expected_view_count(
+    view_config: openxr::ViewConfigurationType,
+) -> Result<usize, XrGpuError> {
+    if view_config == openxr::ViewConfigurationType::PRIMARY_MONO {
+        Ok(1)
+    } else if view_config == openxr::ViewConfigurationType::PRIMARY_STEREO {
+        Ok(2)
+    } else {
+        Err(XrGpuError::InvalidViewConfiguration {
+            view_config,
+            reason: "only PRIMARY_MONO (1 view) and PRIMARY_STEREO (2 views) are supported".into(),
+        })
+    }
+}
+
 /// An initialised OpenXR runtime bound to a head-mounted display system.
 pub struct XrRuntime {
     /// Loaded OpenXR entry points.
@@ -112,16 +128,39 @@ impl XrRuntime {
         .find(|config| configs.contains(config))
         .ok_or(XrGpuError::NoViewConfiguration)?;
 
+        let expected_views = expected_view_count(view_config)?;
         let views = instance.enumerate_view_configuration_views(system, view_config)?;
-        let (recommended_width, recommended_height) = views
+        if views.len() != expected_views {
+            return Err(XrGpuError::InvalidViewConfiguration {
+                view_config,
+                reason: format!(
+                    "runtime returned {} ViewConfigurationView entry/entries, expected {expected_views}",
+                    views.len()
+                ),
+            });
+        }
+        let first_view = views
             .first()
-            .map(|view| {
-                (
-                    view.recommended_image_rect_width.max(1),
-                    view.recommended_image_rect_height.max(1),
-                )
-            })
-            .unwrap_or((1, 1));
+            .ok_or_else(|| XrGpuError::InvalidViewConfiguration {
+                view_config,
+                reason: "runtime returned no ViewConfigurationView entries".into(),
+            })?;
+        if first_view.recommended_image_rect_width == 0
+            || first_view.recommended_image_rect_height == 0
+        {
+            return Err(XrGpuError::InvalidViewConfiguration {
+                view_config,
+                reason: format!(
+                    "runtime recommended a zero-sized swapchain image ({}x{})",
+                    first_view.recommended_image_rect_width,
+                    first_view.recommended_image_rect_height
+                ),
+            });
+        }
+        let (recommended_width, recommended_height) = (
+            first_view.recommended_image_rect_width,
+            first_view.recommended_image_rect_height,
+        );
 
         let blend_mode = instance
             .enumerate_environment_blend_modes(system, view_config)?
@@ -194,7 +233,8 @@ pub struct XrSession {
     pub frame_waiter: openxr::FrameWaiter,
     /// Per-frame stream used to begin/end frames.
     pub frame_stream: openxr::FrameStream<openxr::Vulkan>,
-    /// View configuration selected for this session.
+    /// View configuration selected for this session (validated when created:
+    /// `PRIMARY_MONO` has 1 view, `PRIMARY_STEREO` has 2).
     pub view_config: openxr::ViewConfigurationType,
     /// Environment blend mode negotiated at initialisation.
     pub blend_mode: openxr::EnvironmentBlendMode,
@@ -229,4 +269,25 @@ pub unsafe fn create_vulkan_session(
     let (session, frame_waiter, frame_stream) =
         unsafe { xr_instance.create_session::<openxr::Vulkan>(system, create_info) }?;
     Ok((session, frame_waiter, frame_stream))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expected_view_count_covers_mono_and_stereo_only() {
+        assert_eq!(
+            expected_view_count(openxr::ViewConfigurationType::PRIMARY_MONO).unwrap(),
+            1
+        );
+        assert_eq!(
+            expected_view_count(openxr::ViewConfigurationType::PRIMARY_STEREO).unwrap(),
+            2
+        );
+        let error =
+            expected_view_count(openxr::ViewConfigurationType::PRIMARY_STEREO_WITH_FOVEATED_INSET)
+                .expect_err("unsupported view configuration must be rejected");
+        assert!(matches!(error, XrGpuError::InvalidViewConfiguration { .. }));
+    }
 }

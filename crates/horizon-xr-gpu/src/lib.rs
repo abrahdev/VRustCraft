@@ -14,9 +14,12 @@
 //! - [`swapchain::XrStereoSwapchain`] — an OpenXR swapchain whose images are
 //!   wrapped as [`wgpu::Texture`]s (multiview `D2Array` and per-layer `D2`
 //!   views) without transferring ownership of the Vulkan images from OpenXR.
+//!   It keeps a clone of the wgpu device alive until after the OpenXR
+//!   swapchain is destroyed, so the `VkDevice` always outlives its images.
 //! - [`driver::XrFrameDriver`] — the per-frame OpenXR loop joining session
-//!   events, reference space, stereo view location, swapchain lifecycle and
-//!   the caller's per-eye draw callback.
+//!   events, reference space, stereo or mono view location, swapchain
+//!   lifecycle and the caller's per-eye draw callback, which receives the
+//!   single-layer [`wgpu::TextureView`] for each eye.
 //!
 //! See `crates/horizon-xr-gpu/README.md` and `docs/vr/INTEGRATION.md` for the
 //! intended integration order. Nothing here has been exercised on a headset
@@ -69,12 +72,26 @@ pub enum XrGpuError {
         preferred: wgpu::TextureFormat,
         offered: Vec<u32>,
     },
-    /// Width, height or array size cannot describe a swapchain image.
+    /// Width, height or array size cannot describe a swapchain image (each
+    /// must be non-zero).
     #[error("invalid swapchain geometry: {width}x{height}, array_size={array_size}")]
     InvalidSwapchainGeometry {
         width: u32,
         height: u32,
         array_size: u32,
+    },
+    /// A runtime-reported view configuration is unsupported, has an unexpected
+    /// number of views, or cannot satisfy the requested rendering mode.
+    #[error("invalid view configuration {view_config:?}: {reason}")]
+    InvalidViewConfiguration {
+        view_config: openxr::ViewConfigurationType,
+        reason: String,
+    },
+    /// A swapchain format cannot be used with the wgpu device's features.
+    #[error("swapchain format {format:?} is not supported by the device: {reason}")]
+    SwapchainFormatUnsupported {
+        format: wgpu::TextureFormat,
+        reason: String,
     },
     /// OpenXR enumerated zero images for a swapchain.
     #[error("OpenXR swapchain has no images")]
@@ -94,7 +111,7 @@ pub enum XrGpuError {
 }
 
 pub use context::{DeviceHandles, create_wgpu_device, create_wgpu_instance};
-pub use driver::{EyeFrame, FrameOutcome, XrFrameDriver};
+pub use driver::{EyeFrame, EyeTarget, FrameOutcome, XrFrameDriver};
 pub use session::{XrRuntime, XrSession, create_vulkan_session, fov_from_openxr, pose_from_openxr};
 pub use swapchain::{
     XrStereoSwapchain, map_texture_usage_to_hal, negotiate_vr_format, vk_format_to_wgpu,
