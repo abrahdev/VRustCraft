@@ -11,7 +11,7 @@ use crate::XrGpuError;
 use crate::session::{
     XrRuntime, XrSession, expected_view_count, fov_from_openxr, pose_from_openxr,
 };
-use crate::swapchain::XrStereoSwapchain;
+use crate::swapchain::{WaitImageOutcome, XrStereoSwapchain};
 
 /// Result of one [`XrFrameDriver::run_frame`] call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,8 +19,10 @@ pub enum FrameOutcome {
     /// Both eyes (or the single mono view) were drawn and a projection layer
     /// was submitted.
     Rendered,
-    /// No layer was submitted (session not running, not focused, tracking
-    /// invalid, ...); the caller decides whether to wait before the next call.
+    /// No layer was submitted (session not running/stopping or `should_render`
+    /// false, ...); the caller decides whether to wait before the next call and
+    /// should re-arm input latches. `VISIBLE` frames with `should_render` are
+    /// rendered with `EyeFrame::focused == false`.
     Skipped,
     /// The OpenXR session/instance is exiting or lost; the caller should tear
     /// down the XR loop.
@@ -40,6 +42,11 @@ pub struct EyeFrame {
     pub pose_xr: openxr::Posef,
     /// Raw OpenXR field of view exactly as returned by `xrLocateViews`.
     pub fov_xr: openxr::Fovf,
+    /// `true` only while the session state is `FOCUSED`. Frames rendered in
+    /// `VISIBLE` set this to `false`: input may be sampled to keep edge state
+    /// current, but world/gameplay actions must stay frozen until focus
+    /// returns (only head tracking and presentation continue).
+    pub focused: bool,
 }
 
 /// The swapchain target for one eye in [`XrFrameDriver::run_frame`].
@@ -85,6 +92,15 @@ fn eye_layer_index(view_config: openxr::ViewConfigurationType, eye_index: usize)
     }
 }
 
+/// Session states in which the runtime expects rendered frames: `FOCUSED`
+/// applies input; `VISIBLE` still renders while input actions are frozen.
+fn state_allows_render(state: openxr::SessionState) -> bool {
+    matches!(
+        state,
+        openxr::SessionState::FOCUSED | openxr::SessionState::VISIBLE
+    )
+}
+
 /// Drives one OpenXR session and swapchain frame by frame.
 pub struct XrFrameDriver {
     instance: openxr::Instance,
@@ -96,8 +112,10 @@ pub struct XrFrameDriver {
     session_running: bool,
     event_storage: openxr::EventDataBuffer,
     space: openxr::Space,
-    session: XrSession,
+    // Declared before `session`: the swapchain and its wrapped textures/views (and the wgpu
+    // device clone) must be destroyed before the OpenXR session and Vulkan device.
     swapchain: XrStereoSwapchain,
+    session: XrSession,
     local_fallback: bool,
 }
 
@@ -160,8 +178,8 @@ impl XrFrameDriver {
             session_running: false,
             event_storage: openxr::EventDataBuffer::new(),
             space,
-            session,
             swapchain,
+            session,
             local_fallback,
         })
     }
@@ -181,13 +199,45 @@ impl XrFrameDriver {
         &self.swapchain
     }
 
+    /// Mutable access to the wrapped swapchain (for example to inspect state).
+    pub fn swapchain_mut(&mut self) -> &mut XrStereoSwapchain {
+        &mut self.swapchain
+    }
+
+    /// Replace the driver's swapchain with a recreated one, returning the old
+    /// swapchain (which the caller can drop after this call).
+    ///
+    /// Validates the new swapchain's `array_size` against the driver's view
+    /// configuration before swapping and updates [`Self::view_size`] from the
+    /// new swapchain's resolution. On error the old swapchain is kept.
+    pub fn replace_swapchain(
+        &mut self,
+        swapchain: XrStereoSwapchain,
+    ) -> Result<XrStereoSwapchain, XrGpuError> {
+        validate_swapchain_for_view_config(self.view_config, swapchain.array_size())?;
+        let old = std::mem::replace(&mut self.swapchain, swapchain);
+        self.view_size = self.swapchain.resolution();
+        Ok(old)
+    }
+
+    /// The last polled OpenXR session state.
+    pub fn session_state(&self) -> openxr::SessionState {
+        self.session_state
+    }
+
+    /// Whether the driver last observed the session in `FOCUSED`.
+    pub fn is_focused(&self) -> bool {
+        self.session_state == openxr::SessionState::FOCUSED
+    }
+
     /// Run one OpenXR frame.
     ///
-    /// Polls all pending events, waits for the frame, locates the views for the
-    /// session's view configuration and, when the session is `FOCUSED` and
-    /// tracking is valid, acquires a swapchain image, calls `draw_eye` once per
-    /// view with that eye's [`EyeFrame`] and [`EyeTarget`], releases the image
-    /// and submits one projection layer.
+    /// Polls all pending events, waits for the frame, begins it and, when the
+    /// session is running in a renderable state (`FOCUSED` or `VISIBLE`) and
+    /// `should_render` is true, acquires and waits for a swapchain image,
+    /// waits for prior GPU work (fence), locates the views, calls `draw_eye`
+    /// once per view with that eye's [`EyeFrame`] and [`EyeTarget`], releases
+    /// the image and submits one projection layer.
     ///
     /// Each callback receives the single-layer `D2` [`wgpu::TextureView`] for
     /// its eye in [`EyeTarget::view`] (plus the full [`wgpu::Texture`] in
@@ -197,25 +247,79 @@ impl XrFrameDriver {
     /// eye never overwrites the first. `PRIMARY_MONO` invokes the callback once
     /// (layer `0`) and submits one projection view with one sub-image.
     ///
+    /// `VISIBLE` frames are still presented (for example while a system
+    /// overlay is up) with [`EyeFrame::focused`] set to `false`: callers may
+    /// keep input/edges sampled but must freeze gameplay actions, only
+    /// tracking and rendering continue. Frames with `!should_render` or a
+    /// non-renderable session state are skipped without touching the
+    /// swapchain or the input hook.
+    ///
     /// The callback must leave the GPU finished with its target before
-    /// returning: the swapchain image is released to the compositor right after
-    /// the callbacks return, and OpenXR requires all rendering into the image to
-    /// have completed before `xrReleaseSwapchainImage` (for example
-    /// `Renderer::render_eye` waits with `queue.wait()` and `device.poll(Wait)`
-    /// before returning). If a callback returns an `Err`, the image is released
-    /// and the frame is ended with no layers.
+    /// returning: the driver waits for prior GPU work after `wait_image` and
+    /// releases the swapchain image right after the callbacks return, and
+    /// OpenXR requires all rendering into the image to have completed before
+    /// `xrReleaseSwapchainImage`. If a callback returns an `Err`, the waited
+    /// image is released and the frame is ended with no layers.
     ///
     /// Returns [`FrameOutcome::Skipped`] without blocking on the swapchain
-    /// when the session is not running, not focused, does not want a rendered
-    /// frame, or view tracking is invalid. Returns [`FrameOutcome::Exit`] when
-    /// the OpenXR session or instance is exiting or lost.
+    /// when the session is not running, does not want a rendered frame, is
+    /// not in `FOCUSED`/`VISIBLE`, or view tracking is invalid. Returns
+    /// [`FrameOutcome::Exit`] when the OpenXR session or instance is exiting
+    /// or lost.
     ///
-    /// A failed `xrWaitSwapchainImage` or `xrReleaseSwapchainImage` marks the
-    /// swapchain unusable and always ends the XR frame (empty); later calls
-    /// return [`XrGpuError::SwapchainState`] instead of blocking forever on the
-    /// broken swapchain, so the caller should recreate it.
-    pub fn run_frame<F>(&mut self, mut draw_eye: F) -> Result<FrameOutcome, XrGpuError>
+    /// A failed `wait_image` or `release_image` marks the swapchain unusable
+    /// and always ends the XR frame (empty); later calls return
+    /// [`XrGpuError::SwapchainState`] immediately after polling events and
+    /// before waiting/beginning/locating a frame, so the caller should
+    /// recreate it with [`Self::replace_swapchain`] or [`Self::swapchain_mut`].
+    pub fn run_frame<F>(&mut self, draw_eye: F) -> Result<FrameOutcome, XrGpuError>
     where
+        F: FnMut(&EyeFrame, &EyeTarget<'_>) -> Result<(), String>,
+    {
+        self.run_frame_with_hook(|_, _| Ok(()), draw_eye)
+    }
+
+    /// Like [`Self::run_frame`], invoking `before_locate` to synchronise
+    /// actions and sample input for rendered frames.
+    ///
+    /// Frame order:
+    ///
+    /// 1. poll events and update session state;
+    /// 2. reject an unusable swapchain immediately, and return `Skipped` when
+    ///    the session is not running;
+    /// 3. `xrWaitFrame` and `xrBeginFrame`;
+    /// 4. require `should_render` and session state `FOCUSED` or `VISIBLE`
+    ///    (otherwise end empty and return `Skipped`, without calling the hook
+    ///    or touching the swapchain);
+    /// 5. acquire the swapchain image, wait for it (`xrWaitSwapchainImage`)
+    ///    and wait for prior GPU work (device fence/idle);
+    /// 6. locate views and validate view count/flags (on failure release the
+    ///    waited image, end empty and return `Skipped`);
+    /// 7. call `before_locate` with the live session and predicted display
+    ///    time;
+    /// 8. call `draw_eye` per eye, release the image and submit the projection
+    ///    layer.
+    ///
+    /// `before_locate` is only called for frames that reached step 7 (a
+    /// renderable frame with `should_render`, available/waited swapchain image
+    /// and valid views). It is not called on skipped/non-rendered frames or
+    /// session state transitions, so a hook failure cannot abort a skipped
+    /// frame. Callers that keep edge latches should reset/re-arm them on
+    /// [`FrameOutcome::Skipped`] and when focus changes; `VISIBLE` frames still
+    /// call the hook so input and latches stay current, while
+    /// [`EyeFrame::focused`] is `false` so the draw callback freezes gameplay
+    /// actions.
+    ///
+    /// If the hook fails, the waited image is released (never released when
+    /// the wait did not succeed), the frame is ended with no layers and the
+    /// error is returned as [`XrGpuError::Input`].
+    pub fn run_frame_with_hook<H, F>(
+        &mut self,
+        mut before_locate: H,
+        mut draw_eye: F,
+    ) -> Result<FrameOutcome, XrGpuError>
+    where
+        H: FnMut(&openxr::Session<openxr::Vulkan>, openxr::Time) -> Result<(), XrGpuError>,
         F: FnMut(&EyeFrame, &EyeTarget<'_>) -> Result<(), String>,
     {
         loop {
@@ -261,6 +365,11 @@ impl XrFrameDriver {
             }
         }
 
+        // A broken swapchain must fail before xrWaitFrame/xrBeginFrame/
+        // xrLocateViews so the caller can recreate it without blocking.
+        if !self.swapchain.is_usable() {
+            return Err(self.swapchain.broken_error());
+        }
         if !self.session_running {
             return Ok(FrameOutcome::Skipped);
         }
@@ -269,37 +378,8 @@ impl XrFrameDriver {
         self.session.frame_stream.begin()?;
 
         let predicted_display_time = frame_state.predicted_display_time;
-        if !frame_state.should_render || self.session_state != openxr::SessionState::FOCUSED {
-            self.end_empty_frame(predicted_display_time)?;
-            return Ok(FrameOutcome::Skipped);
-        }
-
-        let (view_flags, views) = match self.session.session.locate_views(
-            self.view_config,
-            predicted_display_time,
-            &self.space,
-        ) {
-            Ok(result) => result,
-            Err(error) => {
-                log::warn!("xrLocateViews failed: {error}");
-                self.end_empty_frame(predicted_display_time)?;
-                return Ok(FrameOutcome::Skipped);
-            }
-        };
-        if views.len() != self.view_count {
-            log::warn!(
-                "xrLocateViews returned {} views (expected {} for {:?})",
-                views.len(),
-                self.view_count,
-                self.view_config
-            );
-            self.end_empty_frame(predicted_display_time)?;
-            return Ok(FrameOutcome::Skipped);
-        }
-        if !view_flags.contains(
-            openxr::ViewStateFlags::ORIENTATION_VALID | openxr::ViewStateFlags::POSITION_VALID,
-        ) {
-            log::debug!("view pose invalid ({view_flags:?}); skipping frame");
+        let focused = self.session_state == openxr::SessionState::FOCUSED;
+        if !frame_state.should_render || !state_allows_render(self.session_state) {
             self.end_empty_frame(predicted_display_time)?;
             return Ok(FrameOutcome::Skipped);
         }
@@ -311,12 +391,72 @@ impl XrFrameDriver {
                 return Err(error);
             }
         };
-        if let Err(error) = self.swapchain.wait_image(openxr::Duration::INFINITE) {
-            // The swapchain marked itself unusable: openxr's Swapchain wrapper
-            // did not record the image as waited, so release_image would assert.
-            // End the frame empty and surface the error.
-            self.end_empty_frame_best_effort(predicted_display_time);
+        loop {
+            match self.swapchain.wait_image(openxr::Duration::INFINITE) {
+                Ok(WaitImageOutcome::Ready) => break,
+                Ok(WaitImageOutcome::TimeoutExpired) => {
+                    // `INFINITE` should not expire; the image stays acquired
+                    // (not waited) so retrying is valid.
+                    continue;
+                }
+                Err(error) => {
+                    // The wait did not succeed: never release the image, and
+                    // end the frame empty.
+                    self.end_empty_frame_best_effort(predicted_display_time);
+                    return Err(error);
+                }
+            }
+        }
+
+        if let Err(error) = self.swapchain.wait_gpu_idle() {
+            if let Err(release_error) = self.abort_waited_frame(predicted_display_time) {
+                log::error!(
+                    "xrReleaseSwapchainImage failed after GPU idle wait error: {release_error}"
+                );
+            }
             return Err(error);
+        }
+
+        let (view_flags, views) = match self.session.session.locate_views(
+            self.view_config,
+            predicted_display_time,
+            &self.space,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                log::warn!("xrLocateViews failed: {error}");
+                self.abort_waited_frame(predicted_display_time)?;
+                return Ok(FrameOutcome::Skipped);
+            }
+        };
+        if views.len() != self.view_count {
+            log::warn!(
+                "xrLocateViews returned {} views (expected {} for {:?})",
+                views.len(),
+                self.view_count,
+                self.view_config
+            );
+            self.abort_waited_frame(predicted_display_time)?;
+            return Ok(FrameOutcome::Skipped);
+        }
+        if !view_flags.contains(
+            openxr::ViewStateFlags::ORIENTATION_VALID | openxr::ViewStateFlags::POSITION_VALID,
+        ) {
+            log::debug!("view pose invalid ({view_flags:?}); skipping frame");
+            self.abort_waited_frame(predicted_display_time)?;
+            return Ok(FrameOutcome::Skipped);
+        }
+
+        if let Err(error) = before_locate(&self.session.session, predicted_display_time) {
+            // The image was waited successfully, so release it after mapping
+            // the hook failure to `XrGpuError::Input`; if the release itself
+            // fails, log it (the swapchain becomes Broken).
+            if let Err(release_error) = self.abort_waited_frame(predicted_display_time) {
+                log::error!(
+                    "xrReleaseSwapchainImage failed after input hook error: {release_error}"
+                );
+            }
+            return Err(XrGpuError::Input(error.to_string()));
         }
 
         for eye_index in 0..self.view_count {
@@ -327,6 +467,7 @@ impl XrFrameDriver {
                 fov: fov_from_openxr(&view.fov),
                 pose_xr: view.pose,
                 fov_xr: view.fov,
+                focused,
             };
             let layer = eye_layer_index(self.view_config, eye_index);
             let draw_result = match (
@@ -345,8 +486,11 @@ impl XrFrameDriver {
                 (Err(error), _) | (_, Err(error)) => Err(error.to_string()),
             };
             if let Err(message) = draw_result {
-                let _ = self.swapchain.release_image();
-                self.end_empty_frame_best_effort(predicted_display_time);
+                if let Err(release_error) = self.abort_waited_frame(predicted_display_time) {
+                    log::error!(
+                        "xrReleaseSwapchainImage failed after draw callback error: {release_error}"
+                    );
+                }
                 return Err(XrGpuError::EyeDraw(message));
             }
         }
@@ -387,6 +531,19 @@ impl XrFrameDriver {
             .frame_stream
             .end(predicted_display_time, self.blend_mode, &[&layer])?;
         Ok(FrameOutcome::Rendered)
+    }
+
+    /// Abort a frame whose swapchain image was successfully waited: wait for
+    /// any GPU work the callback may have submitted (successful or not), release
+    /// the image (required for state to return to Idle) and end the frame
+    /// empty. Returns any release error while still closing the frame.
+    fn abort_waited_frame(&mut self, display_time: openxr::Time) -> Result<(), XrGpuError> {
+        if let Err(error) = self.swapchain.wait_gpu_idle() {
+            log::error!("waiting for GPU idle before releasing the swapchain image failed: {error}");
+        }
+        let release_result = self.swapchain.release_image();
+        self.end_empty_frame_best_effort(display_time);
+        release_result
     }
 
     fn end_empty_frame(&mut self, display_time: openxr::Time) -> Result<(), XrGpuError> {
@@ -546,5 +703,22 @@ mod view_config_tests {
             eye_layer_index(openxr::ViewConfigurationType::PRIMARY_MONO, 0),
             0
         );
+    }
+
+    #[test]
+    fn visible_and_focused_render_but_other_states_skip() {
+        assert!(state_allows_render(openxr::SessionState::FOCUSED));
+        assert!(state_allows_render(openxr::SessionState::VISIBLE));
+        for state in [
+            openxr::SessionState::UNKNOWN,
+            openxr::SessionState::IDLE,
+            openxr::SessionState::READY,
+            openxr::SessionState::SYNCHRONIZED,
+            openxr::SessionState::STOPPING,
+            openxr::SessionState::LOSS_PENDING,
+            openxr::SessionState::EXITING,
+        ] {
+            assert!(!state_allows_render(state), "{state:?} must skip rendering");
+        }
     }
 }

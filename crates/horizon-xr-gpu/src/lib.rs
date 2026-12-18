@@ -7,8 +7,10 @@
 //!
 //! - [`context::create_wgpu_instance`] — a [`wgpu::Instance`] wrapping the
 //!   OpenXR-created `VkInstance`;
-//! - [`context::create_wgpu_device`] — adapter, device, queue and
-//!   [`context::DeviceHandles`] for the OpenXR-selected physical device;
+//! - [`context::create_wgpu_device`] / [`context::create_wgpu_device_for_views`]
+//!   — adapter, device, queue and [`context::DeviceHandles`] for the
+//!   OpenXR-selected physical device, optionally without requiring
+//!   `Features::MULTIVIEW` for per-layer `D2`/mono rendering;
 //! - [`session::XrRuntime`] — OpenXR entry, instance, system and view
 //!   configuration, plus session creation with `openxr::vulkan::SessionCreateInfo`;
 //! - [`swapchain::XrStereoSwapchain`] — an OpenXR swapchain whose images are
@@ -16,6 +18,8 @@
 //!   views) without transferring ownership of the Vulkan images from OpenXR.
 //!   It keeps a clone of the wgpu device alive until after the OpenXR
 //!   swapchain is destroyed, so the `VkDevice` always outlives its images.
+//!   Constructors are `unsafe` because the wgpu device must wrap the same
+//!   `VkDevice` as the OpenXR session.
 //! - [`driver::XrFrameDriver`] — the per-frame OpenXR loop joining session
 //!   events, reference space, stereo or mono view location, swapchain
 //!   lifecycle and the caller's per-eye draw callback, which receives the
@@ -80,6 +84,17 @@ pub enum XrGpuError {
         height: u32,
         array_size: u32,
     },
+    /// Width, height or array size exceeds the device limits or the i32 range
+    /// used by OpenXR/Vulkan swapchain rects and driver limits.
+    #[error(
+        "swapchain geometry {width}x{height}, array_size={array_size} is unsupported: {reason}"
+    )]
+    SwapchainGeometryUnsupported {
+        width: u32,
+        height: u32,
+        array_size: u32,
+        reason: String,
+    },
     /// A runtime-reported view configuration is unsupported, has an unexpected
     /// number of views, or cannot satisfy the requested rendering mode.
     #[error("invalid view configuration {view_config:?}: {reason}")]
@@ -108,12 +123,17 @@ pub enum XrGpuError {
     /// The caller's per-eye draw callback returned an error.
     #[error("per-eye draw failed: {0}")]
     EyeDraw(String),
+    /// The caller's per-frame input hook failed for a rendered frame.
+    #[error("OpenXR input hook failed: {0}")]
+    Input(String),
 }
 
-pub use context::{DeviceHandles, create_wgpu_device, create_wgpu_instance};
+pub use context::{
+    DeviceHandles, create_wgpu_device, create_wgpu_device_for_views, create_wgpu_instance,
+};
 pub use driver::{EyeFrame, EyeTarget, FrameOutcome, XrFrameDriver};
 pub use session::{XrRuntime, XrSession, create_vulkan_session, fov_from_openxr, pose_from_openxr};
 pub use swapchain::{
-    XrStereoSwapchain, map_texture_usage_to_hal, negotiate_vr_format, vk_format_to_wgpu,
-    wgpu_format_to_vk,
+    WaitImageOutcome, XrStereoSwapchain, map_texture_usage_to_hal, negotiate_vr_format,
+    vk_format_to_wgpu, wgpu_format_to_vk,
 };
