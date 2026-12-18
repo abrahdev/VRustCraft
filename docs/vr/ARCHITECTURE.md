@@ -12,7 +12,7 @@ Edition. Licencia del fork: PolyForm Shield 1.0.0 + Starling Additional Terms 1.
 | F0 — informe de arquitectura | Hecho | este documento, `docs/vr/F0-REPORT.md` |
 | F1 — “hello VR” OpenXR + multiview | Implementado y empaquetado; **no probado en visor físico** (no había Quest por adb en el entorno de build) | `crates/vr-probe`, `packaging/vr/` |
 | Núcleo puro VR (matemáticas, input, confort, config) | Implementado con tests unitarios | `crates/horizon-xr` |
-| F2 — Minecraft de Starling en estéreo dentro de OpenXR | Diseñado; integración no completada en esta entrega | ver “Integración F2” |
+| F2 — Minecraft de Starling en estéreo dentro de OpenXR | Diseñado; integración no completada en esta entrega. `ViewSet::stereo` (dos ojos + vista de culling) ya está en `horizon-client-render/src/gfx/view.rs` con tests | ver “Integración F2” |
 | F3 — UI en quad layer, confort, documentación | Parcial: lógica pura y documentos; UI VR pendiente | `crates/horizon-xr`, `docs/vr/` |
 
 ## Piezas

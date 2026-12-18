@@ -90,8 +90,10 @@ Verificado en el árbol: `third_party/wgpu-hal` ya trae `texture_from_raw`, `dev
   rate), `gpu.rs` (contexto wgpu sobre VkDevice de OpenXR), `targets.rs` (swapchains y vistas),
   `actions.rs` (action sets Oculus Touch → `input::VrInputFrame`), `ui_layer.rs` (quad layer).
   `math/config/input/comfort` ya existen y tienen tests.
-- `crates/horizon-client-render/src/gfx/view.rs`: `ViewSet::stereo(left, right, cull)` con
-  proyección asimétrica (`horizon_xr::math::asymmetric_projection`) y unión de frusta; tests.
+- `crates/horizon-client-render/src/gfx/view.rs`: **`ViewSet::stereo(left, right, cull)` ya implementado**
+  (dos `View` + vista de culling conservadora; tests en `gfx::view::tests`). Falta construir las
+  `View` por ojo desde `xrLocateViews` con `horizon_xr::math::asymmetric_projection` y calcular la
+  vista de culling que cubra ambos frusta.
 - `crates/horizon-client-render/src/gfx.rs`: `GpuContext` inyectable; `Renderer::views` usa el
   `ViewSet` externo cuando hay XR; dividir adquisición/presentación de `draw_frame`; desactivar TAA/FXAA/
   upscaling/HDR/frame-gen/dynamic-resolution en VR; objetivos por ojo; post-proceso por ojo.

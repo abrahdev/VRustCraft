@@ -59,6 +59,17 @@ impl ViewSet {
         }
     }
 
+    /// A stereo frame drawn from `left` and `right`. `cull` is the view whose frustum covers
+    /// both eyes (the VR runtime's conservative culling view); `primary` stays the left eye,
+    /// which drives the HUD, hand and screen-space effects until the quad-layer UI lands.
+    pub fn stereo(left: View, right: View, cull: View) -> Self {
+        Self {
+            views: [left, right],
+            len: 2,
+            cull,
+        }
+    }
+
     /// The view the HUD, hand and screen-space effects follow.
     pub fn primary(&self) -> &View {
         &self.views[0]
@@ -66,6 +77,11 @@ impl ViewSet {
 
     pub fn views(&self) -> &[View] {
         &self.views[..self.len]
+    }
+
+    /// Whether this frame has one view per eye.
+    pub fn is_stereo(&self) -> bool {
+        self.len == 2
     }
 
     /// The view whose frustum covers every other view's.
@@ -167,5 +183,23 @@ mod tests {
         assert_eq!(set.views(), &[view]);
         assert_eq!(*set.primary(), view);
         assert_eq!(*set.cull(), view);
+        assert!(!set.is_stereo());
+    }
+
+    #[test]
+    fn a_stereo_view_set_keeps_both_eyes_and_its_conservative_cull_view() {
+        let left = View::screen(10.0, 0.0, 70.0, 1.0, 512.0);
+        let right = View::screen(-10.0, 0.0, 70.0, 1.0, 512.0);
+        let cull = View::screen(0.0, 0.0, 80.0, 1.0, 512.0);
+        let set = ViewSet::stereo(left, right, cull);
+        assert!(set.is_stereo());
+        assert_eq!(set.views(), &[left, right]);
+        assert_eq!(*set.primary(), left);
+        assert_eq!(*set.cull(), cull);
+        let pose = Mat4::IDENTITY;
+        assert_ne!(
+            set.views()[0].view_proj(pose),
+            set.views()[1].view_proj(pose)
+        );
     }
 }

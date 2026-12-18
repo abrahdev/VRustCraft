@@ -18,6 +18,7 @@ Fecha: 2026-12-18. Base: Starling `1541394` + rama `vr/mvp`.
 | `python3 packaging/vr/build_vr_apk.py --profile quick` | OK, APK firmado |
 | `python3 packaging/vr/verify_apk.py <apk>` | todas las comprobaciones OK |
 | `python3 packaging/android/build_apk.py --profile quick` (upstream plano, antes de los cambios VR) | OK, `starling-0.9.0-arm64-v8a.apk` |
+| `cargo test --profile quick -p horizon-client-render --lib gfx::view::tests` | 3 tests OK (incluye `ViewSet::stereo`) |
 
 ## Revisión 2 — lógica OpenXR/Vulkan (manual)
 
