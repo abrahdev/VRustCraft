@@ -12,7 +12,7 @@ Edition. Licencia del fork: PolyForm Shield 1.0.0 + Starling Additional Terms 1.
 | F0 — informe de arquitectura | Hecho | este documento, `docs/vr/F0-REPORT.md` |
 | F1 — “hello VR” OpenXR + multiview | Implementado y empaquetado; **no probado en visor físico** (no había Quest por adb en el entorno de build) | `crates/vr-probe`, `packaging/vr/` |
 | Núcleo puro VR (matemáticas, input, confort, config) | Implementado con tests unitarios | `crates/horizon-xr` |
-| F2 — Minecraft de Starling en estéreo dentro de OpenXR | En implementación: `crates/horizon-xr-gpu` (puente OpenXR↔wgpu) compila host/Android sin probar en visor; `ViewSet::stereo` (dos ojos + culling) en `crates/horizon-client-render/src/gfx/view.rs` con tests; falta cablear renderer, bucle VR y juego | ver “Integración F2” |
+| F2 — Minecraft de Starling en estéreo dentro de OpenXR | En implementación: `crates/horizon-xr-gpu` (puente OpenXR↔wgpu) compila host/Android sin probar en visor; `crates/horizon-xr-gpu` (compila, sin probar en visor); `ViewSet::stereo` y la costura `VrGpuInit` + `Renderer::render_eye` implementadas y compilando con `cargo ndk check -p horizon-android`; falta el driver VR (bucle XR, ojos, swapchains) y el arranque/UI del juego | ver “Integración F2” |
 | F3 — UI en quad layer, confort, documentación | Parcial: lógica pura y documentos; UI VR pendiente | `crates/horizon-xr`, `docs/vr/` |
 
 ## Piezas

@@ -3,7 +3,7 @@
 Estado: **en implementación**. El APK VR actual es el probe F1 jugable (`crates/vr-probe`: escena
 inmersiva, mandos y colocación de bloques). El puente `crates/horizon-xr-gpu` (contexto wgpu sobre
 el `VkInstance`/`VkDevice` de OpenXR y swapchains envueltas) ya existe y compila para host y
-Android, pero **no se ha probado en visor** ni está cableado aún al renderer/juego de Starling.
+Android, pero **no se ha probado en visor**. El renderer ya expone la costura `VrGpuInit` + `Renderer::render_eye` (ver abajo); falta el driver de juego/entrada/UI que la use.
 
 ## Requisito de arranque (aclaración de producto)
 
@@ -95,10 +95,17 @@ Verificado en el árbol: `third_party/wgpu-hal` ya trae `texture_from_raw`, `dev
   rate), `gpu.rs` (contexto wgpu sobre VkDevice de OpenXR), `targets.rs` (swapchains y vistas),
   `actions.rs` (action sets Oculus Touch → `input::VrInputFrame`), `ui_layer.rs` (quad layer).
   `math/config/input/comfort` ya existen y tienen tests.
-- `crates/horizon-client-render/src/gfx/view.rs`: **`ViewSet::stereo(left, right, cull)` ya implementado**
-  (dos `View` + vista de culling conservadora; tests en `gfx::view::tests`). Falta construir las
-  `View` por ojo desde `xrLocateViews` con `horizon_xr::math::asymmetric_projection` y calcular la
-  vista de culling que cubra ambos frusta.
+- `crates/horizon-client-render/src/gfx/view.rs`: **`ViewSet::stereo(left, right, cull)` implementado**.
+- `crates/horizon-client-render/src/gfx.rs`: **costura VR implementada** — `VrGpuInit { instance,
+  adapter, device, queue, device_lost, format, width, height }`, `Renderer::new(..., vr:
+  Option<VrGpuInit>)` (todos los call sites pasan `None` salvo el futuro driver VR) y
+  `Renderer::render_eye(&mut self, frame, target: &wgpu::Texture, view: View)`. En VR el renderer
+  no abre device/surface, usa SDR, desactiva TAA/FXAA/upscale/frame-gen/GPU culling/shader packs y
+  espera a la GPU (`device.poll(Wait)`) antes de devolver, para poder liberar la imagen OpenXR.
+  Requisito: el formato de la textura OpenXR debe coincidir con `output.frame.format` (negociar
+  UNORM no-sRGB en `horizon-xr-gpu`). Test puro `gfx::vr_eye_tests` OK; `cargo ndk check
+  -p horizon-android` OK. **Falta** el driver VR (bucle XR + `render_eye` por ojo + swapchains) y
+  construir las `View` por ojo desde `xrLocateViews`/`horizon_xr::math`.
 - `crates/horizon-client-render/src/gfx.rs`: `GpuContext` inyectable; `Renderer::views` usa el
   `ViewSet` externo cuando hay XR; dividir adquisición/presentación de `draw_frame`; desactivar TAA/FXAA/
   upscaling/HDR/frame-gen/dynamic-resolution en VR; objetivos por ojo; post-proceso por ojo.

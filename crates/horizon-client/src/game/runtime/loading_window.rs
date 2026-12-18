@@ -206,6 +206,7 @@ impl<'a> RendererParts<'a> {
             &self.settings,
             self.shader_pack.frame(),
             self.display,
+            None,
         ))?;
         #[cfg(target_os = "android")]
         let renderer = {
@@ -396,6 +397,7 @@ pub(super) fn loading_renderer(
         &horizon_client::graphics::Graphics::default(),
         Default::default(),
         previous.map(|r| r.display_reading()).unwrap_or_default(),
+        None,
     ))?;
     #[cfg(target_os = "android")]
     if let Some(marker) = marker {

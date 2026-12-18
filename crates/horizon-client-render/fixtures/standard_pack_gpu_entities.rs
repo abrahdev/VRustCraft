@@ -127,12 +127,14 @@ fn fixture(window: Arc<Window>) -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(client::gfx::panorama::Faces::colour([0, 0, 0, 255])),
         None,
         None,
+        None,
         GraphicsApi::Vulkan,
         false,
         true,
         &client::graphics::Graphics::default(),
         Default::default(),
         Default::default(),
+        None,
     ))?;
     renderer.resize(320, 180);
     assert!(
