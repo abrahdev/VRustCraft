@@ -8,6 +8,7 @@
 
 use std::io::Cursor;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use ash::vk::{self, Handle};
@@ -843,14 +844,177 @@ impl SwapchainState {
     }
 }
 
-/// Runs the OpenXR probe until the runtime exits, a fatal error occurs, or
-/// `android_activity_destroyed` reports that Android is destroying the activity (which must stop
-/// using the JVM/activity pointers before returning from `android_main`).
+/// Android activity lifecycle flags written by the event-polling callback in `lib.rs` and read
+/// by the probe loop at checkpoints between long or blocking operations.
+#[derive(Debug, Default)]
+pub struct AndroidLifecycle {
+    destroyed: AtomicBool,
+    paused: AtomicBool,
+    /// Bumped by every pause and resume event so a Pause+Resume pair delivered in one poll
+    /// still rearms the input latches.
+    rearm_epoch: AtomicU64,
+}
+
+impl AndroidLifecycle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn destroy(&self) {
+        self.destroyed.store(true, Ordering::Release);
+    }
+
+    pub fn on_pause(&self) {
+        self.paused.store(true, Ordering::Release);
+        self.rearm_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn on_resume(&self) {
+        self.paused.store(false, Ordering::Release);
+        self.rearm_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn is_destroyed(&self) -> bool {
+        self.destroyed.load(Ordering::Acquire)
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    pub fn rearm_epoch(&self) -> u64 {
+        self.rearm_epoch.load(Ordering::Acquire)
+    }
+}
+
+/// Tracks Android pause state and consumes pause/resume rearm epochs independently of the
+/// final paused value, so Pause+Resume in a single poll still re-arms the latches once.
+#[derive(Default)]
+struct PauseState {
+    paused: bool,
+    seen_rearm_epoch: u64,
+}
+
+impl PauseState {
+    fn paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Updates from the lifecycle flags and returns true when input latches must be re-armed.
+    fn update(&mut self, lifecycle: &AndroidLifecycle) -> bool {
+        self.paused = lifecycle.is_paused();
+        let epoch = lifecycle.rearm_epoch();
+        if epoch == self.seen_rearm_epoch {
+            false
+        } else {
+            self.seen_rearm_epoch = epoch;
+            true
+        }
+    }
+}
+
+/// Calls the Android event poller before long or blocking work and exposes the shared
+/// lifecycle flags without owning them.
+struct ActivityPoller<'a> {
+    lifecycle: &'a AndroidLifecycle,
+    poll: &'a mut dyn FnMut(),
+}
+
+impl ActivityPoller<'_> {
+    fn poll(&mut self) {
+        if self.lifecycle.is_destroyed() {
+            return;
+        }
+        (self.poll)();
+    }
+
+    /// Polls pending activity events and reports whether the activity is being destroyed.
+    fn destroyed(&mut self) -> bool {
+        self.poll();
+        self.lifecycle.is_destroyed()
+    }
+
+    fn is_destroyed(&self) -> bool {
+        self.lifecycle.is_destroyed()
+    }
+
+    /// Re-arms input latches on every pause/resume event so a held button across an Android
+    /// pause cannot fire as a fresh edge, even if Pause+Resume arrive before this checkpoint.
+    fn sync_pause(&self, input: &mut XrInput, pause_state: &mut PauseState) {
+        if pause_state.update(self.lifecycle) {
+            input.blur();
+        }
+    }
+}
+
+/// Destroys the raw Vulkan device/instance on every exit path, including an early abort during
+/// startup when Android destroys the activity. Declared before the OpenXR objects so it drops
+/// after them, preserving the shutdown order.
+#[derive(Default)]
+struct VulkanCleanup {
+    device: Option<Device>,
+    instance: Option<VkInstance>,
+}
+
+impl VulkanCleanup {
+    fn arm_instance(&mut self, instance: VkInstance) {
+        debug_assert!(self.instance.is_none());
+        self.instance = Some(instance);
+    }
+
+    fn arm_device(&mut self, device: Device) {
+        debug_assert!(self.device.is_none());
+        self.device = Some(device);
+    }
+
+    unsafe fn destroy(&mut self) {
+        if let Some(device) = self.device.take() {
+            unsafe {
+                let _ = device.device_wait_idle();
+                device.destroy_device(None);
+            }
+        }
+        if let Some(instance) = self.instance.take() {
+            unsafe {
+                instance.destroy_instance(None);
+            }
+        }
+    }
+}
+
+impl Drop for VulkanCleanup {
+    fn drop(&mut self) {
+        unsafe {
+            self.destroy();
+        }
+    }
+}
+
+/// Runs the OpenXR probe until the runtime exits, a fatal error occurs, or Android is destroying
+/// the activity (which must stop using the JVM/activity pointers before returning from
+/// `android_main`). `poll_android_events` is called before long or blocking operations so
+/// activity lifecycle events stay responsive throughout startup and rendering.
 pub fn run(
     platform_info: &(impl xr::PlatformInfo + ?Sized),
-    mut android_activity_destroyed: impl FnMut() -> bool,
+    lifecycle: &AndroidLifecycle,
+    mut poll_android_events: impl FnMut(),
 ) -> Result<(), String> {
     log::info!("VRustCraft OpenXR probe starting");
+
+    let mut vk_cleanup = VulkanCleanup::default();
+    let mut activity = ActivityPoller {
+        lifecycle,
+        poll: &mut poll_android_events,
+    };
+    macro_rules! bail_if_activity_destroyed {
+        () => {
+            if activity.destroyed() {
+                log::info!("Android activity destroyed during startup; aborting probe");
+                return Ok(());
+            }
+        };
+    }
+    bail_if_activity_destroyed!();
 
     // SAFETY: `platform_info` is valid for the loader on this thread (Android JVM/activity).
     let entry = unsafe { xr::Entry::load(platform_info) }
@@ -902,6 +1066,7 @@ pub fn run(
     // Oculus Touch profile; enabling the extension lets us suggest both.
     enabled_extensions.meta_touch_controller_plus = available.meta_touch_controller_plus;
 
+    bail_if_activity_destroyed!();
     let xr_instance = entry
         .create_instance(
             &xr::ApplicationInfo {
@@ -926,6 +1091,7 @@ pub fn run(
         Err(error) => log::warn!("xrGetInstanceProperties: {error}"),
     }
 
+    bail_if_activity_destroyed!();
     let system = xr_instance
         .system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)
         .map_err(|error| format!("xrGetSystem(HEAD_MOUNTED_DISPLAY): {error}"))?;
@@ -951,6 +1117,7 @@ pub fn run(
     log::info!("Environment blend mode: {blend_mode:?}");
 
     // --- Vulkan instance/device via XR_KHR_vulkan_enable2 ---
+    bail_if_activity_destroyed!();
     let requirements = xr_instance
         .graphics_requirements::<xr::Vulkan>(system)
         .map_err(|error| format!("xrGetGraphicsRequirementsKHR: {error}"))?;
@@ -978,6 +1145,7 @@ pub fn run(
         0,
     );
 
+    bail_if_activity_destroyed!();
     // SAFETY: loading the system Vulkan loader is required to create the OpenXR graphics session.
     let vk_entry =
         unsafe { VkEntry::load() }.map_err(|error| format!("loading Vulkan: {error}"))?;
@@ -993,6 +1161,7 @@ pub fn run(
         .engine_version(1)
         .api_version(vk_target_version);
 
+    bail_if_activity_destroyed!();
     let vk_instance_raw = {
         let create_info = vk::InstanceCreateInfo::default().application_info(&vk_app_info);
         let created = unsafe {
@@ -1013,6 +1182,7 @@ pub fn run(
             vk::Instance::from_raw(vk_instance_raw as _),
         )
     };
+    vk_cleanup.arm_instance(vk_instance.clone());
 
     let vk_physical_device = unsafe {
         let raw = xr_instance
@@ -1061,6 +1231,7 @@ pub fn run(
         .queue_family_index(queue_family_index)
         .queue_priorities(&queue_priorities)];
 
+    bail_if_activity_destroyed!();
     let vk_device_raw = {
         let mut multiview_features = vk::PhysicalDeviceMultiviewFeatures::default().multiview(true);
         let create_info = vk::DeviceCreateInfo::default()
@@ -1087,8 +1258,10 @@ pub fn run(
     let queue = unsafe { vk_device.get_device_queue(queue_family_index, 0) };
     let mem_props =
         unsafe { vk_instance.get_physical_device_memory_properties(vk_physical_device) };
+    vk_cleanup.arm_device(vk_device.clone());
 
     // --- OpenXR session ---
+    bail_if_activity_destroyed!();
     let (session, mut frame_waiter, mut frame_stream) = unsafe {
         xr_instance.create_session::<xr::Vulkan>(
             system,
@@ -1128,8 +1301,10 @@ pub fn run(
 
     // Oculus Touch controls: left stick moves the rig, right stick snap-turns, right trigger
     // speeds the cube animation, A recentres, B pauses.
+    bail_if_activity_destroyed!();
     let mut input = XrInput::new(&xr_instance, &session, available.meta_touch_controller_plus)?;
 
+    bail_if_activity_destroyed!();
     let (space, used_stage) =
         match session.create_reference_space(xr::ReferenceSpaceType::STAGE, xr::Posef::IDENTITY) {
             Ok(space) => (space, true),
@@ -1157,6 +1332,7 @@ pub fn run(
         }
     );
 
+    bail_if_activity_destroyed!();
     let render = unsafe { create_render_resources(&vk_device, &mem_props, queue_family_index) }?;
 
     // --- Main loop ---
@@ -1168,15 +1344,18 @@ pub fn run(
     let mut rig = RigState::new(floor_lift);
     let mut sandbox = Sandbox::default();
     let mut last_input_time = Instant::now();
+    let mut pause_state = PauseState::default();
 
     'main: loop {
         // Poll Android lifecycle events from the android_main thread. On activity destruction
         // leave the loop and shut down OpenXR/Vulkan before returning, rather than letting the
         // activity pointers in `platform_info` dangle under a still-running render loop.
-        if android_activity_destroyed() {
+        activity.poll();
+        if activity.is_destroyed() {
             log::info!("Android activity destroyed; exiting probe loop");
             break 'main;
         }
+        activity.sync_pause(&mut input, &mut pause_state);
         loop {
             match xr_instance.poll_event(&mut event_storage) {
                 Ok(Some(event)) => match event {
@@ -1252,6 +1431,13 @@ pub fn run(
             continue;
         }
 
+        // `xrWaitFrame` blocks until the next frame; poll first so queued pause/destroy events
+        // are handled before waiting on the runtime.
+        if activity.destroyed() {
+            log::info!("Android activity destroyed; exiting probe loop");
+            break 'main;
+        }
+        activity.sync_pause(&mut input, &mut pause_state);
         let frame_state = match frame_waiter.wait() {
             Ok(state) => state,
             Err(error) => {
@@ -1267,6 +1453,7 @@ pub fn run(
         // including frames that end up not rendering because the runtime did not ask for one.
         if let Err(error) = input.sync(&session) {
             log::error!("{error}");
+            input.blur();
             let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
             break 'main;
         }
@@ -1297,9 +1484,10 @@ pub fn run(
                     &vk_device,
                     &mem_props,
                     &render,
+                    &mut activity,
                 )
             } {
-                Ok(swapchain) => {
+                Ok(Some(swapchain)) => {
                     log::info!(
                         "Swapchain: {}x{}, multiview={} (arraySize {})",
                         swapchain.resolution.width,
@@ -1309,8 +1497,15 @@ pub fn run(
                     );
                     swapchain_state = Some(swapchain);
                 }
+                Ok(None) => {
+                    log::info!("Android activity destroyed while creating swapchain");
+                    input.blur();
+                    let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
+                    break 'main;
+                }
                 Err(error) => {
                     log::error!("swapchain creation failed: {error}");
+                    input.blur();
                     let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
                     break 'main;
                 }
@@ -1319,42 +1514,81 @@ pub fn run(
 
         let swapchain = swapchain_state.as_mut().expect("swapchain created above");
         // Acquire and wait for the image first, then sample views/input as late as possible,
-        // just before uploading uniforms and rendering.
+        // just before uploading uniforms and rendering. Poll activity events before acquiring
+        // and before the blocking wait so queued pause/destroy events are not delayed.
+        if activity.destroyed() {
+            log::info!("Android activity destroyed; exiting probe loop");
+            input.blur();
+            let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
+            break 'main;
+        }
+        activity.sync_pause(&mut input, &mut pause_state);
         let image_index = match swapchain.handle.acquire_image() {
             Ok(index) => index,
             Err(error) => {
                 log::error!("xrAcquireSwapchainImage: {error}");
+                input.blur();
                 let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
                 continue;
             }
         };
-        if let Err(error) = swapchain.handle.wait_image(xr::Duration::INFINITE) {
-            // `release_image` asserts that `wait_image` succeeded, so never call it on this path;
-            // the runtime is in an unrecoverable wait state for this frame.
-            log::error!("xrWaitSwapchainImage: {error}");
+        match wait_swapchain_image_polling(&swapchain.handle, &mut activity) {
+            Ok(true) => {}
+            Ok(false) => {
+                log::info!("Android activity destroyed while waiting for swapchain image");
+                input.blur();
+                let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
+                break 'main;
+            }
+            Err(error) => {
+                // The image was never successfully waited on, so it must not be released.
+                log::error!("{error}");
+                input.blur();
+                let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
+                break 'main;
+            }
+        }
+        match unsafe { wait_frame_slot(&vk_device, &render, frame_slot, &mut activity) } {
+            Ok(true) => {}
+            Ok(false) => {
+                log::info!("Android activity destroyed while waiting for frame slot");
+                input.blur();
+                let _ = release_swapchain_image(&swapchain.handle);
+                let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
+                break 'main;
+            }
+            Err(error) => {
+                log::error!("{error}");
+                input.blur();
+                let _ = release_swapchain_image(&swapchain.handle);
+                let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
+                break 'main;
+            }
+        }
+        if activity.destroyed() {
+            log::info!("Android activity destroyed; exiting probe loop");
+            input.blur();
+            let _ = release_swapchain_image(&swapchain.handle);
             let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
             break 'main;
         }
-        if let Err(error) = unsafe { wait_frame_slot(&vk_device, &render, frame_slot) } {
-            log::error!("{error}");
-            let _ = swapchain.handle.release_image();
-            let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
-            break 'main;
-        }
+        activity.sync_pause(&mut input, &mut pause_state);
 
         let (view_flags, views) =
             match session.locate_views(VIEW_TYPE, frame_state.predicted_display_time, &space) {
                 Ok(result) => result,
                 Err(error) => {
                     log::error!("xrLocateViews: {error}");
-                    let _ = swapchain.handle.release_image();
+                    input.blur();
+                    let _ = release_swapchain_image(&swapchain.handle);
                     let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
                     continue;
                 }
             };
-        if views.len() < VIEW_COUNT as usize {
+        if views.len() != VIEW_COUNT as usize {
             log::warn!("xrLocateViews returned {} views (expected 2)", views.len());
-            let _ = swapchain.handle.release_image();
+            input.blur();
+            let _ = release_swapchain_image(&swapchain.handle);
             let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
             continue;
         }
@@ -1364,7 +1598,8 @@ pub fn run(
             // Tracking is momentarily invalid (headset off, tracking loss): submit no layer
             // rather than drawing from a stale or garbage pose.
             log::debug!("view pose invalid ({view_flags:?}); skipping frame");
-            let _ = swapchain.handle.release_image();
+            input.blur();
+            let _ = release_swapchain_image(&swapchain.handle);
             let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
             continue;
         }
@@ -1379,12 +1614,13 @@ pub fn run(
             Ok(frame) => frame,
             Err(error) => {
                 log::error!("{error}");
-                let _ = swapchain.handle.release_image();
+                input.blur();
+                let _ = release_swapchain_image(&swapchain.handle);
                 let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
                 continue;
             }
         };
-        let focused = session_state == xr::SessionState::FOCUSED;
+        let focused = session_state == xr::SessionState::FOCUSED && !pause_state.paused();
         let now = Instant::now();
         let dt = now
             .saturating_duration_since(last_input_time)
@@ -1458,12 +1694,14 @@ pub fn run(
         };
         if let Err(error) = render_result {
             log::error!("render_frame: {error}");
-            let _ = swapchain.handle.release_image();
+            input.blur();
+            let _ = release_swapchain_image(&swapchain.handle);
             let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
             break 'main;
         }
-        if let Err(error) = swapchain.handle.release_image() {
-            log::error!("xrReleaseSwapchainImage: {error}");
+        if let Err(error) = release_swapchain_image(&swapchain.handle) {
+            log::error!("{error}");
+            input.blur();
             let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
             break 'main;
         }
@@ -1510,6 +1748,7 @@ pub fn run(
             frame_stream.end(frame_state.predicted_display_time, blend_mode, &[&layer])
         {
             log::error!("xrEndFrame(projection): {error}");
+            input.blur();
             break 'main;
         }
 
@@ -1517,6 +1756,9 @@ pub fn run(
     }
 
     // --- Shutdown (OpenXR objects before Vulkan device) ---
+    if session_running && let Err(error) = session.end() {
+        log::error!("xrEndSession: {error}");
+    }
     if let Some(swapchain) = swapchain_state.take() {
         swapchain.destroy(&vk_device);
     }
@@ -1527,9 +1769,7 @@ pub fn run(
         drop(input);
         drop((frame_stream, frame_waiter, space, session));
         drop(xr_instance);
-        let _ = vk_device.device_wait_idle();
-        vk_device.destroy_device(None);
-        vk_instance.destroy_instance(None);
+        vk_cleanup.destroy();
     }
     log::info!("VRustCraft probe exited cleanly");
     Ok(())
@@ -1544,7 +1784,11 @@ unsafe fn create_swapchain_state(
     vk_device: &Device,
     mem_props: &vk::PhysicalDeviceMemoryProperties,
     render: &RenderResources,
-) -> Result<SwapchainState, String> {
+    activity: &mut ActivityPoller<'_>,
+) -> Result<Option<SwapchainState>, String> {
+    if activity.destroyed() {
+        return Ok(None);
+    }
     let formats = session
         .enumerate_swapchain_formats()
         .map_err(|error| format!("enumerate_swapchain_formats: {error}"))?;
@@ -1570,6 +1814,9 @@ unsafe fn create_swapchain_state(
         return Err(format!("invalid recommended view size {width}x{height}"));
     }
     let resolution = vk::Extent2D { width, height };
+    if activity.destroyed() {
+        return Ok(None);
+    }
 
     let create_swapchain = |array_size: u32| {
         session.create_swapchain(&xr::SwapchainCreateInfo {
@@ -1625,7 +1872,16 @@ unsafe fn create_swapchain_state(
     })
     .ok_or_else(|| "no supported depth attachment format".to_string())?;
 
+    if activity.destroyed() {
+        return Ok(None);
+    }
     let render_pass = unsafe { create_render_pass(vk_device, format, depth_format, multiview) }?;
+    if activity.destroyed() {
+        unsafe {
+            vk_device.destroy_render_pass(render_pass, None);
+        }
+        return Ok(None);
+    }
     let pipelines = unsafe { create_pipelines(vk_device, render_pass, render.pipeline_layout) }?;
 
     let raw_images = handle
@@ -1754,7 +2010,7 @@ unsafe fn create_swapchain_state(
         framebuffers.len()
     );
 
-    Ok(SwapchainState {
+    Ok(Some(SwapchainState {
         handle,
         multiview,
         resolution,
@@ -1765,7 +2021,7 @@ unsafe fn create_swapchain_state(
         depth_views,
         color_views,
         framebuffers,
-    })
+    }))
 }
 
 fn choose_swapchain_format(formats: &[u32]) -> Result<vk::Format, String> {
@@ -2356,17 +2612,74 @@ fn find_memory_type(
     ))
 }
 
+const ACTIVITY_WAIT_POLL_NANOS: i64 = 10_000_000;
+const FENCE_WAIT_POLL_NANOS: u64 = 10_000_000;
+
+/// Waits until the acquired swapchain image is writable, polling Android events between short
+/// timeouts. The high-level `openxr` wrapper marks the image as waited even on
+/// `XR_TIMEOUT_EXPIRED`, so this calls the raw entry point to keep the wait interruptible.
+/// Returns `Ok(false)` when the activity was destroyed while waiting.
+fn wait_swapchain_image_polling(
+    swapchain: &xr::Swapchain<xr::Vulkan>,
+    activity: &mut ActivityPoller<'_>,
+) -> Result<bool, String> {
+    let fp = swapchain.instance().fp();
+    let info = xr::sys::SwapchainImageWaitInfo {
+        ty: xr::sys::SwapchainImageWaitInfo::TYPE,
+        next: std::ptr::null(),
+        timeout: xr::Duration::from_nanos(ACTIVITY_WAIT_POLL_NANOS),
+    };
+    loop {
+        if activity.destroyed() {
+            return Ok(false);
+        }
+        let result = unsafe { (fp.wait_swapchain_image)(swapchain.as_raw(), &info) };
+        if result == xr::sys::Result::SUCCESS {
+            return Ok(true);
+        }
+        if result == xr::sys::Result::TIMEOUT_EXPIRED {
+            continue;
+        }
+        return Err(format!("xrWaitSwapchainImage: {result}"));
+    }
+}
+
+/// Releases the oldest acquired swapchain image through the raw entry point matching
+/// `wait_swapchain_image_polling`.
+fn release_swapchain_image(swapchain: &xr::Swapchain<xr::Vulkan>) -> Result<(), String> {
+    let fp = swapchain.instance().fp();
+    let info = xr::sys::SwapchainImageReleaseInfo {
+        ty: xr::sys::SwapchainImageReleaseInfo::TYPE,
+        next: std::ptr::null(),
+    };
+    let result = unsafe { (fp.release_swapchain_image)(swapchain.as_raw(), &info) };
+    if result == xr::sys::Result::SUCCESS {
+        Ok(())
+    } else {
+        Err(format!("xrReleaseSwapchainImage: {result}"))
+    }
+}
+
 /// Waits until the previous submission using `slot` has finished, before views/input are
-/// sampled for the new frame.
+/// sampled for the new frame. Waits in short slices so Android events are polled while blocked;
+/// returns `Ok(false)` when the activity was destroyed while waiting.
 unsafe fn wait_frame_slot(
     device: &Device,
     render: &RenderResources,
     slot: usize,
-) -> Result<(), String> {
-    unsafe {
-        device
-            .wait_for_fences(&[render.fences[slot]], true, u64::MAX)
-            .map_err(|error| format!("wait_for_fences: {error:?}"))
+    activity: &mut ActivityPoller<'_>,
+) -> Result<bool, String> {
+    loop {
+        if activity.destroyed() {
+            return Ok(false);
+        }
+        unsafe {
+            match device.wait_for_fences(&[render.fences[slot]], true, FENCE_WAIT_POLL_NANOS) {
+                Ok(()) => return Ok(true),
+                Err(vk::Result::TIMEOUT) => continue,
+                Err(error) => return Err(format!("wait_for_fences: {error:?}")),
+            }
+        }
     }
 }
 
@@ -2641,6 +2954,63 @@ mod tests {
         assert!(sandbox.remove_last());
         assert!(sandbox.blocks.is_empty());
         assert!(!sandbox.remove_last());
+    }
+
+    #[test]
+    fn pause_and_resume_in_same_poll_still_rearms_latches() {
+        let lifecycle = AndroidLifecycle::new();
+        let mut poll_calls = 0;
+        let mut poll = || {
+            poll_calls += 1;
+            if poll_calls == 1 {
+                // Both events arrive before the next checkpoint sees the lifecycle state.
+                lifecycle.on_pause();
+                lifecycle.on_resume();
+            }
+        };
+        let mut activity = ActivityPoller {
+            lifecycle: &lifecycle,
+            poll: &mut poll,
+        };
+        let mut pause_state = PauseState::default();
+        assert!(!pause_state.update(&lifecycle));
+        assert!(!activity.destroyed());
+        assert_eq!(poll_calls, 1);
+        assert!(!lifecycle.is_paused());
+        // Pause+Resume leaves `paused` false but must still rearm the latches exactly once.
+        assert!(pause_state.update(&lifecycle));
+        assert!(!pause_state.paused());
+        assert!(!pause_state.update(&lifecycle));
+
+        lifecycle.on_pause();
+        assert!(pause_state.update(&lifecycle));
+        assert!(pause_state.paused());
+        assert!(!pause_state.update(&lifecycle));
+        lifecycle.on_resume();
+        assert!(pause_state.update(&lifecycle));
+        assert!(!pause_state.paused());
+    }
+
+    #[test]
+    fn activity_poller_stops_polling_after_destroy() {
+        let lifecycle = AndroidLifecycle::new();
+        let poll_calls = std::cell::Cell::new(0u32);
+        let mut poll = || {
+            poll_calls.set(poll_calls.get() + 1);
+            if poll_calls.get() == 1 {
+                lifecycle.destroy();
+            }
+        };
+        let mut activity = ActivityPoller {
+            lifecycle: &lifecycle,
+            poll: &mut poll,
+        };
+        assert!(activity.destroyed());
+        assert_eq!(poll_calls.get(), 1);
+        // Destroy stays latched and no further poll_events calls are made.
+        assert!(activity.destroyed());
+        activity.poll();
+        assert_eq!(poll_calls.get(), 1);
     }
 
     #[test]
