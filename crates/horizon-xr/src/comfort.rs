@@ -101,18 +101,42 @@ pub fn vignette_intensity(turn_rate_dps: f32, enabled: bool, strength: f32) -> f
     strength * smooth
 }
 
+/// Directions whose squared length is at or below this are treated as zero.
+const DIRECTION_EPSILON_SQUARED: f32 = f32::MIN_POSITIVE;
+
+fn normalize_direction(direction: Vec3) -> Vec3 {
+    let length_squared = direction.length_squared();
+    if length_squared.is_finite() {
+        direction / length_squared.sqrt()
+    } else {
+        // Very large finite components overflow length_squared; rescale first.
+        let max = direction
+            .x
+            .abs()
+            .max(direction.y.abs())
+            .max(direction.z.abs());
+        if max.is_finite() && max > 0.0 {
+            (direction / max).normalize()
+        } else {
+            Vec3::ZERO
+        }
+    }
+}
+
 /// Samples a teleport-aim parabola from `origin` along `direction`.
 ///
 /// The horizontal component of `direction` sets the travel direction; the horizontal speed
 /// is `max_distance` per second, so an unobstructed arc ends at `max_distance` after one
-/// second. The vertical speed is the normalized direction's Y component times
-/// `max_distance`, and `gravity` (positive, m/s², falling back to `9.8` when invalid) bends
-/// the arc down. The arc is sampled every `dt` seconds (falling back to `1/60`), stops at
-/// `max_distance` or where it reaches the floor (`y = 0`), and never produces a sample
-/// below `y = 0`. The first sample is `origin`.
+/// second. A direction with no horizontal component (`direction.x == direction.z == 0`)
+/// travels vertically with no horizontal displacement. The vertical speed is the normalized
+/// direction's Y component times `max_distance`, and `gravity` (positive, m/s², falling back
+/// to `9.8` when invalid) bends the arc down. The arc is sampled every `dt` seconds (falling
+/// back to `1/60`), stops at `max_distance` or where it reaches the floor (`y = 0`), and
+/// never produces a sample below `y = 0`. The first sample is always `origin`.
 ///
-/// A zero/non-finite direction, a non-positive `max_distance`, or an origin already on or
-/// below the floor returns a single point.
+/// Any finite non-zero direction magnitude is accepted and normalized. A zero/non-finite
+/// direction, a non-positive `max_distance`, or an origin already on or below the floor
+/// returns a single point (`[origin]` when the origin is on or below the floor).
 pub fn teleport_arc(
     origin: Vec3,
     direction: Vec3,
@@ -124,22 +148,27 @@ pub fn teleport_arc(
         return Vec::new();
     }
     if origin.y <= 0.0 {
-        return vec![Vec3::new(origin.x, 0.0, origin.z)];
+        return vec![origin];
     }
     if !max_distance.is_finite()
         || max_distance <= 0.0
         || !direction.is_finite()
-        || direction.length_squared() < 1e-8
+        || direction.length_squared() <= DIRECTION_EPSILON_SQUARED
     {
         return vec![origin];
     }
-    let dir = direction.normalize();
+    let dir = normalize_direction(direction);
+    if !dir.is_finite() {
+        return vec![origin];
+    }
     let flat = Vec3::new(dir.x, 0.0, dir.z);
-    let horizontal = if flat.length_squared() > 1e-8 {
-        flat.normalize()
-    } else {
-        Vec3::Z
-    };
+    let flat_length_squared = flat.length_squared();
+    let horizontal =
+        if flat_length_squared.is_finite() && flat_length_squared > DIRECTION_EPSILON_SQUARED {
+            flat / flat_length_squared.sqrt()
+        } else {
+            Vec3::ZERO
+        };
     let gravity = if gravity.is_finite() && gravity > 0.0 {
         gravity
     } else {
@@ -357,5 +386,45 @@ mod tests {
         assert_eq!(calibrate_floor(f32::NAN, 1.62), 0.0);
         let measured = 1.4;
         assert_close(measured + calibrate_floor(measured, 1.62), 1.62, 1e-6);
+    }
+
+    #[test]
+    fn teleport_arc_handles_vertical_directions_small_vectors_and_underground_origin() {
+        let origin = Vec3::new(2.0, 1.6, -3.0);
+        let max = 10.0f32;
+        let dt = 1.0 / 60.0;
+
+        // Looking straight up or straight down keeps the arc over the origin horizontally.
+        for direction in [Vec3::Y, Vec3::NEG_Y] {
+            let points = teleport_arc(origin, direction, max, 9.8, dt);
+            assert!(points.len() > 1, "vertical arc collapsed: {points:?}");
+            assert_eq!(points[0], origin);
+            for point in &points {
+                assert!(point.is_finite(), "non-finite sample {point:?}");
+                assert_close(point.x, origin.x, 1e-5);
+                assert_close(point.z, origin.z, 1e-5);
+                assert!(point.y >= 0.0, "crossed floor: {point:?}");
+            }
+        }
+
+        // A small but valid direction still normalizes to a unit travel direction.
+        let small = Vec3::new(1.0e-5, 0.0, 0.0);
+        let points = teleport_arc(origin, small, max, 9.8, dt);
+        assert!(points.len() > 1, "small direction rejected: {points:?}");
+        assert_eq!(points[0], origin);
+        let last = *points.last().expect("non-empty arc");
+        assert!(
+            last.x > origin.x + 1.0,
+            "small direction did not move: {last:?}"
+        );
+        assert_close(last.z, origin.z, 1e-5);
+        assert!(last.y >= 0.0);
+
+        // An origin below the floor returns exactly the origin, not a point clamped to y = 0.
+        let underground = Vec3::new(1.0, -2.0, 4.0);
+        assert_eq!(
+            teleport_arc(underground, Vec3::Z, max, 9.8, 0.1),
+            vec![underground]
+        );
     }
 }

@@ -350,11 +350,13 @@ impl InputConfig {
     }
 
     pub fn move_vector(&self, frame: &VrInputFrame) -> [f32; 2] {
-        move_vector(frame.left_stick, self.deadzone)
+        let deadzone = sanitize_range(self.deadzone, 0.15, 0.0, 0.9);
+        move_vector(frame.left_stick, deadzone)
     }
 
     pub fn look_delta(&self, frame: &VrInputFrame, speed_rad_s: f32, dt: f32) -> [f32; 2] {
-        look_delta(frame.right_stick, self.deadzone, speed_rad_s, dt)
+        let deadzone = sanitize_range(self.deadzone, 0.15, 0.0, 0.9);
+        look_delta(frame.right_stick, deadzone, speed_rad_s, dt)
     }
 }
 
@@ -408,6 +410,42 @@ pub fn look_delta(right_stick: [f32; 2], deadzone: f32, speed_rad_s: f32, dt: f3
     }
 }
 
+#[derive(Clone, Copy)]
+enum AnalogControl {
+    LeftTrigger,
+    LeftGrip,
+    RightTrigger,
+    RightGrip,
+}
+
+const ANALOG_CONTROLS: [AnalogControl; 4] = [
+    AnalogControl::LeftTrigger,
+    AnalogControl::LeftGrip,
+    AnalogControl::RightTrigger,
+    AnalogControl::RightGrip,
+];
+
+fn analog_reading(frame: &VrInputFrame, control: AnalogControl) -> (f32, bool) {
+    match control {
+        AnalogControl::LeftTrigger => (
+            frame.trigger(VrHand::Left),
+            frame.is_pressed(VrHand::Left, VrButton::Trigger),
+        ),
+        AnalogControl::LeftGrip => (
+            frame.grip(VrHand::Left),
+            frame.is_pressed(VrHand::Left, VrButton::Grip),
+        ),
+        AnalogControl::RightTrigger => (
+            frame.trigger(VrHand::Right),
+            frame.is_pressed(VrHand::Right, VrButton::Trigger),
+        ),
+        AnalogControl::RightGrip => (
+            frame.grip(VrHand::Right),
+            frame.is_pressed(VrHand::Right, VrButton::Grip),
+        ),
+    }
+}
+
 fn trigger_down(frame: &VrInputFrame, hand: VrHand, threshold: f32) -> bool {
     frame.trigger(hand) >= threshold || frame.is_pressed(hand, VrButton::Trigger)
 }
@@ -422,16 +460,12 @@ fn or_action(bits: &mut u32, action: Option<GameAction>, held: bool) {
     }
 }
 
-/// The held game actions as a bitmask of [`GameAction::bit`] values.
-///
-/// Sticks contribute their bound action whenever the deadzoned stick is deflected. Triggers
-/// and grips count as down at `trigger_threshold` or when their digital button bit is set.
-/// A/B are read from the right controller, X/Y from the left, Menu and Oculus from either.
-/// This function is stateless: a `sneak_toggle` latch or snap-turn hysteresis belongs in the
-/// caller (see [`Edges`] and [`snap_requested`]).
-pub fn action_bits(config: &InputConfig, frame: &VrInputFrame) -> u32 {
+fn action_bits_with_analog(
+    config: &InputConfig,
+    frame: &VrInputFrame,
+    analog_down: [bool; ANALOG_CONTROLS.len()],
+) -> u32 {
     let deadzone = sanitize_range(config.deadzone, 0.15, 0.0, 0.9);
-    let threshold = sanitize_range(config.trigger_threshold, 0.5, 0.01, 1.0);
     let bindings = &config.bindings;
     let mut bits = 0u32;
 
@@ -448,26 +482,10 @@ pub fn action_bits(config: &InputConfig, frame: &VrInputFrame) -> u32 {
         look[0] != 0.0 || look[1] != 0.0,
     );
 
-    or_action(
-        &mut bits,
-        bindings.left_trigger,
-        trigger_down(frame, VrHand::Left, threshold),
-    );
-    or_action(
-        &mut bits,
-        bindings.right_trigger,
-        trigger_down(frame, VrHand::Right, threshold),
-    );
-    or_action(
-        &mut bits,
-        bindings.left_grip,
-        grip_down(frame, VrHand::Left, threshold),
-    );
-    or_action(
-        &mut bits,
-        bindings.right_grip,
-        grip_down(frame, VrHand::Right, threshold),
-    );
+    or_action(&mut bits, bindings.left_trigger, analog_down[0]);
+    or_action(&mut bits, bindings.left_grip, analog_down[1]);
+    or_action(&mut bits, bindings.right_trigger, analog_down[2]);
+    or_action(&mut bits, bindings.right_grip, analog_down[3]);
 
     or_action(
         &mut bits,
@@ -510,16 +528,59 @@ pub fn action_bits(config: &InputConfig, frame: &VrInputFrame) -> u32 {
     bits
 }
 
+/// The held game actions as a bitmask of [`GameAction::bit`] values.
+///
+/// Sticks contribute their bound action whenever the deadzoned stick is deflected. Triggers
+/// and grips count as down at `trigger_threshold` or when their digital button bit is set.
+/// A/B are read from the right controller, X/Y from the left, Menu and Oculus from either.
+/// This function is stateless: a `sneak_toggle` latch or snap-turn hysteresis belongs in the
+/// caller (see [`Edges`] and [`snap_requested`]).
+pub fn action_bits(config: &InputConfig, frame: &VrInputFrame) -> u32 {
+    let threshold = sanitize_range(config.trigger_threshold, 0.5, 0.01, 1.0);
+    let analog_down = [
+        trigger_down(frame, VrHand::Left, threshold),
+        grip_down(frame, VrHand::Left, threshold),
+        trigger_down(frame, VrHand::Right, threshold),
+        grip_down(frame, VrHand::Right, threshold),
+    ];
+    action_bits_with_analog(config, frame, analog_down)
+}
+
+/// Per-control analog trigger/grip hysteresis state.
+///
+/// The release threshold is stored as `f32` bits so [`Edges`] keeps its `Eq` implementation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AnalogHysteresis {
+    held: bool,
+    release_threshold_bits: u32,
+}
+
+impl AnalogHysteresis {
+    fn release_threshold(self) -> f32 {
+        f32::from_bits(self.release_threshold_bits)
+    }
+
+    fn set_release_threshold(&mut self, threshold: f32) {
+        self.release_threshold_bits = threshold.to_bits();
+    }
+}
+
 /// Rising/falling edges of held action masks across updates.
 ///
 /// Feed [`Edges::update`] with the result of [`action_bits`] (or use
 /// [`Edges::update_actions`]); read the masks or the per-action helpers for the transition
 /// that update observed.
+///
+/// [`Edges::update_actions`] adds release hysteresis for analog triggers and grips: each
+/// control stores its own release threshold `max(trigger_threshold * 0.8, 0.01)` and stays
+/// held until its analog value falls below that threshold (or its digital bit is released),
+/// so a value hovering around the press threshold cannot chatter into repeated flanks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Edges {
     held: u32,
     pressed: u32,
     released: u32,
+    analog: [AnalogHysteresis; ANALOG_CONTROLS.len()],
 }
 
 impl Edges {
@@ -536,8 +597,28 @@ impl Edges {
     }
 
     /// Evaluates `config`/`frame` and advances the edges.
+    ///
+    /// Analog triggers and grips use per-control release hysteresis at
+    /// `max(trigger_threshold * 0.8, 0.01)`.
     pub fn update_actions(&mut self, config: &InputConfig, frame: &VrInputFrame) -> u32 {
-        let held = action_bits(config, frame);
+        let press_threshold = sanitize_range(config.trigger_threshold, 0.5, 0.01, 1.0);
+        let release_threshold = (press_threshold * 0.8).max(0.01);
+        let mut analog_down = [false; ANALOG_CONTROLS.len()];
+        for (index, control) in ANALOG_CONTROLS.into_iter().enumerate() {
+            let (value, digital) = analog_reading(frame, control);
+            let hysteresis = &mut self.analog[index];
+            hysteresis.set_release_threshold(release_threshold);
+            let held = if digital {
+                true
+            } else if hysteresis.held {
+                value >= hysteresis.release_threshold()
+            } else {
+                value >= press_threshold
+            };
+            hysteresis.held = held;
+            analog_down[index] = held;
+        }
+        let held = action_bits_with_analog(config, frame, analog_down);
         self.update(held)
     }
 
@@ -840,6 +921,108 @@ mod tests {
         };
         assert!(config.move_vector(&frame)[0] > 0.0);
         assert!(config.look_delta(&frame, rate, 0.25)[1] < 0.0);
+    }
+
+    #[test]
+    fn config_move_and_look_sanitize_deadzone() {
+        let mut config = InputConfig {
+            deadzone: 2.0,
+            ..Default::default()
+        };
+        let frame = VrInputFrame {
+            left_stick: [1.0, 0.0],
+            right_stick: [0.0, 1.0],
+            ..Default::default()
+        };
+        let rate = 90f32.to_radians();
+        // Deadzone 2.0 clamps to 0.9 just like action_bits, so full deflection still moves.
+        assert_eq!(config.move_vector(&frame), [1.0, 0.0]);
+        let looked = config.look_delta(&frame, rate, 0.5);
+        assert_close(looked[0], 0.0, 1e-6);
+        assert_close(looked[1], rate * 0.5, 1e-6);
+
+        config.deadzone = -1.0;
+        assert_eq!(config.move_vector(&frame), [1.0, 0.0]);
+        assert_close(config.look_delta(&frame, rate, 0.5)[1], rate * 0.5, 1e-6);
+        assert_close(move_vector([1.0, 0.0], 0.9)[0], 1.0, 1e-6);
+
+        config.deadzone = f32::NAN;
+        let rest = VrInputFrame::default();
+        assert_eq!(config.move_vector(&rest), [0.0, 0.0]);
+        assert_eq!(config.look_delta(&rest, rate, 0.5), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn edges_hysteresis_prevents_chatter_around_analog_thresholds() {
+        let config = InputConfig::default(); // threshold 0.5, release 0.4
+        for (button, use_grip) in [(GameAction::Attack, false), (GameAction::Sprint, true)] {
+            let frame_with = |value: f32| VrInputFrame {
+                right_trigger: if use_grip { 0.0 } else { value },
+                left_grip: if use_grip { value } else { 0.0 },
+                ..Default::default()
+            };
+            let mut edges = Edges::new();
+            assert_eq!(
+                edges.update_actions(&config, &frame_with(0.7)),
+                button.bit()
+            );
+            assert!(edges.just_pressed(button));
+            assert!(edges.is_held(button));
+            // Fluctuating around the press threshold stays inside hysteresis: no flanks.
+            for value in [0.49, 0.51, 0.48, 0.52, 0.45, 0.55, 0.41, 0.59] {
+                assert_eq!(
+                    edges.update_actions(&config, &frame_with(value)),
+                    0,
+                    "{button} at {value}"
+                );
+                assert!(edges.is_held(button), "{button} dropped at {value}");
+                assert!(!edges.just_pressed(button));
+                assert!(!edges.just_released(button));
+            }
+            // Dropping below release (0.4) releases exactly once.
+            assert_eq!(edges.update_actions(&config, &frame_with(0.39)), 0);
+            assert!(edges.just_released(button));
+            assert!(!edges.is_held(button));
+            // Below the press threshold after release does not press again.
+            assert_eq!(edges.update_actions(&config, &frame_with(0.45)), 0);
+            assert!(!edges.is_held(button));
+            assert!(!edges.just_pressed(button));
+            // Crossing the press threshold presses exactly once again.
+            assert_eq!(
+                edges.update_actions(&config, &frame_with(0.51)),
+                button.bit()
+            );
+            assert!(edges.just_pressed(button));
+            assert!(edges.is_held(button));
+        }
+    }
+
+    #[test]
+    fn edges_release_threshold_is_per_control_and_resets() {
+        let config = InputConfig::default();
+        let mut edges = Edges::new();
+        let mut frame = VrInputFrame {
+            right_trigger: 0.7,
+            left_grip: 0.7,
+            ..Default::default()
+        };
+        assert_eq!(
+            edges.update_actions(&config, &frame),
+            GameAction::Attack.bit() | GameAction::Sprint.bit()
+        );
+        // Releasing the grip below its own hysteresis threshold only drops Sprint.
+        frame.left_grip = 0.3;
+        assert_eq!(edges.update_actions(&config, &frame), 0);
+        assert!(edges.just_released(GameAction::Sprint));
+        assert!(!edges.just_released(GameAction::Attack));
+        assert!(edges.is_held(GameAction::Attack));
+        // Reset clears both held masks and analog hysteresis state.
+        edges.reset();
+        frame.right_trigger = 0.0;
+        frame.left_grip = 0.45;
+        assert_eq!(edges.update_actions(&config, &frame), 0);
+        assert!(!edges.is_held(GameAction::Sprint));
+        assert!(!edges.is_held(GameAction::Attack));
     }
 
     #[test]

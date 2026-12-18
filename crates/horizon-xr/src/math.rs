@@ -32,6 +32,43 @@ use glam::{Mat4, Quat, Vec3, Vec4};
 pub const DEG_TO_RAD: f32 = PI / 180.0;
 /// Vanilla player eye height above the feet, in blocks (metres).
 pub const EYE_HEIGHT: f32 = 1.62;
+/// Largest absolute position coordinate accepted for a [`Pose`], in metres.
+///
+/// Non-finite coordinates become `0` and larger magnitudes are clamped component-wise so
+/// transforms stay finite even if the runtime reports a glitched pose.
+pub const MAX_POSE_COORDINATE: f32 = 1.0e6;
+/// Maximum absolute pitch returned by [`look_yaw_pitch`] (`π/2 - 1e-4` radians).
+pub const MAX_LOOK_PITCH: f32 = PI * 0.5 - 1e-4;
+
+fn sanitize_position_coordinate(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(-MAX_POSE_COORDINATE, MAX_POSE_COORDINATE)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_position(position: Vec3) -> Vec3 {
+    Vec3::new(
+        sanitize_position_coordinate(position.x),
+        sanitize_position_coordinate(position.y),
+        sanitize_position_coordinate(position.z),
+    )
+}
+
+fn sanitize_orientation(orientation: Quat) -> Quat {
+    let length_squared = orientation.length_squared();
+    if length_squared.is_finite() && length_squared > 1e-12 {
+        let normalized = orientation.normalize();
+        if normalized.is_finite() {
+            normalized
+        } else {
+            Quat::IDENTITY
+        }
+    } else {
+        Quat::IDENTITY
+    }
+}
 
 /// A rigid transform: rotation followed by translation.
 ///
@@ -55,10 +92,23 @@ impl Pose {
         orientation: Quat::IDENTITY,
     };
 
+    /// Builds a pose with a sanitized position and orientation.
+    ///
+    /// Non-finite position components become `0` and coordinates outside
+    /// `±`[`MAX_POSE_COORDINATE`] are clamped. The orientation is normalized only when its
+    /// squared length is finite and greater than `1e-12`; otherwise it falls back to
+    /// identity instead of producing NaNs or a zero quaternion.
+    pub fn new(position: Vec3, orientation: Quat) -> Self {
+        Self {
+            position: sanitize_position(position),
+            orientation: sanitize_orientation(orientation),
+        }
+    }
+
     /// Builds a pose from an OpenXR `(x, y, z, w)` quaternion and `(x, y, z)` position.
     ///
-    /// The quaternion is normalized when it is finite and non-degenerate; an invalid
-    /// quaternion falls back to identity instead of producing NaNs.
+    /// Position and orientation are sanitized as in [`Pose::new`]: non-finite or gigantic
+    /// values cannot produce NaNs or a degenerate quaternion.
     pub fn from_xr_quat_pos(orientation: [f32; 4], position: [f32; 3]) -> Self {
         let q = Quat::from_xyzw(
             orientation[0],
@@ -66,34 +116,25 @@ impl Pose {
             orientation[2],
             orientation[3],
         );
-        let orientation = if q.is_finite() && q.length_squared() > 1e-12 {
-            q.normalize()
-        } else {
-            Quat::IDENTITY
-        };
-        Self {
-            position: Vec3::from_array(position),
-            orientation,
-        }
+        Self::new(Vec3::from_array(position), q)
     }
 
     /// The pose in OpenXR `(x, y, z, w)` quaternion and `(x, y, z)` position form.
     pub fn to_xr_quat_pos(self) -> ([f32; 4], [f32; 3]) {
         let q = self.normalized_orientation();
-        ([q.x, q.y, q.z, q.w], self.position.to_array())
+        (
+            [q.x, q.y, q.z, q.w],
+            sanitize_position(self.position).to_array(),
+        )
     }
 
     fn normalized_orientation(self) -> Quat {
-        if self.orientation.is_finite() && self.orientation.length_squared() > 1e-12 {
-            self.orientation.normalize()
-        } else {
-            Quat::IDENTITY
-        }
+        sanitize_orientation(self.orientation)
     }
 
     /// Applies the pose to a point in the local frame.
     pub fn transform_point(self, point: Vec3) -> Vec3 {
-        self.position + self.normalized_orientation() * point
+        sanitize_position(self.position) + self.normalized_orientation() * point
     }
 
     /// Rotates a direction in the local frame into the parent frame.
@@ -104,8 +145,9 @@ impl Pose {
     /// The inverse transform.
     pub fn inverse(self) -> Self {
         let orientation = self.normalized_orientation().conjugate();
+        let position = sanitize_position(-(orientation * sanitize_position(self.position)));
         Self {
-            position: -(orientation * self.position),
+            position,
             orientation,
         }
     }
@@ -113,8 +155,10 @@ impl Pose {
     /// Composition: `self` applied after `other` (`self * other`).
     pub fn compose(self, other: Self) -> Self {
         Self {
-            position: self.transform_point(other.position),
-            orientation: self.normalized_orientation() * other.normalized_orientation(),
+            position: sanitize_position(self.transform_point(other.position)),
+            orientation: sanitize_orientation(
+                self.normalized_orientation() * other.normalized_orientation(),
+            ),
         }
     }
 
@@ -173,15 +217,25 @@ impl Fov {
 /// The depth range matches `glam::Mat4::perspective_rh(fov_y, aspect, far, near)` (the call
 /// in `world_projection`): reversed-Z with near mapped to `1` and far mapped to `0`.
 ///
-/// Requires `0 < near < far`, a finite FOV and `angle_right > angle_left`,
-/// `angle_up > angle_down`.
+/// Requires finite `near > 0`, `far > near` or `far = +infinity`, a finite FOV and
+/// `angle_right > angle_left`, `angle_up > angle_down`. Invalid inputs (including an
+/// overflowed or non-finite depth range or tangent) return a finite fallback:
+/// [`Mat4::IDENTITY`].
 pub fn asymmetric_projection(fov: Fov, near: f32, far: f32) -> Mat4 {
-    let (depth_zz, depth_wz) = if far > near {
-        // Reversed-Z: near -> 1, far -> 0.
-        (near / (far - near), near * far / (far - near))
+    if !valid_depth_range(near, far) {
+        return Mat4::IDENTITY;
+    }
+    let (depth_zz, depth_wz) = if far.is_infinite() {
+        // Limit t = near / far -> 0: reversed-Z far -> 0, near -> 1.
+        (0.0, near)
     } else {
-        // Degenerate range: keep the formula finite instead of dividing by zero.
-        (1.0, 0.0)
+        let t = near / far;
+        let denominator = 1.0 - t;
+        if !denominator.is_finite() || denominator <= 0.0 {
+            return Mat4::IDENTITY;
+        }
+        // Reversed-Z: near -> 1, far -> 0, stable against near * far overflow.
+        (t / denominator, near / denominator)
     };
     asymmetric_with_depth(fov, near, depth_zz, depth_wz)
 }
@@ -190,29 +244,72 @@ pub fn asymmetric_projection(fov: Fov, near: f32, far: f32) -> Mat4 {
 /// `1`.
 ///
 /// Starling's world pass is reversed-Z, so most game callers want [`asymmetric_projection`].
-/// This variant is provided for passes that use standard `0..=1` depth.
+/// This variant is provided for passes that use standard `0..=1` depth. It accepts an
+/// infinite `far` and returns [`Mat4::IDENTITY`] for invalid inputs, like
+/// [`asymmetric_projection`].
 pub fn asymmetric_projection_zero_to_one(fov: Fov, near: f32, far: f32) -> Mat4 {
-    let (depth_zz, depth_wz) = if near < far {
-        (far / (near - far), near * far / (near - far))
+    if !valid_depth_range(near, far) {
+        return Mat4::IDENTITY;
+    }
+    let (depth_zz, depth_wz) = if far.is_infinite() {
+        // Limit t = near / far -> 0: standard near -> 0, far -> 1.
+        (-1.0, -near)
     } else {
-        (1.0, 0.0)
+        let t = near / far;
+        let denominator = 1.0 - t;
+        if !denominator.is_finite() || denominator <= 0.0 {
+            return Mat4::IDENTITY;
+        }
+        // Standard near-to-0 / far-to-1 depth, stable against near * far overflow.
+        (-1.0 / denominator, -near / denominator)
     };
     asymmetric_with_depth(fov, near, depth_zz, depth_wz)
 }
 
+fn valid_depth_range(near: f32, far: f32) -> bool {
+    near.is_finite() && near > 0.0 && (far == f32::INFINITY || (far.is_finite() && far > near))
+}
+
 fn asymmetric_with_depth(fov: Fov, near: f32, depth_zz: f32, depth_wz: f32) -> Mat4 {
+    if !fov.angle_left.is_finite()
+        || !fov.angle_right.is_finite()
+        || !fov.angle_up.is_finite()
+        || !fov.angle_down.is_finite()
+        || fov.angle_right <= fov.angle_left
+        || fov.angle_up <= fov.angle_down
+        || !depth_zz.is_finite()
+        || !depth_wz.is_finite()
+    {
+        return Mat4::IDENTITY;
+    }
     let l = fov.angle_left.tan() * near;
     let r = fov.angle_right.tan() * near;
     let b = fov.angle_down.tan() * near;
     let t = fov.angle_up.tan() * near;
     let rl = r - l;
     let tb = t - b;
-    Mat4::from_cols(
+    if !l.is_finite()
+        || !r.is_finite()
+        || !b.is_finite()
+        || !t.is_finite()
+        || !rl.is_finite()
+        || !tb.is_finite()
+        || rl <= 0.0
+        || tb <= 0.0
+    {
+        return Mat4::IDENTITY;
+    }
+    let matrix = Mat4::from_cols(
         Vec4::new(2.0 * near / rl, 0.0, 0.0, 0.0),
         Vec4::new(0.0, 2.0 * near / tb, 0.0, 0.0),
         Vec4::new((r + l) / rl, (t + b) / tb, depth_zz, -1.0),
         Vec4::new(0.0, 0.0, depth_wz, 0.0),
-    )
+    );
+    if matrix.to_cols_array().iter().all(|value| value.is_finite()) {
+        matrix
+    } else {
+        Mat4::IDENTITY
+    }
 }
 
 /// The world-to-eye view matrix for an eye pose (`world_from_eye`).
@@ -291,21 +388,41 @@ pub fn yaw_pitch_quat(yaw_radians: f32, pitch_radians: f32) -> Quat {
 /// Converts an OpenXR/world orientation into game yaw/pitch in radians.
 ///
 /// Yaw `0` looks along `+Z` and increasing yaw turns right (toward `-X`). Pitch is positive
-/// looking up. The orientation is interpreted in OpenXR convention (`-Z` forward); an
-/// identity orientation therefore faces `-Z`, which is game yaw `PI`.
+/// looking up, clamped to `±`[`MAX_LOOK_PITCH`] (`±(π/2 - 1e-4)`) so yaw stays stable at
+/// gimbal lock. The orientation is interpreted in OpenXR convention (`-Z` forward); an
+/// identity orientation therefore faces `-Z`, which is game yaw `PI`. Non-finite,
+/// degenerate or gigantic orientations fall back to identity.
 ///
 /// Starling's camera `pitch` is positive looking down, so negate this pitch when driving
 /// `camera::view_matrix`.
 pub fn look_yaw_pitch(orientation: Quat) -> (f32, f32) {
-    let q = if orientation.is_finite() && orientation.length_squared() > 1e-12 {
-        orientation.normalize()
-    } else {
-        Quat::IDENTITY
-    };
+    let q = sanitize_orientation(orientation);
     let forward = q * Vec3::NEG_Z;
-    let yaw = (-forward.x).atan2(forward.z);
-    let pitch = forward.y.clamp(-1.0, 1.0).asin();
+    // atan2(y, horizontal) avoids asin's precision loss near ±1 at gimbal lock.
+    let horizontal = (forward.x * forward.x + forward.z * forward.z).sqrt();
+    let raw_pitch = forward.y.atan2(horizontal);
+    let pitch = raw_pitch.clamp(-MAX_LOOK_PITCH, MAX_LOOK_PITCH);
+    let yaw = if raw_pitch.abs() <= MAX_LOOK_PITCH {
+        (-forward.x).atan2(forward.z)
+    } else {
+        // Near vertical the forward horizontal component is rounding noise, so atan2 can
+        // jump by half a turn. The rotation's +X axis is unaffected by pitch, so use it to
+        // recover yaw continuously for a yaw-pitch orientation.
+        let right_x = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
+        let right_z = 2.0 * (q.x * q.z - q.w * q.y);
+        wrap_angle(PI - (-right_z).atan2(right_x))
+    };
     (yaw, pitch)
+}
+
+fn wrap_angle(angle: f32) -> f32 {
+    let two_pi = 2.0 * PI;
+    let wrapped = angle.rem_euclid(two_pi);
+    if wrapped > PI {
+        wrapped - two_pi
+    } else {
+        wrapped
+    }
 }
 
 /// A discrete snap turn emitted when the accumulated turn angle reaches `step_degrees`.
@@ -355,11 +472,19 @@ impl SnapTurnAccumulator {
 
     /// Adds `delta_radians` and returns a signed snap step in radians if the threshold was
     /// crossed this update.
+    ///
+    /// Invalid `delta_radians` or `step_degrees` return `None` without changing the
+    /// accumulator. If the sum overflows to a non-finite value, the accumulator resets to
+    /// `0`.
     pub fn push(&mut self, delta_radians: f32, step_degrees: f32) -> Option<f32> {
-        if !delta_radians.is_finite() {
+        if !delta_radians.is_finite() || !step_degrees.is_finite() || step_degrees <= 0.0 {
             return None;
         }
         self.accumulated_radians += delta_radians;
+        if !self.accumulated_radians.is_finite() {
+            self.accumulated_radians = 0.0;
+            return None;
+        }
         let turn = snap_turn(self.accumulated_radians, step_degrees)?;
         self.accumulated_radians = 0.0;
         Some(turn)
@@ -760,5 +885,258 @@ mod tests {
             1e-6,
             "calibrated",
         );
+    }
+
+    fn assert_finite_matrix(matrix: Mat4, what: &str) {
+        for (index, value) in matrix.to_cols_array().iter().enumerate() {
+            assert!(value.is_finite(), "{what}: element {index} = {value}");
+        }
+    }
+
+    #[test]
+    fn asymmetric_projection_handles_infinite_far_and_depth_overflow() {
+        let fov = Fov::symmetric(70f32.to_radians(), 16.0 / 9.0);
+
+        // far = infinity takes the t -> 0 limit and keeps every matrix entry finite.
+        let reversed_inf = asymmetric_projection(fov, 0.05, f32::INFINITY);
+        assert_finite_matrix(reversed_inf, "reversed infinite far");
+        assert_close(
+            ndc(reversed_inf, Vec3::new(0.0, 0.0, -0.05)).z,
+            1.0,
+            1e-5,
+            "infinite far near depth",
+        );
+        assert_close(
+            ndc(reversed_inf, Vec3::new(0.0, 0.0, -1.0e6)).z,
+            0.0,
+            1e-4,
+            "infinite far far depth",
+        );
+        assert_close(reversed_inf.col(2).z, 0.0, 1e-6, "reversed infinite zz");
+        assert_close(reversed_inf.col(3).z, 0.05, 1e-6, "reversed infinite wz");
+
+        let standard_inf = asymmetric_projection_zero_to_one(fov, 0.05, f32::INFINITY);
+        assert_finite_matrix(standard_inf, "standard infinite far");
+        assert_close(
+            ndc(standard_inf, Vec3::new(0.0, 0.0, -0.05)).z,
+            0.0,
+            1e-5,
+            "standard infinite far near depth",
+        );
+        let mid = ndc(standard_inf, Vec3::new(0.0, 0.0, -10.0)).z;
+        assert!(mid > 0.0 && mid < 1.0, "standard infinite mid depth: {mid}");
+        let far = ndc(standard_inf, Vec3::new(0.0, 0.0, -1.0e6)).z;
+        assert!(
+            far > 0.99 && far <= 1.0 + 1e-5,
+            "standard infinite far: {far}"
+        );
+        assert_close(standard_inf.col(2).z, -1.0, 1e-6, "standard infinite zz");
+        assert_close(standard_inf.col(3).z, -0.05, 1e-6, "standard infinite wz");
+
+        // near * far overflows f32::MAX, but the t = near / far form stays finite.
+        let near = 1.0e20f32;
+        let far = 1.0e30f32;
+        assert_eq!(near * far, f32::INFINITY);
+        let reversed_overflow = asymmetric_projection(fov, near, far);
+        assert_finite_matrix(reversed_overflow, "reversed overflow range");
+        assert_close(
+            ndc(reversed_overflow, Vec3::new(0.0, 0.0, -near)).z,
+            1.0,
+            1e-4,
+            "overflow reversed near",
+        );
+        assert_close(
+            ndc(reversed_overflow, Vec3::new(0.0, 0.0, -far)).z,
+            0.0,
+            1e-4,
+            "overflow reversed far",
+        );
+
+        let standard_overflow = asymmetric_projection_zero_to_one(fov, near, far);
+        assert_finite_matrix(standard_overflow, "standard overflow range");
+        assert_close(
+            ndc(standard_overflow, Vec3::new(0.0, 0.0, -near)).z,
+            0.0,
+            1e-4,
+            "overflow standard near",
+        );
+        assert_close(
+            ndc(standard_overflow, Vec3::new(0.0, 0.0, -far)).z,
+            1.0,
+            1e-4,
+            "overflow standard far",
+        );
+    }
+
+    #[test]
+    fn asymmetric_projection_rejects_invalid_inputs_with_finite_fallback() {
+        let valid_fov = Fov::symmetric(70f32.to_radians(), 16.0 / 9.0);
+        let invalid_fovs = [
+            Fov {
+                angle_left: 0.0,
+                angle_right: 0.0,
+                ..valid_fov
+            },
+            Fov {
+                angle_left: 0.5,
+                angle_right: 0.4,
+                ..valid_fov
+            },
+            Fov {
+                angle_up: -0.5,
+                angle_down: 0.5,
+                ..valid_fov
+            },
+            Fov {
+                angle_up: f32::NAN,
+                ..valid_fov
+            },
+            Fov {
+                angle_left: f32::NEG_INFINITY,
+                ..valid_fov
+            },
+            Fov {
+                angle_right: f32::INFINITY,
+                ..valid_fov
+            },
+        ];
+        for fov in invalid_fovs {
+            for matrix in [
+                asymmetric_projection(fov, 0.1, 100.0),
+                asymmetric_projection_zero_to_one(fov, 0.1, 100.0),
+            ] {
+                assert_eq!(matrix, Mat4::IDENTITY);
+                assert_finite_matrix(matrix, "invalid fov fallback");
+            }
+        }
+        let invalid_ranges = [
+            (0.0f32, 100.0f32),
+            (-0.1, 100.0),
+            (f32::NAN, 100.0),
+            (f32::INFINITY, f32::INFINITY),
+            (0.1, 0.1),
+            (0.1, 0.05),
+            (0.1, f32::NEG_INFINITY),
+            (0.1, f32::NAN),
+            (f32::NAN, f32::INFINITY),
+        ];
+        for (near, far) in invalid_ranges {
+            for matrix in [
+                asymmetric_projection(valid_fov, near, far),
+                asymmetric_projection_zero_to_one(valid_fov, near, far),
+            ] {
+                assert_eq!(matrix, Mat4::IDENTITY);
+                assert_finite_matrix(matrix, "invalid range fallback");
+            }
+        }
+    }
+
+    #[test]
+    fn poses_and_look_sanitize_non_finite_and_huge_values() {
+        let huge = Quat::from_xyzw(1.0e20, 0.0, 0.0, 0.0);
+        let pose = Pose::new(Vec3::new(1.0e20, f32::NAN, -1.0e20), huge);
+        assert!(pose.position.is_finite());
+        assert!(pose.position.x.abs() <= MAX_POSE_COORDINATE);
+        assert_eq!(pose.position.x, MAX_POSE_COORDINATE);
+        assert_eq!(pose.position.y, 0.0);
+        assert_eq!(pose.position.z, -MAX_POSE_COORDINATE);
+        assert_eq!(pose.orientation, Quat::IDENTITY);
+
+        let from_xr = Pose::from_xr_quat_pos(
+            [f32::INFINITY, 0.0, 0.0, 0.0],
+            [0.0, 1.0e20, f32::NEG_INFINITY],
+        );
+        assert!(from_xr.position.is_finite());
+        assert_eq!(from_xr.position.y, MAX_POSE_COORDINATE);
+        assert_eq!(from_xr.position.z, 0.0);
+        assert_eq!(from_xr.orientation, Quat::IDENTITY);
+
+        // A giant quaternion must normalize to identity, never to a zero quaternion or NaN.
+        let (xyzw, pos) =
+            Pose::from_xr_quat_pos([1.0e20, 0.0, 0.0, 0.0], [1.0, 2.0, 3.0]).to_xr_quat_pos();
+        assert!(xyzw.iter().all(|value| value.is_finite()));
+        assert_eq!(xyzw, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(pos, [1.0, 2.0, 3.0]);
+        assert!(Pose::new(Vec3::ZERO, huge).orientation.length_squared() == 1.0);
+
+        // A finite non-unit quaternion still normalizes.
+        let q = Quat::from_rotation_y(0.4);
+        let normalized = Pose::new(Vec3::new(1.0, 2.0, 3.0), q * 2.0);
+        assert!((normalized.orientation.length() - 1.0).abs() < 1e-5);
+
+        // look_yaw_pitch sanitizes instead of returning NaN.
+        let (yaw, pitch) = look_yaw_pitch(huge);
+        assert!(yaw.is_finite() && pitch.is_finite());
+        let (nan_yaw, nan_pitch) = look_yaw_pitch(Quat::from_xyzw(f32::NAN, 0.0, 0.0, 1.0));
+        assert!(nan_yaw.is_finite() && nan_pitch.is_finite());
+
+        // Methods on a directly constructed invalid Pose stay finite too.
+        let direct = Pose {
+            position: Vec3::new(1.0e20, 0.0, 0.0),
+            orientation: huge,
+        };
+        assert!(direct.transform_point(Vec3::ZERO).is_finite());
+        assert!(direct.inverse().position.is_finite());
+        assert!(direct.forward().is_finite());
+    }
+
+    #[test]
+    fn look_yaw_pitch_clamps_pitch_at_gimbal_lock_without_yaw_jump() {
+        let angle_diff = |a: f32, b: f32| (a - b + PI).rem_euclid(2.0 * PI) - PI;
+        for yaw_deg in [-170.0f32, -90.0, -45.0, 0.0, 30.0, 90.0, 135.0, 170.0] {
+            let yaw = yaw_deg.to_radians();
+            let pitches = [
+                90f32.to_radians(),
+                -90f32.to_radians(),
+                (90f32 - 0.001).to_radians(),
+                -(90f32 - 0.001).to_radians(),
+                80f32.to_radians(),
+            ];
+            for pitch in pitches {
+                let (got_yaw, got_pitch) = look_yaw_pitch(yaw_pitch_quat(yaw, pitch));
+                assert!(
+                    got_pitch.abs() <= MAX_LOOK_PITCH + 1e-6,
+                    "pitch not clamped: {got_pitch} for {pitch}"
+                );
+                if pitch.abs() >= 90f32.to_radians() - 1e-3 {
+                    assert!(
+                        (got_pitch.abs() - MAX_LOOK_PITCH).abs() < 1e-4,
+                        "pole pitch {} for yaw {yaw_deg} pitch {pitch}",
+                        got_pitch
+                    );
+                }
+                assert!(
+                    angle_diff(got_yaw, yaw).abs() < 1e-3,
+                    "yaw jumped at {yaw_deg}°, pitch {pitch}: got {got_yaw}, expected {yaw}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snap_turn_accumulator_validates_steps_and_recovers_from_overflow() {
+        let mut acc = SnapTurnAccumulator::new();
+        assert_eq!(acc.push(0.2, 30.0), None);
+        let before = acc.accumulated_radians();
+        for bad_step in [0.0, -30.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(acc.push(0.5, bad_step), None, "step {bad_step}");
+            assert_eq!(acc.accumulated_radians(), before, "step {bad_step}");
+        }
+        for bad_delta in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(acc.push(bad_delta, 30.0), None, "delta {bad_delta}");
+            assert_eq!(acc.accumulated_radians(), before, "delta {bad_delta}");
+        }
+
+        // A finite accumulation that overflows resets to zero instead of sticking at infinity.
+        let mut overflow = SnapTurnAccumulator::new();
+        assert_eq!(overflow.push(5.0e36, f32::MAX), None);
+        assert_eq!(overflow.accumulated_radians(), 5.0e36);
+        assert_eq!(overflow.push(f32::MAX, f32::MAX), None);
+        assert_eq!(overflow.accumulated_radians(), 0.0);
+        let step = 30.0f32.to_radians();
+        let emitted = overflow
+            .push(0.6, 30.0)
+            .expect("accumulator still works after overflow");
+        assert_close(emitted, step, 1e-6, "snap after overflow");
     }
 }

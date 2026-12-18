@@ -82,7 +82,8 @@ pub struct VrConfig {
     /// Foveation level, `0..=3` (default `0`, off).
     pub foveation_level: u8,
     pub input: InputConfig,
-    /// Display mode; `"vr"` by default.
+    /// Display mode: `"vr"` (default), `"flat"` or `"2d"`; unknown or empty values sanitize
+    /// to `"vr"`.
     pub display_mode: String,
 }
 
@@ -110,11 +111,12 @@ impl VrConfig {
         self.comfort.sanitize();
         self.foveation_level = self.foveation_level.min(3);
         self.input.sanitize();
-        let mode = self.display_mode.trim();
-        self.display_mode = if mode.is_empty() {
-            "vr".to_string()
-        } else {
-            mode.to_string()
+        let mode = self.display_mode.trim().to_ascii_lowercase();
+        self.display_mode = match mode.as_str() {
+            "vr" => "vr".to_string(),
+            "flat" => "flat".to_string(),
+            "2d" => "2d".to_string(),
+            _ => "vr".to_string(),
         };
     }
 
@@ -311,6 +313,35 @@ mod tests {
             ),
             crate::input::GameAction::Use.bit()
         );
+    }
+
+    #[test]
+    fn display_mode_accepts_only_known_modes_and_falls_back_to_vr() {
+        for (raw, expected) in [
+            ("vr", "vr"),
+            (" VR ", "vr"),
+            ("flat", "flat"),
+            ("Flat", "flat"),
+            ("2d", "2d"),
+            ("2D", "2d"),
+            ("", "vr"),
+            ("   ", "vr"),
+            ("sideways", "vr"),
+            ("stereo", "vr"),
+        ] {
+            let json = format!(
+                r#"{{"display_mode": {}}}"#,
+                serde_json::to_string(raw).expect("encode raw mode")
+            );
+            let config = VrConfig::parse(&json).expect("valid display mode config");
+            assert_eq!(config.display_mode, expected, "raw {raw:?}");
+        }
+        let mut config = VrConfig {
+            display_mode: "unknown".to_string(),
+            ..VrConfig::default()
+        };
+        config.sanitize();
+        assert_eq!(config.display_mode, "vr");
     }
 
     #[test]
