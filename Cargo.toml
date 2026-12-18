@@ -81,6 +81,7 @@ members = [
     "crates/vr-probe",
     "crates/horizon-mod-deps",
     "xtask",
+    "crates/vr-vivecraft-options",
 ]
 resolver = "2"
 

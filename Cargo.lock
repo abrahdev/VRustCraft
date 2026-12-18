@@ -6104,6 +6104,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vr-vivecraft-options"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "walkdir"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

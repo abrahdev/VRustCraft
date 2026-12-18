@@ -17,10 +17,10 @@
 
 ## 2. Render estéreo y optimizaciones
 
-- **Runtime documentado:** la vía estable descrita por el sitio y el README es OpenVR/SteamVR. El README de `26.3` marca OpenXR como no completado; el PR de OpenXR/Vulkan sigue en borrador y sin fusionar. [4][12][19]
+- **Runtime documentado:** la vía estable descrita por el sitio y el README es OpenVR/SteamVR. El README de `26.3` marca OpenXR como no completado; el PR de OpenXR (#481) sigue en borrador y sin fusionar. [4][12][19]
 - **Estéreo:** Vivecraft renderiza la escena para el visor y opcionalmente vistas adicionales para el espejo de escritorio. No hay single-pass/multiview documentado como función estable. [4][20]
 - **Coste por pasadas:** el espejo Single y Dual no tiene penalización; First Person Undistorted, 3rd Person y Mixed Reality cuestan una pasada de render adicional. [4]
-- **Quad Views / foveated:** propuesto en un issue abierto (2025); el mantenedor señaló que renderizar la escena más veces empeora una carga de CPU ya alta y dudó de su compatibilidad con shaders. No está implementado. [20]
+- **Quad Views / foveated:** propuesto en un issue abierto (2025); un comentarista del issue (fayer3) señaló que renderizar la escena más veces empeora una carga de CPU ya alta y dudó de su compatibilidad con shaders. No está implementado. [20]
 - **Línea OpenXR:** el borrador explora OpenXR y Vulkan con una ruta de presentación propia; no es la ruta estable ni una promesa de rendimiento. [19]
 - **Ajustes de rendimiento recomendados por la FAQ:** reducir distancia de dibujo (idealmente por debajo de 10), bajar «Render Scale» en VR Settings > Stereo Rendering, dejar el supersampling de SteamVR en 1.0 (se multiplica con el de Vivecraft), evitar shaders/texture packs y usar RAM suficiente/GC adecuado (ZGC si está disponible). [4]
 - **FSR:** no aplica mientras Minecraft use OpenGL; la FAQ descarta FSR (DirectX/Vulkan). [4]

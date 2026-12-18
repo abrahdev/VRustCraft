@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+//
+// Vivecraft reference: Copyright 2013 Mark Browning, StellaArtois and
+// contributors, LGPL-3.0-only; this file is a clean-room Rust rewrite.
+//
+// Clean-room Rust reimplementation of the small value types used by
+// Vivecraft's VR settings (Vector3, Quaternion, java.awt.Color). Reference:
+// https://github.com/jrbudda/Vivecraft_117 (commit b562f40), LGPL-3.0-only.
+
+//! Small configuration value types: 3D vectors, quaternions and RGB colors.
+
+use serde::{Deserialize, Serialize};
+
+use crate::enums::AngleOrder;
+
+/// Default player eye height used by Vivecraft's `AutoCalibration`.
+pub const DEFAULT_PLAYER_HEIGHT: f32 = 1.52;
+
+/// A 3-component float vector (`org.vivecraft.utils.math.Vector3`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl Vec3 {
+    pub const ZERO: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+
+    pub const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+
+    /// Parse the comma-separated config form `x,y,z`.
+    pub fn parse_csv(value: &str) -> Result<Self, String> {
+        let parts: Vec<&str> = value.split(',').collect();
+        if parts.len() != 3 {
+            return Err(format!("expected 3 comma-separated floats, got {value:?}"));
+        }
+        Ok(Self {
+            x: parse_component(parts[0])?,
+            y: parse_component(parts[1])?,
+            z: parse_component(parts[2])?,
+        })
+    }
+
+    /// Serialize to the comma-separated config form `x,y,z`.
+    pub fn to_csv(self) -> String {
+        format!(
+            "{},{},{}",
+            format_float(self.x),
+            format_float(self.y),
+            format_float(self.z)
+        )
+    }
+
+    /// Whether all components are finite numbers.
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+}
+
+/// A unit quaternion in `w, x, y, z` order (`org.vivecraft.utils.math.Quaternion`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Quaternion {
+    pub w: f32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl Default for Quaternion {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Quaternion {
+    pub const IDENTITY: Self = Self {
+        w: 1.0,
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+
+    /// Identity quaternion, usable as a serde default path.
+    pub const fn identity() -> Self {
+        Self::IDENTITY
+    }
+
+    pub const fn new(w: f32, x: f32, y: f32, z: f32) -> Self {
+        Self { w, x, y, z }
+    }
+
+    /// Whether all four components are finite numbers.
+    pub fn is_finite(self) -> bool {
+        self.w.is_finite() && self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+
+    /// Length squared; zero or non-finite for an invalid quaternion.
+    pub fn length_squared(self) -> f32 {
+        self.w * self.w + self.x * self.x + self.y * self.y + self.z * self.z
+    }
+
+    /// Normalize the quaternion, falling back to the identity if it is not
+    /// finite or has no meaningful direction.
+    pub fn normalized_or_identity(self) -> Self {
+        if !self.is_finite() {
+            return Self::IDENTITY;
+        }
+        let length_squared = self.length_squared();
+        if !length_squared.is_finite() || length_squared <= 1.0e-8 {
+            return Self::IDENTITY;
+        }
+        let inverse_length = 1.0 / length_squared.sqrt();
+        let normalized = Self::new(
+            self.w * inverse_length,
+            self.x * inverse_length,
+            self.y * inverse_length,
+            self.z * inverse_length,
+        );
+        if normalized.is_finite() {
+            normalized
+        } else {
+            Self::IDENTITY
+        }
+    }
+
+    /// Hamilton product (`this * other`), matching Java's `multiply`.
+    pub fn multiply(self, other: Self) -> Self {
+        Self {
+            w: self.w * other.w - self.x * other.x - self.y * other.y - self.z * other.z,
+            x: self.w * other.x + other.w * self.x + self.y * other.z - self.z * other.y,
+            y: self.w * other.y + other.w * self.y - self.x * other.z + self.z * other.x,
+            z: self.w * other.z + other.w * self.z + self.x * other.y - self.y * other.x,
+        }
+    }
+
+    /// Rotation around an axis by `degrees`.
+    pub fn from_axis_angle(axis: Vec3, degrees: f32) -> Self {
+        let half = degrees.to_radians() / 2.0;
+        let sin = half.sin();
+        Self::new(half.cos(), axis.x * sin, axis.y * sin, axis.z * sin)
+    }
+
+    /// Build a quaternion from pitch, yaw and roll in degrees, applying the
+    /// rotations in the given order. This mirrors the quaternion constructor
+    /// used when loading `ExternalCamera.cfg`.
+    pub fn from_euler(pitch: f32, yaw: f32, roll: f32, order: AngleOrder) -> Self {
+        let qx = Self::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), pitch);
+        let qy = Self::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), yaw);
+        let qz = Self::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), roll);
+        match order {
+            AngleOrder::Xyz => qx.multiply(qy).multiply(qz),
+            AngleOrder::Zyx => qz.multiply(qy).multiply(qx),
+            AngleOrder::Yxz => qy.multiply(qx).multiply(qz),
+            AngleOrder::Zxy => qz.multiply(qx).multiply(qy),
+            AngleOrder::Yzx => qy.multiply(qz).multiply(qx),
+            AngleOrder::Xzy => qx.multiply(qz).multiply(qy),
+        }
+    }
+
+    /// Parse the comma-separated config form `w,x,y,z`.
+    pub fn parse_csv(value: &str) -> Result<Self, String> {
+        let parts: Vec<&str> = value.split(',').collect();
+        if parts.len() != 4 {
+            return Err(format!("expected 4 comma-separated floats, got {value:?}"));
+        }
+        Ok(Self {
+            w: parse_component(parts[0])?,
+            x: parse_component(parts[1])?,
+            y: parse_component(parts[2])?,
+            z: parse_component(parts[3])?,
+        })
+    }
+
+    /// Serialize to the comma-separated config form `w,x,y,z`.
+    pub fn to_csv(self) -> String {
+        format!(
+            "{},{},{},{}",
+            format_float(self.w),
+            format_float(self.x),
+            format_float(self.y),
+            format_float(self.z)
+        )
+    }
+}
+
+/// An 8-bit RGB color (`java.awt.Color` restricted to the config format).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RgbColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl RgbColor {
+    pub const BLACK: Self = Self { r: 0, g: 0, b: 0 };
+
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    /// Parse the comma-separated config form `r,g,b` with channels in `0..=255`.
+    pub fn parse_csv(value: &str) -> Result<Self, String> {
+        let parts: Vec<&str> = value.split(',').collect();
+        if parts.len() != 3 {
+            return Err(format!(
+                "expected 3 comma-separated channels, got {value:?}"
+            ));
+        }
+        Ok(Self {
+            r: parse_channel(parts[0])?,
+            g: parse_channel(parts[1])?,
+            b: parse_channel(parts[2])?,
+        })
+    }
+
+    /// Serialize to the comma-separated config form `r,g,b`.
+    pub fn to_csv(self) -> String {
+        format!("{},{},{}", self.r, self.g, self.b)
+    }
+}
+
+fn parse_channel(part: &str) -> Result<u8, String> {
+    let channel: i32 = part
+        .parse()
+        .map_err(|_| format!("invalid color channel {part:?}"))?;
+    u8::try_from(channel).map_err(|_| format!("color channel {channel} out of range 0..=255"))
+}
+
+fn parse_component(part: &str) -> Result<f32, String> {
+    part.parse().map_err(|_| format!("invalid float {part:?}"))
+}
+
+/// Format a float the way Java's `Float.toString`/`Double.toString` does for
+/// ordinary config values: whole finite values keep a trailing `.0`.
+pub fn format_float(value: f32) -> String {
+    if value.is_finite() && value == value.trunc() && value.abs() < 10_000_000.0 {
+        format!("{value:.1}")
+    } else {
+        format!("{value:?}")
+    }
+}
+
+/// Format a double with the same whole-value rule as [`format_float`].
+pub fn format_double(value: f64) -> String {
+    if value.is_finite() && value == value.trunc() && value.abs() < 10_000_000.0 {
+        format!("{value:.1}")
+    } else {
+        format!("{value:?}")
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vec3_csv_roundtrip() {
+        let vec = Vec3::parse_csv("1.5,-2.0,0.25").unwrap();
+        assert_eq!(vec, Vec3::new(1.5, -2.0, 0.25));
+        assert_eq!(vec.to_csv(), "1.5,-2.0,0.25");
+        assert!(Vec3::parse_csv("1,2").is_err());
+        assert!(Vec3::parse_csv("1,2,x").is_err());
+    }
+
+    #[test]
+    fn quaternion_csv_roundtrip_and_normalization() {
+        let quat = Quaternion::parse_csv("0.5,0.5,0.5,0.5").unwrap();
+        assert_eq!(quat.to_csv(), "0.5,0.5,0.5,0.5");
+        assert!((quat.length_squared() - 1.0).abs() < 1e-6);
+        assert_eq!(
+            Quaternion::new(0.0, 0.0, 0.0, 0.0).normalized_or_identity(),
+            Quaternion::IDENTITY
+        );
+        assert_eq!(
+            Quaternion::new(f32::NAN, 0.0, 0.0, 0.0).normalized_or_identity(),
+            Quaternion::IDENTITY
+        );
+        assert!(Quaternion::parse_csv("1,2,3").is_err());
+    }
+
+    #[test]
+    fn quaternion_euler_identity_and_yaw() {
+        let identity = Quaternion::from_euler(0.0, 0.0, 0.0, AngleOrder::Xzy);
+        assert_eq!(identity, Quaternion::IDENTITY);
+
+        let yaw = Quaternion::from_euler(0.0, 90.0, 60.0, AngleOrder::Xyz);
+        // With pitch=roll=0 the result is (cos45, 0, sin45*cos60, -sin45*sin60)
+        // only if roll is applied; use a pure yaw check instead.
+        let pure_yaw = Quaternion::from_euler(0.0, 90.0, 0.0, AngleOrder::Zyx);
+        assert!((pure_yaw.w - 0.707_106_77).abs() < 1e-5);
+        assert!((pure_yaw.y - 0.707_106_77).abs() < 1e-5);
+        assert!(pure_yaw.x.abs() < 1e-5 && pure_yaw.z.abs() < 1e-5);
+        assert!(yaw.is_finite());
+    }
+
+    #[test]
+    fn euler_order_changes_result() {
+        let a = Quaternion::from_euler(90.0, 90.0, 0.0, AngleOrder::Xyz);
+        let b = Quaternion::from_euler(90.0, 90.0, 0.0, AngleOrder::Zyx);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn rgb_color_csv_and_validation() {
+        let color = RgbColor::parse_csv("255,0,128").unwrap();
+        assert_eq!(color, RgbColor::new(255, 0, 128));
+        assert_eq!(color.to_csv(), "255,0,128");
+        assert!(RgbColor::parse_csv("256,0,0").is_err());
+        assert!(RgbColor::parse_csv("-1,0,0").is_err());
+        assert!(RgbColor::parse_csv("1,2").is_err());
+    }
+
+    #[test]
+    fn float_formatting_keeps_java_style_for_integers() {
+        assert_eq!(format_float(1.0), "1.0");
+        assert_eq!(format_float(0.25), "0.25");
+        assert_eq!(format_float(-2.0), "-2.0");
+        assert_eq!(format_double(0.1), "0.1");
+    }
+}

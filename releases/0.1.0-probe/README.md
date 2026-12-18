@@ -25,9 +25,10 @@ Oculus Touch básicos. **No es todavía una build de Minecraft/Starling en VR**;
   ni endoso de Starling, Horizon, Mojang ni Microsoft.
 - `THIRD_PARTY_NOTICES.md`: avisos de terceros del árbol, con textos/referencias de licencia de
   `openxr` 0.23.0 / `openxr-sys` 0.15.0 (MIT OR Apache-2.0) y `ash` 0.38.0 (Apache-2.0 OR MIT),
-  la atribución a Helio/indite por el patrón OpenXR↔wgpu-hal documentado públicamente
-  (implementación propia en `horizon-xr-gpu`) y la nota sobre LGPLv3 (Vivecraft; no hay código
-  derivado en esta entrega).
+  la atribución a Helio (MIT) e indite (Apache-2.0 OR MIT) por el patrón OpenXR↔wgpu-hal
+  documentado públicamente (implementación propia en `horizon-xr-gpu`) y el aviso LGPL-3.0-only
+  del crate `vr-vivecraft-options` (los ajustes de Vivecraft portados; no forma parte de este APK
+  de prueba).
 - `LICENSE-OpenXR-Loader-Apache-2.0.txt`: texto completo de la Apache License 2.0 del loader
   Khronos OpenXR 1.1.65 incluido sin modificar en el APK (`lib/arm64-v8a/libopenxr_loader.so`,
   Copyright (c) 2017-2026 The Khronos Group Inc. and contributors).
