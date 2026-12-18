@@ -293,3 +293,42 @@ impl XrFrameDriver {
         Ok(())
     }
 }
+
+/// Starling-compatible per-eye view and projection matrices for one OpenXR eye: the view matrix
+/// maps a world point into eye space and the projection is the asymmetric reversed-Z perspective
+/// that `Renderer::render_eye` expects in `View::projection` (`glam::Mat4::perspective_rh(fov,
+/// aspect, far, near)` convention). The caller builds `View { view, projection, aspect, tan_half_fov }`.
+pub fn starling_eye_matrices(
+    pose: horizon_xr::math::Pose,
+    fov: horizon_xr::math::Fov,
+    near: f32,
+    far: f32,
+) -> (glam::Mat4, glam::Mat4) {
+    (
+        horizon_xr::math::eye_view(pose),
+        horizon_xr::math::asymmetric_projection(fov, near, far),
+    )
+}
+
+#[cfg(test)]
+mod starling_lens_tests {
+    use super::*;
+
+    #[test]
+    fn symmetric_openxr_fov_matches_starlings_world_projection() {
+        let fov_y = 70.0f32.to_radians();
+        let aspect = 16.0 / 9.0;
+        let fov = horizon_xr::math::Fov::symmetric(fov_y, aspect);
+        let (view, projection) =
+            starling_eye_matrices(horizon_xr::math::Pose::IDENTITY, fov, 0.05, 512.0);
+        assert_eq!(view, glam::Mat4::IDENTITY);
+        let expected = glam::Mat4::perspective_rh(fov_y, aspect, 512.0, 0.05);
+        for (got, want) in projection
+            .to_cols_array()
+            .iter()
+            .zip(expected.to_cols_array().iter())
+        {
+            assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+        }
+    }
+}
