@@ -53,8 +53,9 @@ Alternatively use the Meta Quest Developer Hub (MQDH): connect the Quest, pick *
   `XR_FB_display_refresh_rate` is offered (runtime default otherwise).
 - Oculus Touch / Touch Plus controls: left stick moves, right stick snap-turns 30°, right trigger
   speeds the cube animation, A recentres the rig, B pauses/resumes; a small 3D cube is drawn at
-  each tracked controller's grip pose. Each frame has its own depth target; OpenXR handles are
-  released before the Vulkan device.
+  each tracked controller's grip pose. Right trigger places a block where the right aim ray hits
+  the floor (grid 0.2 m, max 32); left trigger removes the last one. Each frame has its own depth
+  target; OpenXR handles are released before the Vulkan device.
 
 ## Not yet in the probe
 

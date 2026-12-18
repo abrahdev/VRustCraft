@@ -1,0 +1,85 @@
+//! Unsafe bridge between OpenXR and wgpu 30.0.1 on Vulkan.
+//!
+//! A headset session requires the Vulkan instance and logical device to be
+//! created *through* OpenXR (`XR_KHR_vulkan_enable2`) so the runtime can inject
+//! its required extensions and select the GPU driving the HMD. This crate keeps
+//! every raw `ash` / `openxr` / `wgpu::hal` call in one place and exposes:
+//!
+//! - [`context::create_wgpu_instance`] — a [`wgpu::Instance`] wrapping the
+//!   OpenXR-created `VkInstance`;
+//! - [`context::create_wgpu_device`] — adapter, device, queue and
+//!   [`context::DeviceHandles`] for the OpenXR-selected physical device;
+//! - [`session::XrRuntime`] — OpenXR entry, instance, system and view
+//!   configuration, plus session creation with `openxr::vulkan::SessionCreateInfo`;
+//! - [`swapchain::XrStereoSwapchain`] — an OpenXR swapchain whose images are
+//!   wrapped as [`wgpu::Texture`]s (multiview `D2Array` and per-layer `D2`
+//!   views) without transferring ownership of the Vulkan images from OpenXR.
+//!
+//! See `crates/horizon-xr-gpu/README.md` and `docs/vr/INTEGRATION.md` for the
+//! intended integration order. Nothing here has been exercised on a headset
+//! yet; host compilation only proves the API surface against the local crates.
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
+pub mod context;
+pub mod session;
+pub mod swapchain;
+
+use thiserror::Error;
+
+/// Errors produced while creating or driving the OpenXR <-> wgpu bridge.
+#[derive(Debug, Error)]
+pub enum XrGpuError {
+    /// An OpenXR call returned a negative `XrResult`.
+    #[error("OpenXR call failed: {0}")]
+    OpenXr(#[from] openxr::sys::Result),
+    /// Loading or initialising the OpenXR loader failed.
+    #[error("failed to load OpenXR: {0}")]
+    OpenXrEntry(#[from] openxr::EntryError),
+    /// The Vulkan loader or one of its entry points is unavailable.
+    #[error("Vulkan loader error: {0}")]
+    VulkanLoader(String),
+    /// A raw Vulkan/OpenXR Vulkan call failed.
+    #[error("Vulkan call failed: {0}")]
+    Vulkan(String),
+    /// A wgpu-hal operation failed.
+    #[error("wgpu-hal error: {0}")]
+    Hal(String),
+    /// `wgpu::Adapter::create_device_from_hal` failed.
+    #[error("wgpu device creation failed: {0}")]
+    Device(#[from] wgpu::RequestDeviceError),
+    /// Graphics prerequisites are missing (wrong backend, no multiview, ...).
+    #[error("graphics unavailable: {0}")]
+    GraphicsUnavailable(String),
+    /// The caller asked for a swapchain format that cannot be bridged.
+    #[error("unsupported swapchain format: {0:?}")]
+    UnsupportedFormat(wgpu::TextureFormat),
+    /// The runtime offers no swapchain format known to this crate.
+    #[error("no OpenXR swapchain format is compatible with wgpu")]
+    NoCompatibleFormat,
+    /// Width, height or array size cannot describe a swapchain image.
+    #[error("invalid swapchain geometry: {width}x{height}, array_size={array_size}")]
+    InvalidSwapchainGeometry {
+        width: u32,
+        height: u32,
+        array_size: u32,
+    },
+    /// OpenXR enumerated zero images for a swapchain.
+    #[error("OpenXR swapchain has no images")]
+    EmptySwapchain,
+    /// A swapchain image index does not address one of the wrapped textures.
+    #[error("swapchain image index {index} is out of range (image count {count})")]
+    ImageIndexOutOfRange { index: u32, count: u32 },
+    /// An acquire/wait/release call was made in the wrong order.
+    #[error("swapchain state error: {0}")]
+    SwapchainState(String),
+    /// The runtime offers neither `PRIMARY_STEREO` nor `PRIMARY_MONO`.
+    #[error("OpenXR runtime offers no supported view configuration")]
+    NoViewConfiguration,
+}
+
+pub use context::{DeviceHandles, create_wgpu_device, create_wgpu_instance};
+pub use session::{XrRuntime, XrSession, create_vulkan_session, fov_from_openxr, pose_from_openxr};
+pub use swapchain::{
+    XrStereoSwapchain, map_texture_usage_to_hal, vk_format_to_wgpu, wgpu_format_to_vk,
+};

@@ -55,8 +55,12 @@ impl ComfortConfig {
     pub fn sanitize(&mut self) {
         self.snap_turn_degrees = sanitize_range(self.snap_turn_degrees, 30.0, 5.0, 90.0);
         self.snap_turn_threshold = sanitize_range(self.snap_turn_threshold, 0.6, 0.1, 1.0);
-        self.snap_turn_release =
-            sanitize_range(self.snap_turn_release, 0.25, 0.0, self.snap_turn_threshold);
+        self.snap_turn_release = sanitize_range(
+            self.snap_turn_release,
+            0.25,
+            0.0,
+            (self.snap_turn_threshold - 0.05).max(0.0),
+        );
         self.smooth_turn_speed_deg_s =
             sanitize_range(self.smooth_turn_speed_deg_s, 120.0, 10.0, 720.0);
         self.vignette_strength = sanitize_range(self.vignette_strength, 0.75, 0.0, 1.0);
@@ -258,7 +262,7 @@ mod tests {
         assert_eq!(clamped.foveation_level, 3);
         assert_eq!(clamped.comfort.snap_turn_degrees, 90.0);
         assert_eq!(clamped.comfort.snap_turn_threshold, 1.0);
-        assert_eq!(clamped.comfort.snap_turn_release, 1.0);
+        assert_eq!(clamped.comfort.snap_turn_release, 0.95);
         assert_eq!(clamped.comfort.smooth_turn_speed_deg_s, 10.0);
         assert_eq!(clamped.comfort.vignette_strength, 0.0);
         assert_eq!(clamped.comfort.floor_height_offset, 2.0);
@@ -273,7 +277,8 @@ mod tests {
         assert_eq!(low.eye_resolution_scale, 0.5);
         assert_eq!(low.refresh_hz, 90);
         assert_eq!(low.render_distance_chunks, 32);
-        assert_eq!(low.comfort.snap_turn_release, 0.6);
+        // Release stays strictly below the 0.6 default threshold so hysteresis cannot chatter.
+        assert!((low.comfort.snap_turn_release - 0.55).abs() < 1e-6);
         assert!(VrConfig::parse("{ not json").is_err());
     }
 

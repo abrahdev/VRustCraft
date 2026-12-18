@@ -1,0 +1,25 @@
+[package]
+name = "horizon-xr-gpu"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Unsafe OpenXR <-> wgpu 30 Vulkan bridge for Horizon VR: OpenXR-owned VkInstance/VkDevice, device handles and XR swapchain texture wrapping"
+publish = false
+
+[lib]
+name = "horizon_xr_gpu"
+crate-type = ["rlib"]
+
+[dependencies]
+ash = { version = "0.38.0", default-features = false, features = ["loaded"] }
+bytemuck = { version = "1.24", features = ["derive"] }
+glam = "0.30"
+horizon-xr = { path = "../horizon-xr" }
+log = "0.4"
+openxr = "0.23.0"
+thiserror = "2"
+wgpu = { version = "30.0.1", default-features = false, features = ["std", "vulkan", "wgsl"] }
+
+[lints]
+workspace = true

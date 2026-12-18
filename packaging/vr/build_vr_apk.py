@@ -156,6 +156,9 @@ def package_apk(profile: str, out: Path, sdk: Path, ndk: Path, env: dict,
     vendor = HERE / "vendor" / "openxr" / "libopenxr_loader.so"
     if not vendor.is_file():
         sys.exit(f"build_vr_apk: missing {vendor}")
+    loader_sha = hashlib.sha256(vendor.read_bytes()).hexdigest()
+    if loader_sha != "49a3cb45735a23e596711ba3127e407cd34a0ce2ed09dbd4f1d1839006b96d0f":
+        sys.exit(f"build_vr_apk: vendored OpenXR loader changed (sha256 {loader_sha})")
     shutil.copyfile(vendor, staged / "libopenxr_loader.so")
 
     # Rust's Android std needs no shared libc++; copy it only if a dependency asks for it.
@@ -183,8 +186,9 @@ def package_apk(profile: str, out: Path, sdk: Path, ndk: Path, env: dict,
     unsigned = out / "unsigned.apk"
     shutil.copyfile(base, unsigned)
     with zipfile.ZipFile(unsigned, "a") as apk:
+        # Stored uncompressed so zipalign -P 16 can page-align the shared objects in the APK.
         for lib in sorted(staged.iterdir()):
-            apk.write(lib, f"lib/{ABI}/{lib.name}", compress_type=zipfile.ZIP_DEFLATED)
+            apk.write(lib, f"lib/{ABI}/{lib.name}", compress_type=zipfile.ZIP_STORED)
 
     aligned = out / "aligned.apk"
     run(tool(build_tools, "zipalign"), "-P", "16", "-f", "4", unsigned, aligned, env=env)

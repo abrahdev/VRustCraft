@@ -24,6 +24,10 @@ adb logcat -s VRustCraftProbe:V VRustCraftProbe:E AndroidRuntime:E OpenXR:V
       renderizando.
 - [ ] Salir desde el menú de sistema termina la actividad sin fallo nativo en logcat.
 - [ ] Frecuencia reportada por el runtime: 72 Hz por defecto.
+- [ ] Gatillo derecho: coloca un bloque en el suelo apuntado por el rayo del mando derecho
+      (rejilla 0.2 m, se ve un cubo de color); mantener pulsado acelera los cubos animados.
+- [ ] Gatillo izquierdo: elimina el último bloque colocado.
+- [ ] A recentra el rig; B pausa/reanuda la animación de los cubos.
 
 ## Diagnóstico
 

@@ -2883,6 +2883,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-xr-gpu"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "bytemuck",
+ "glam",
+ "horizon-xr",
+ "log",
+ "openxr",
+ "thiserror 2.0.21",
+ "wgpu",
+]
+
+[[package]]
 name = "iana-time-zone"
 version = "0.1.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"

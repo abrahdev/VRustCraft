@@ -28,8 +28,9 @@ A minimal "hello VR" OpenXR + raw Vulkan probe for Meta Quest 3 (aarch64 Android
 - Oculus Touch / Touch Plus action set: left stick moves the locomotion rig, right stick
   snap-turns 30° (about the current head position), right trigger speeds up the cube animation, A
   recentres the rig and B pauses/resumes the animation. Both controllers show a small 3D cube at
-  their grip pose. `xrSyncActions` runs every frame after `xrBeginFrame`, including unfocused
-  frames.
+  their grip pose. Right trigger also places a coloured block where the right aim ray hits the
+  floor (snapped to a 0.2 m grid, max 32, oldest recycled); left trigger removes the last block.
+  `xrSyncActions` runs every frame after `xrBeginFrame`, including unfocused frames.
 - When `XR_FB_display_refresh_rate` is advertised, the probe asks for 72 Hz (falling back to the
   runtime default if the runtime refuses or does not list 72 Hz).
 - Each swapchain colour image has its own depth image/view, so two frames in flight never share a
@@ -54,7 +55,7 @@ APK packaging lives in `packaging/vr/build_vr_apk.py` (expects `libvr_probe.so` 
 cargo check -p vr-probe --target aarch64-linux-android
 ```
 
-Host check (`cargo check -p vr-probe`) also compiles the shared renderer code; only `android_main`
+Host check (`cargo check -p vr-probe`) compiles `app.rs` and its unit tests; only `android_main`
 and the winit dependency are Android-gated.
 
 ## Known limitations

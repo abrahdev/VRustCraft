@@ -36,6 +36,7 @@
         <activity
             android:name="android.app.NativeActivity"
             android:exported="true"
+            android:excludeFromRecents="true"
             android:launchMode="singleTask"
             android:screenOrientation="landscape"
             android:resizeableActivity="false"

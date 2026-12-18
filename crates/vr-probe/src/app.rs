@@ -41,8 +41,22 @@ const CUBE_VERT: &[u8] = include_bytes!("shaders/cube.vert.spv");
 const CUBE_FRAG: &[u8] = include_bytes!("shaders/cube.frag.spv");
 const MARKER_VERT: &[u8] = include_bytes!("shaders/marker.vert.spv");
 const MARKER_FRAG: &[u8] = include_bytes!("shaders/marker.frag.spv");
-/// Two hand cubes, 36 vertices each.
-const MAX_MARKER_VERTICES: usize = 72;
+/// Two hand cubes plus the placed-block sandbox, 36 vertices each.
+const MAX_PLACED_BLOCKS: usize = 32;
+const MAX_MARKER_VERTICES: usize = (2 + MAX_PLACED_BLOCKS) * 36;
+const BLOCK_HALF: f32 = 0.075;
+const BLOCK_GRID: f32 = 0.2;
+const BLOCK_REACH: f32 = 10.0;
+const TRIGGER_PRESS: f32 = 0.65;
+const TRIGGER_RELEASE: f32 = 0.45;
+const BLOCK_PALETTE: [[f32; 4]; 6] = [
+    [0.92, 0.30, 0.28, 1.0],
+    [0.95, 0.75, 0.25, 1.0],
+    [0.35, 0.82, 0.42, 1.0],
+    [0.25, 0.62, 0.95, 1.0],
+    [0.72, 0.40, 0.95, 1.0],
+    [0.95, 0.95, 0.95, 1.0],
+];
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -148,20 +162,33 @@ struct InputFrame {
     right_trigger: f32,
     reset_rig: bool,
     toggle_pause: bool,
+    /// Right trigger press edge: place a block where the right aim ray hits the floor.
+    place_block: bool,
+    /// Left trigger press edge: remove the most recently placed block.
+    remove_block: bool,
+    /// Right aim pose (stage coordinates) for placing blocks.
+    right_aim: Option<(Vec3, Quat)>,
     /// Left/right grip poses in stage space while the controllers are tracked.
     hands: [Option<(Vec3, Quat)>; 2],
 }
 
-fn pose_to_glam(pose: xr::Posef) -> (Vec3, Quat) {
+fn pose_to_glam(pose: xr::Posef) -> Option<(Vec3, Quat)> {
     let position = Vec3::new(pose.position.x, pose.position.y, pose.position.z);
     let q = pose.orientation;
     let raw = Quat::from_xyzw(q.x, q.y, q.z, q.w);
-    let orientation = if raw.length_squared() > 1e-8 {
-        raw.normalize()
+    if !position.is_finite() || !raw.is_finite() || raw.length_squared() <= 1e-8 {
+        return None;
+    }
+    Some((position, raw.normalize()))
+}
+
+/// Analog trigger/stick values must be finite; NaN/Inf from a bad driver becomes zero.
+fn unit_analog(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
     } else {
-        Quat::IDENTITY
-    };
-    (position, orientation)
+        0.0
+    }
 }
 
 /// Oculus Touch action set: left stick moves the rig, right stick snap-turns, right trigger
@@ -171,14 +198,19 @@ struct XrInput {
     move_action: xr::Action<xr::Vector2f>,
     turn_action: xr::Action<xr::Vector2f>,
     trigger_action: xr::Action<f32>,
+    left_trigger_action: xr::Action<f32>,
     reset_action: xr::Action<bool>,
     pause_action: xr::Action<bool>,
     left_grip_action: xr::Action<xr::Posef>,
     right_grip_action: xr::Action<xr::Posef>,
+    right_aim_action: xr::Action<xr::Posef>,
     left_grip_space: xr::Space,
     right_grip_space: xr::Space,
+    right_aim_space: xr::Space,
     snap_latched: bool,
     pause_latched: bool,
+    right_trigger_latched: bool,
+    left_trigger_latched: bool,
 }
 
 impl XrInput {
@@ -199,6 +231,9 @@ impl XrInput {
         let trigger_action = action_set
             .create_action::<f32>("trigger", "Right trigger", &[])
             .map_err(|error| format!("xrCreateAction(trigger): {error}"))?;
+        let left_trigger_action = action_set
+            .create_action::<f32>("left_trigger", "Left trigger (remove block)", &[])
+            .map_err(|error| format!("xrCreateAction(left_trigger): {error}"))?;
         let reset_action = action_set
             .create_action::<bool>("reset", "Recenter rig (A)", &[])
             .map_err(|error| format!("xrCreateAction(reset): {error}"))?;
@@ -211,6 +246,9 @@ impl XrInput {
         let right_grip_action = action_set
             .create_action::<xr::Posef>("right_grip", "Right grip pose", &[])
             .map_err(|error| format!("xrCreateAction(right_grip): {error}"))?;
+        let right_aim_action = action_set
+            .create_action::<xr::Posef>("right_aim", "Right aim pose", &[])
+            .map_err(|error| format!("xrCreateAction(right_aim): {error}"))?;
 
         let path = |path: &str| {
             instance
@@ -231,6 +269,11 @@ impl XrInput {
                 &right_grip_action,
                 path("/user/hand/right/input/grip/pose")?,
             ),
+            xr::Binding::new(
+                &left_trigger_action,
+                path("/user/hand/left/input/trigger/value")?,
+            ),
+            xr::Binding::new(&right_aim_action, path("/user/hand/right/input/aim/pose")?),
         ];
         instance
             .suggest_interaction_profile_bindings(path(TOUCH_PROFILE)?, &bindings)
@@ -255,22 +298,30 @@ impl XrInput {
         let right_grip_space = right_grip_action
             .create_space(session, xr::Path::NULL, xr::Posef::IDENTITY)
             .map_err(|error| format!("xrCreateActionSpace(right_grip): {error}"))?;
+        let right_aim_space = right_aim_action
+            .create_space(session, xr::Path::NULL, xr::Posef::IDENTITY)
+            .map_err(|error| format!("xrCreateActionSpace(right_aim): {error}"))?;
         log::info!(
-            "Controller action set attached (move/turn/trigger/reset/pause/grip poses; oculus_touch=true, touch_plus={touch_plus})"
+            "Controller action set attached (move/turn/trigger/reset/pause/aim+grip poses; oculus_touch=true, touch_plus={touch_plus})"
         );
         Ok(Self {
             action_set,
             move_action,
             turn_action,
             trigger_action,
+            left_trigger_action,
             reset_action,
             pause_action,
             left_grip_action,
             right_grip_action,
+            right_aim_action,
             left_grip_space,
             right_grip_space,
+            right_aim_space,
             snap_latched: false,
             pause_latched: false,
+            right_trigger_latched: false,
+            left_trigger_latched: false,
         })
     }
 
@@ -278,6 +329,15 @@ impl XrInput {
         session
             .sync_actions(&[xr::ActiveActionSet::new(&self.action_set)])
             .map_err(|error| format!("xrSyncActions: {error}"))
+    }
+
+    /// Called on every frame that is not focused/drawn: arm the edge latches so a press that
+    /// happened while the system menu was up cannot fire as a stale edge on return.
+    fn blur(&mut self) {
+        self.snap_latched = true;
+        self.pause_latched = true;
+        self.right_trigger_latched = true;
+        self.left_trigger_latched = true;
     }
 
     fn read(
@@ -298,6 +358,10 @@ impl XrInput {
             .trigger_action
             .state(session, xr::Path::NULL)
             .map_err(|error| format!("xrGetActionStateFloat(trigger): {error}"))?;
+        let left_trigger_state = self
+            .left_trigger_action
+            .state(session, xr::Path::NULL)
+            .map_err(|error| format!("xrGetActionStateFloat(left_trigger): {error}"))?;
         let reset_state = self
             .reset_action
             .state(session, xr::Path::NULL)
@@ -307,8 +371,18 @@ impl XrInput {
             .state(session, xr::Path::NULL)
             .map_err(|error| format!("xrGetActionStateBoolean(pause): {error}"))?;
 
+        let stick_axis = |value: f32| -> f32 {
+            if value.is_finite() {
+                value.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        };
         let raw_move = if move_state.is_active {
-            [move_state.current_state.x, move_state.current_state.y]
+            [
+                stick_axis(move_state.current_state.x),
+                stick_axis(move_state.current_state.y),
+            ]
         } else {
             [0.0, 0.0]
         };
@@ -322,7 +396,7 @@ impl XrInput {
         };
 
         let turn_x = if turn_state.is_active {
-            turn_state.current_state.x
+            stick_axis(turn_state.current_state.x)
         } else {
             0.0
         };
@@ -351,7 +425,7 @@ impl XrInput {
             grip_space
                 .locate(space, predicted_display_time)
                 .ok()
-                .map(|location| pose_to_glam(location.pose))
+                .and_then(|location| pose_to_glam(location.pose))
         };
         let left_active = self
             .left_grip_action
@@ -361,6 +435,48 @@ impl XrInput {
             .right_grip_action
             .is_active(session, xr::Path::NULL)
             .unwrap_or(false);
+        let right_trigger = if trigger_state.is_active {
+            unit_analog(trigger_state.current_state)
+        } else {
+            0.0
+        };
+        let left_trigger = if left_trigger_state.is_active {
+            unit_analog(left_trigger_state.current_state)
+        } else {
+            0.0
+        };
+        // Trigger press edges with hysteresis: one block placed/removed per squeeze.
+        let mut place_block = false;
+        if right_trigger >= TRIGGER_PRESS {
+            if !self.right_trigger_latched {
+                self.right_trigger_latched = true;
+                place_block = true;
+            }
+        } else if right_trigger <= TRIGGER_RELEASE {
+            self.right_trigger_latched = false;
+        }
+        let mut remove_block = false;
+        if left_trigger >= TRIGGER_PRESS {
+            if !self.left_trigger_latched {
+                self.left_trigger_latched = true;
+                remove_block = true;
+            }
+        } else if left_trigger <= TRIGGER_RELEASE {
+            self.left_trigger_latched = false;
+        }
+
+        let right_aim = self
+            .right_aim_action
+            .is_active(session, xr::Path::NULL)
+            .unwrap_or(false)
+            .then(|| {
+                self.right_aim_space
+                    .locate(space, predicted_display_time)
+                    .ok()
+                    .and_then(|location| pose_to_glam(location.pose))
+            })
+            .flatten();
+
         let hands = [
             locate_hand(left_active, &self.left_grip_space),
             locate_hand(right_active, &self.right_grip_space),
@@ -369,13 +485,12 @@ impl XrInput {
         Ok(InputFrame {
             movement,
             snap_turn_radians,
-            right_trigger: if trigger_state.is_active {
-                trigger_state.current_state.clamp(0.0, 1.0)
-            } else {
-                0.0
-            },
+            right_trigger,
             reset_rig: reset_state.is_active && reset_state.current_state,
             toggle_pause,
+            place_block,
+            remove_block,
+            right_aim,
             hands,
         })
     }
@@ -435,9 +550,69 @@ fn push_marker_cube(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PlacedBlock {
+    center: Vec3,
+    color: [f32; 4],
+}
+
+#[derive(Default)]
+struct Sandbox {
+    blocks: Vec<PlacedBlock>,
+    next_color: usize,
+}
+
+impl Sandbox {
+    /// Casts a ray in scene coordinates onto the floor plane y = 0, snaps the hit to the 0.2 m
+    /// grid inside a ±6 m square and places a block resting on the floor there (centre y =
+    /// BLOCK_HALF). Returns false when the ray points up, is out of reach, is non-finite, or hits
+    /// an occupied cell.
+    fn place_from_ray(&mut self, origin: Vec3, direction: Vec3) -> bool {
+        if !origin.is_finite() || !direction.is_finite() || direction.y >= -1e-4 {
+            return false;
+        }
+        let t = (0.0 - origin.y) / direction.y;
+        if !(0.0..=BLOCK_REACH).contains(&t) {
+            return false;
+        }
+        let hit = origin + direction * t;
+        if !hit.is_finite() {
+            return false;
+        }
+        let x = (hit.x / BLOCK_GRID).round() * BLOCK_GRID;
+        let z = (hit.z / BLOCK_GRID).round() * BLOCK_GRID;
+        if !x.is_finite() || !z.is_finite() || x.abs() > 6.0 + 1e-3 || z.abs() > 6.0 + 1e-3 {
+            return false;
+        }
+        let center = Vec3::new(x, BLOCK_HALF, z);
+        if self.blocks.iter().any(|block| {
+            (block.center.x - x).abs() < BLOCK_GRID * 0.5
+                && (block.center.z - z).abs() < BLOCK_GRID * 0.5
+        }) {
+            return false;
+        }
+        let color = BLOCK_PALETTE[self.next_color % BLOCK_PALETTE.len()];
+        self.next_color = self.next_color.wrapping_add(1);
+        if self.blocks.len() >= MAX_PLACED_BLOCKS {
+            self.blocks.remove(0);
+        }
+        self.blocks.push(PlacedBlock { center, color });
+        true
+    }
+
+    fn remove_last(&mut self) -> bool {
+        self.blocks.pop().is_some()
+    }
+}
+
 /// Controller cubes at the grip poses (stage coordinates), moved into scene space by `rig`.
 /// The left hand is cyan and the right hand orange, matching the two sides of the probe.
-fn build_marker_vertices(hands: &[Option<(Vec3, Quat)>; 2], rig: &RigState) -> Vec<MarkerVertex> {
+/// Placed blocks are appended as axis-aligned cubes.
+fn build_marker_vertices(
+    hands: &[Option<(Vec3, Quat)>; 2],
+    rig: &RigState,
+    blocks: &[PlacedBlock],
+) -> Vec<MarkerVertex> {
     let scene_from_stage = rig.scene_from_stage();
     let rig_rotation = Quat::from_rotation_y(rig.yaw);
     let colors = [[0.25, 0.85, 1.0, 1.0], [1.0, 0.55, 0.20, 1.0]];
@@ -455,6 +630,15 @@ fn build_marker_vertices(hands: &[Option<(Vec3, Quat)>; 2], rig: &RigState) -> V
             rig_rotation * *stage_rotation,
             0.035,
             color,
+        );
+    }
+    for block in blocks.iter().take(MAX_PLACED_BLOCKS) {
+        push_marker_cube(
+            &mut out,
+            block.center,
+            Quat::IDENTITY,
+            BLOCK_HALF,
+            block.color,
         );
     }
     out
@@ -961,6 +1145,7 @@ pub fn run(platform_info: &(impl xr::PlatformInfo + ?Sized)) -> Result<(), Strin
     let mut frame_slot = 0usize;
     let mut event_storage = xr::EventDataBuffer::new();
     let mut rig = RigState::new(floor_lift);
+    let mut sandbox = Sandbox::default();
     let mut last_input_time = Instant::now();
 
     'main: loop {
@@ -1044,8 +1229,10 @@ pub fn run(platform_info: &(impl xr::PlatformInfo + ?Sized)) -> Result<(), Strin
         }
 
         // Not focused/visible: keep the frame lifecycle (begin/end) but submit no layers and do
-        // not touch the swapchain.
+        // not touch the swapchain. Re-arm every edge latch so buttons pressed while the system
+        // menu was up cannot fire a stale placement/pause/snap on the first focused frame.
         if !frame_state.should_render || session_state != xr::SessionState::FOCUSED {
+            input.blur();
             if let Err(error) =
                 frame_stream.end(frame_state.predicted_display_time, blend_mode, &[])
             {
@@ -1053,38 +1240,6 @@ pub fn run(platform_info: &(impl xr::PlatformInfo + ?Sized)) -> Result<(), Strin
                 break 'main;
             }
             continue;
-        }
-
-        // Read controller state and advance the locomotion rig. `dt` is clamped so a long pause
-        // (system menu, focus loss) cannot teleport the player on the first frame back.
-        let input_frame = match input.read(&session, &space, frame_state.predicted_display_time) {
-            Ok(frame) => frame,
-            Err(error) => {
-                log::error!("{error}");
-                let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
-                continue;
-            }
-        };
-        let now = Instant::now();
-        let dt = now
-            .saturating_duration_since(last_input_time)
-            .as_secs_f32()
-            .clamp(0.0, 0.1);
-        last_input_time = now;
-        if input_frame.reset_rig {
-            rig.reset();
-        }
-        if input_frame.toggle_pause {
-            rig.paused = !rig.paused;
-        }
-        let (sin_yaw, cos_yaw) = rig.yaw.sin_cos();
-        let forward = Vec3::new(-sin_yaw, 0.0, -cos_yaw);
-        let right = Vec3::new(cos_yaw, 0.0, -sin_yaw);
-        rig.position += (forward * input_frame.movement[1] + right * input_frame.movement[0])
-            * (MOVE_SPEED_METRES_PER_SECOND * dt);
-        rig.position.y = 0.0;
-        if !rig.paused {
-            rig.anim_time += dt * (1.0 + 2.0 * input_frame.right_trigger);
         }
 
         if swapchain_state.is_none() {
@@ -1142,6 +1297,39 @@ pub fn run(platform_info: &(impl xr::PlatformInfo + ?Sized)) -> Result<(), Strin
             continue;
         }
 
+        // Read controller state only after the frame is known to be drawable, so a tracking-loss
+        // frame cannot consume a trigger/snap/pause edge that would never be applied.
+        // `dt` is clamped so a long pause cannot teleport the player on the first frame back.
+        let input_frame = match input.read(&session, &space, frame_state.predicted_display_time) {
+            Ok(frame) => frame,
+            Err(error) => {
+                log::error!("{error}");
+                let _ = frame_stream.end(frame_state.predicted_display_time, blend_mode, &[]);
+                continue;
+            }
+        };
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(last_input_time)
+            .as_secs_f32()
+            .clamp(0.0, 0.1);
+        last_input_time = now;
+        if input_frame.reset_rig {
+            rig.reset();
+        }
+        if input_frame.toggle_pause {
+            rig.paused = !rig.paused;
+        }
+        let (sin_yaw, cos_yaw) = rig.yaw.sin_cos();
+        let forward = Vec3::new(-sin_yaw, 0.0, -cos_yaw);
+        let right = Vec3::new(cos_yaw, 0.0, -sin_yaw);
+        rig.position += (forward * input_frame.movement[1] + right * input_frame.movement[0])
+            * (MOVE_SPEED_METRES_PER_SECOND * dt);
+        rig.position.y = 0.0;
+        if !rig.paused {
+            rig.anim_time += dt * (1.0 + 2.0 * input_frame.right_trigger);
+        }
+
         if input_frame.snap_turn_radians != 0.0 {
             let head = views[0].pose.position;
             rig.snap_turn_about_head(
@@ -1150,9 +1338,27 @@ pub fn run(platform_info: &(impl xr::PlatformInfo + ?Sized)) -> Result<(), Strin
             );
         }
 
+        // Block building: left trigger removes the last block; right trigger places one where
+        // the right aim ray hits the floor. The aim pose is in stage space, so move its origin
+        // and direction into scene space with the current (post-snap) rig.
+        if input_frame.remove_block {
+            sandbox.remove_last();
+        }
+        if input_frame.place_block
+            && let Some((aim_position, aim_rotation)) = input_frame.right_aim
+        {
+            let origin = rig.scene_from_stage().transform_point3(aim_position);
+            let direction = Quat::from_rotation_y(rig.yaw) * (aim_rotation * Vec3::NEG_Z);
+            if direction.length_squared() > 1e-6
+                && sandbox.place_from_ray(origin, direction.normalize())
+            {
+                log::debug!("placed block ({} total)", sandbox.blocks.len());
+            }
+        }
+
         let uniforms = SceneUniforms::from_views(&views, &rig, rig.anim_time);
-        // Controller cubes are built in scene space after any snap turn so they follow the rig.
-        let marker_vertices = build_marker_vertices(&input_frame.hands, &rig);
+        // Controller and block cubes are built in scene space after any snap turn.
+        let marker_vertices = build_marker_vertices(&input_frame.hands, &rig, &sandbox.blocks);
 
         let swapchain = swapchain_state.as_mut().expect("swapchain created above");
         let image_index = match swapchain.handle.acquire_image() {
@@ -2295,8 +2501,8 @@ mod tests {
             Some((Vec3::new(0.25, 1.25, -0.35), Quat::IDENTITY)),
             Some((Vec3::new(-0.25, 1.20, -0.30), Quat::IDENTITY)),
         ];
-        let markers = build_marker_vertices(&hands, &rig);
-        assert_eq!(markers.len(), MAX_MARKER_VERTICES);
+        let markers = build_marker_vertices(&hands, &rig, &[]);
+        assert_eq!(markers.len(), MAX_MARKER_VERTICES - MAX_PLACED_BLOCKS * 36);
         // Every cube's 36 vertices average to its centre (corners are symmetric).
         for (cube, expected_center) in markers
             .chunks_exact(36)
@@ -2312,7 +2518,56 @@ mod tests {
             );
         }
         let only_left = [hands[0], None];
-        assert_eq!(build_marker_vertices(&only_left, &rig).len(), 36);
-        assert!(build_marker_vertices(&[None, None], &rig).is_empty());
+        assert_eq!(build_marker_vertices(&only_left, &rig, &[]).len(), 36);
+        assert!(build_marker_vertices(&[None, None], &rig, &[]).is_empty());
+    }
+
+    fn placing_sandbox() -> Sandbox {
+        Sandbox::default()
+    }
+
+    #[test]
+    fn blocks_place_on_the_snapped_floor_grid_and_respect_reach_and_occupancy() {
+        let mut sandbox = placing_sandbox();
+        // From eye height 1.6 looking down at 45 degrees, the ray hits the floor ~1.5 m ahead.
+        let origin = Vec3::new(0.0, 1.6, 0.0);
+        let direction = Vec3::new(0.0, -0.7071, -0.7071);
+        assert!(sandbox.place_from_ray(origin, direction));
+        assert_eq!(sandbox.blocks.len(), 1);
+        let block = sandbox.blocks[0];
+        assert!((block.center.y - BLOCK_HALF).abs() < 1e-6);
+        assert!((block.center.x / BLOCK_GRID).fract().abs() < 1e-4);
+        assert!((block.center.z / BLOCK_GRID).fract().abs() < 1e-4);
+        // Same cell again is refused.
+        assert!(!sandbox.place_from_ray(origin, direction));
+        // A ray pointing up never places.
+        assert!(!sandbox.place_from_ray(origin, Vec3::Y));
+        // Beyond reach never places.
+        let far = Vec3::new(0.0, 30.0, 0.0);
+        assert!(!sandbox.place_from_ray(far, direction));
+        // Non-finite poses/rays are refused instead of creating a NaN block.
+        assert!(!sandbox.place_from_ray(Vec3::new(f32::NAN, 1.6, 0.0), direction));
+        assert!(!sandbox.place_from_ray(origin, Vec3::new(0.0, f32::NAN, -1.0)));
+        assert_eq!(sandbox.blocks.len(), 1);
+        assert!(sandbox.remove_last());
+        assert!(sandbox.blocks.is_empty());
+        assert!(!sandbox.remove_last());
+    }
+
+    #[test]
+    fn block_count_is_capped_and_oldest_blocks_are_recycled() {
+        let mut sandbox = placing_sandbox();
+        let origin = Vec3::new(0.0, 1.6, 0.0);
+        for i in 0..(MAX_PLACED_BLOCKS + 4) {
+            // Distinct snapped cells within the 6 m sandbox: 8 columns by 5 rows.
+            let target = Vec3::new(
+                ((i % 8) as f32 - 3.5) * 0.4,
+                0.0,
+                -(1.6 + (i / 8) as f32 * 0.4),
+            );
+            let direction = (target - origin).normalize();
+            assert!(sandbox.place_from_ray(origin, direction), "block {i}");
+        }
+        assert_eq!(sandbox.blocks.len(), MAX_PLACED_BLOCKS);
     }
 }

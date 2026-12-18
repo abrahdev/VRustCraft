@@ -1,7 +1,9 @@
 # Integración F2 — Minecraft de Starling en VR (VR-first)
 
-Estado: **diseño y plan de cambios**; no implementado en esta entrega. El APK VR actual es el
-probe F1 (`crates/vr-probe`), que ya arranca directamente en una escena OpenXR inmersiva.
+Estado: **en implementación**. El APK VR actual es el probe F1 jugable (`crates/vr-probe`: escena
+inmersiva, mandos y colocación de bloques). El puente `crates/horizon-xr-gpu` (contexto wgpu sobre
+el `VkInstance`/`VkDevice` de OpenXR y swapchains envueltas) ya existe y compila para host y
+Android, pero **no se ha probado en visor** ni está cableado aún al renderer/juego de Starling.
 
 ## Requisito de arranque (aclaración de producto)
 
@@ -53,19 +55,22 @@ Helio/indite y verificado en la API local de wgpu 30.0.1):
 4. Swapchains: `texture_from_raw(VkImage, …, TextureMemory::External)` +
    `Device::create_texture_from_hal::<Vulkan>(…, TextureUses::UNINITIALIZED)`; nunca liberar el
    `VkImage` (lo posee OpenXR).
-5. `unsafe` concentrado en `horizon-xr/src/vulkan.rs` y `xr.rs`, con comentarios `SAFETY` y una
-   única frontera segura (`XrRuntime`, `XrFrame`, `EyeTargets`, `XrInput`). El crate puro actual
-   (`math`, `config`, `input`, `comfort`) no depende de OpenXR/wgpu.
+5. `unsafe` concentrado en `crates/horizon-xr-gpu/src/{context,session,swapchain}.rs`
+   (`create_wgpu_instance`, `create_wgpu_device`, `XrRuntime`, `XrStereoSwapchain`), con
+   comentarios `SAFETY`. El crate puro `crates/horizon-xr` (`math`, `config`, `input`, `comfort`)
+   sigue sin depender de OpenXR/wgpu.
 
 Verificado en el árbol: `third_party/wgpu-hal` ya trae `texture_from_raw`, `device_from_raw`,
-`expose_adapter`, `MULTIVIEW` y `multiview_mask`; `Cargo.lock` no tiene `openxr` (se añade 0.23.0).
+`expose_adapter`, `MULTIVIEW` y `multiview_mask`; `Cargo.lock` ya incluye `openxr 0.23.0`, `ash` y
+`wgpu` para `horizon-xr-gpu`.
 
 ## 2. Rutas de render estéreo
 
 ### A. Objetivo: multiview en una pasada (`VK_KHR_multiview`)
 
 - Una `XrSwapchain` con `arraySize = 2`; textura wgpu `D2Array`; `multiview_mask = 0b11` en cada
-  pase de mundo. En F1 ya está validado el camino Vulkan crudo (probe).
+  pase de mundo. En F1 el camino Vulkan crudo está compilado y verificado estáticamente (no
+  probado aún en visor físico).
 - En Starling exige: `Features::MULTIVIEW` en el device; `multiview_mask: NonZeroU32(3)` en los
   ~87 lugares con `multiview_mask: None`; `Globals` por vista (matrices, `inverse_view`, `aspect`,
   `tan_half_fov`, `view_origin`, `world_view`); shaders de mundo leyendo
@@ -103,9 +108,10 @@ Verificado en el árbol: `third_party/wgpu-hal` ya trae `texture_from_raw`, `dev
   inyección de cámara en `Frame` (yaw/pitch desde orientación XR), acciones de juego (mover,
   snap/smooth turn, ataque/uso, agarre, salto, sneak, inventario, pausa, drop), teletransporte,
   viñeta, calibración de suelo, carga de recursos del usuario y selección de mundo.
-- `crates/horizon-android/src`/`horizon-client/src/android_lib.rs`: segundo entrypoint VR
-  (`starling_vr_on_create`) que marca modo VR antes de `android-activity` y llama a
-  `horizon_client::vr::main`; el `android_main` normal sigue intacto para la build plana.
+- `crates/horizon-client/src/android_lib.rs` (el crate `horizon-android` apunta su `[lib] path`
+  ahí): segundo entrypoint VR (`starling_vr_on_create`) que marca modo VR antes de
+  `android-activity` y llama a `horizon_client::vr::main`; el `android_main` normal sigue intacto
+  para la build plana.
 - `packaging/android/`: variante de manifiesto VR-first (solo `VrGameActivity` con categorías VR +
   `LAUNCHER`, `minSdk 32`, `targetSdk 34`, `supportedDevices`, loader Khronos empaquetado); sin
   reutilizar firma, login ni update de Starling. La build plana no cambia.

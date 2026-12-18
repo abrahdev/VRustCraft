@@ -25,7 +25,7 @@
 > endorsed by the Starling project, Horizon, Mojang or Microsoft. It ships no Minecraft code, assets
 > or data; use your own legally obtained copy of Minecraft: Java Edition.
 
-# Starling
+# VRustCraft (basado en Starling)
 
 **Starling, formerly Horizon Android, is a lightweight port of Minecraft: Java Edition 26.3 to Android.** Co-founded by [JuanLuci](https://github.com/JuanLuci), founder of Starling, and [Vasysik](https://github.com/Vasysik), founder of Horizon Android. It is a fork of [Horizon](https://github.com/ludovic111/horizon), the Java game rewritten in Rust: it reads the same worlds, follows the same rules and generates the same terrain as Java Edition, and is checked against it by differential harnesses. You play it on the files from your own copy of Minecraft; it is free, open source and unofficial. And it runs natively, with no Java virtual machine and no OpenGL translation in between, so it starts fast and plays smoothly on a phone.
 

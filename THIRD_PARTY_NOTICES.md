@@ -632,3 +632,9 @@ OpenXR-SDK-Source release 1.1.65 (`openxr_loader_for_android-1.1.65.aar`), copie
 Copyright (c) 2017-2026 The Khronos Group Inc. and contributors. Licensed under the Apache License,
 Version 2.0 (the full license text is in `packaging/vr/vendor/openxr/LICENSE`); the loader AAR's
 manifest also offers MIT. Source: <https://github.com/KhronosGroup/OpenXR-SDK-Source>.
+
+## OpenXR and ash Rust crates (VRustCraft VR builds)
+
+The VR probe and `horizon-xr-gpu` depend on `openxr` 0.23.0 / `openxr-sys` 0.15.0 (Ralith/openxrs,
+MIT OR Apache-2.0) and `ash` 0.38.0 (Vulkan bindings, Apache-2.0 OR MIT). Their licence texts are
+carried by the crates in Cargo's registry; no source from them is vendored in this repository.

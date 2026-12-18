@@ -8,7 +8,7 @@ Fecha: 2026-12-18. Base: Starling `1541394` + rama `vr/mvp`.
 |---|---|
 | `cargo fmt --check -p horizon-xr -p vr-probe` | OK |
 | `cargo test -p horizon-xr` | 24 tests OK |
-| `cargo test -p vr-probe` (host) | 5 tests OK |
+| `cargo test -p vr-probe` (host) | 7 tests OK (incluye sandbox de bloques) |
 | `cargo clippy -p horizon-xr --all-targets -- -D warnings` | OK |
 | `cargo clippy -p vr-probe --target aarch64-linux-android -- -D warnings` | OK |
 | `cargo check -p horizon-xr --target aarch64-linux-android` | OK |
@@ -101,11 +101,12 @@ corregidos antes de cerrar:
   (antes del bucle principal) no liberan todos los handles parciales (el proceso termina al salir
   `android_main`).
 - El fallback `arraySize=1` es monoscópico; en Quest se espera `arraySize=2`.
-- No hay FFR (`VK_EXT_fragment_density_map` no está en `wgpu-hal`), ni MSAA, ni manos, ni
-  passthrough. No hay HUD/quad layer en el probe.
-- **F2 no está implementado**: el probe no renderiza Minecraft/Starling. `docs/vr/INTEGRATION.md`
-  contiene el plan verificado para inyectar wgpu en OpenXR, el arranque VR-first y los cambios
-  exactos del renderer.
+- No hay FFR (`VK_EXT_fragment_density_map` no está en `wgpu-hal`), ni MSAA, ni passthrough, ni HUD/
+  quad layer en el probe. Los mandos se dibujan como cubos en la pose `grip`.
+- **F2 no está completado**: el probe no renderiza Minecraft/Starling. Existen ya piezas F2:
+  `crates/horizon-xr-gpu` (puente OpenXR↔wgpu, compilado host/Android, sin probar en visor) y
+  `ViewSet::stereo` en el renderer. `docs/vr/INTEGRATION.md` contiene el plan para cablear renderer,
+  bucle VR-first, UI y juego.
 - El APK está firmado con clave de debug generada en `target/vr/debug.keystore`; para publicar
   hay que usar una clave propia y conservarla entre actualizaciones.
 
@@ -114,3 +115,38 @@ corregidos antes de cerrar:
 F1 (probe OpenXR multiview con seguimiento de cabeza y controles básicos), el núcleo VR puro y el
 empaquetado APK instalable pasan la revisión triple estática. La integración del juego Starling
 en VR (F2) y la UI VR (F3) quedan documentadas y planificadas, no completadas.
+
+## Revisión adicional — feature de bloques y puente `horizon-xr-gpu` (2026-12-18)
+
+Tres revisores en paralelo auditaron la feature de colocación/borrado de bloques del probe, el
+ciclo OpenXR/Vulkan completo y el empaquetado/upstream. Fallos encontrados y corregidos:
+
+1. **Flancos de mando perdidos en frames sin tracking**: `XrInput::read` se llamaba antes de
+   `xrLocateViews`; si el frame se descartaba por tracking inválido, el flanco de gatillo/stick ya
+   se había consumido sin aplicar. Ahora el input se lee después de validar foco, swapchain,
+   `locate_views` y flags de pose. Además `XrInput::blur()` rearma los latches en frames sin foco
+   para que una pulsación bajo el menú del sistema no dispare al volver.
+2. **Plano de raycast**: el comentario decía “top face” pero se usaba `BLOCK_HALF`; ahora el rayo
+   intersecta el plano del suelo `y = 0` y el bloque queda apoyado con centro en `y = BLOCK_HALF`.
+3. **NaN/Inf**: `pose_to_glam` exige posición y cuaternión finitos; sticks/triggers se sanean
+   (`unit_analog`, `stick_axis`) y `place_from_ray` rechaza origen/dirección/impacto no finitos.
+4. **Histéresis**: `ComfortConfig::sanitize` y `SnapTurnState::snap_turn_direction` mantienen
+   `release < threshold` (0.95·threshold como máximo en la función pura, `threshold-0.05` en
+   config) para que un stick justo en el umbral no alterne disparo/rearme. Tests actualizados.
+5. **Comprobación muerta**: eliminado `rig.position.y != 0.0` de `place_from_ray`; el límite se
+   documenta como cuadrado ±6 m.
+6. **Empaquetado**: `verify_apk.py` ahora valida paquete/versión exactos, `supportedDevices`,
+   `<queries>` del loader, `hasCode=false`, `excludeFromRecents`, SHA-256 pineado del loader,
+   que no haya otras ABIs, `TemporaryDirectory`, alineación 16 KiB de **todos** los LOAD (no solo
+   del probe) y falla si falta `llvm-readelf`; `build_vr_apk.py` guarda las `.so` sin comprimir
+   (`ZIP_STORED`) para que `zipalign -P 16` las alinee y exige el SHA del loader.
+   Manifiesto: añadido `android:excludeFromRecents="true"`.
+7. **Docs**: corregido que `Cargo.lock` ya incluye `openxr`, la ruta real del entrypoint Android
+   (`crates/horizon-client/src/android_lib.rs`), el estado de `horizon-xr-gpu`, la existencia de
+   cubos de mando y el README raíz renombrado a “VRustCraft (basado en Starling)”. Notices de
+   `openxr`/`ash` añadidos.
+
+Nuevo código F2 (sin probar en visor): `crates/horizon-xr-gpu` (1.200 líneas, `cargo check` OK en
+host y `aarch64-linux-android`, `cargo fmt --check` OK): creación de `VkInstance`/`VkDevice` por
+OpenXR envueltos en wgpu con `wgpu-hal`, `XrRuntime`/`XrSession` y `XrStereoSwapchain` con texturas
+`wgpu` sobre `VkImage` de OpenXR (`TextureMemory::External`, `TextureUses::UNINITIALIZED`).

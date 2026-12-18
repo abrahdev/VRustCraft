@@ -54,7 +54,9 @@ impl SnapTurnState {
         {
             return None;
         }
-        let release = release.clamp(0.0, threshold);
+        // Keep release strictly below threshold so a stick resting exactly on the threshold
+        // cannot alternate between re-arming and firing every frame.
+        let release = release.clamp(0.0, threshold * 0.9);
         if self.disarmed {
             if stick_x.abs() <= release {
                 self.disarmed = false;
