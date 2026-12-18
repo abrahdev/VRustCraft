@@ -1,15 +1,294 @@
-//! Comfort features: snap-turn hysteresis, vignette intensity, teleport arc and floor
-//! calibration.
+//! Comfort features: snap-turn hysteresis, vignette and FOV reduction, walk-in-place step
+//! detection, teleport arc and floor calibration.
 //!
 //! Everything here is pure and time-step driven; the renderer and input layer feed the
-//! results into the camera and the vignette pass.
+//! results into the camera and the vignette pass. Behavior follows the public description in
+//! `docs/vr/VIVECRAFT-REFERENCE.md` (clean-room).
+
+use std::fmt;
 
 use glam::Vec3;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::math::floor_offset;
 
 /// Turn rate (degrees per second) at which the comfort vignette reaches full strength.
 pub const VIGNETTE_FULL_TURN_DPS: f32 = 120.0;
+
+/// Default fraction of the FOV removed at full locomotion speed.
+pub const FOV_REDUCTION_STRENGTH: f32 = 0.25;
+/// Default locomotion speed (blocks/s) at which FOV reduction saturates.
+pub const FOV_REDUCTION_FULL_SPEED: f32 = 5.612;
+/// Hard lower bound for the reduced/base FOV ratio.
+pub const FOV_REDUCTION_MIN_SCALE: f32 = 0.25;
+/// Default eye height target when calibrated in seated mode, in blocks/metres.
+pub const SEATED_EYE_HEIGHT: f32 = 1.52;
+
+/// Whether the player uses standing roomscale controls or a seated/desktop-style setup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComfortMode {
+    #[default]
+    Standing,
+    Seated,
+}
+
+impl ComfortMode {
+    /// Parses a mode name case-insensitively, accepting common aliases.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "standing" | "stand" => Some(Self::Standing),
+            "seated" | "seat" | "sitting" | "sit" => Some(Self::Seated),
+            _ => None,
+        }
+    }
+
+    /// The canonical snake_case name, matching the serde representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standing => "standing",
+            Self::Seated => "seated",
+        }
+    }
+
+    pub const fn is_seated(self) -> bool {
+        matches!(self, Self::Seated)
+    }
+
+    /// Standing mode enables controllers and roomscale interactions; seated disables most
+    /// roomscale features.
+    pub const fn allows_roomscale(self) -> bool {
+        matches!(self, Self::Standing)
+    }
+}
+
+impl fmt::Display for ComfortMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ComfortMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from_name(&raw).unwrap_or_default())
+    }
+}
+
+/// Tuning for the walk-in-place head-bob step detector.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WalkInPlaceConfig {
+    /// Minimum upward/downward head excursion from the last extreme, in metres.
+    pub min_amplitude: f32,
+    /// Retrace absorbed before a peak counts as a step (keeps `min_amplitude - hysteresis`).
+    pub hysteresis: f32,
+    /// Minimum time between counted steps, in seconds.
+    pub min_step_interval_s: f32,
+}
+
+impl Default for WalkInPlaceConfig {
+    fn default() -> Self {
+        Self {
+            min_amplitude: 0.04,
+            hysteresis: 0.01,
+            min_step_interval_s: 0.2,
+        }
+    }
+}
+
+impl WalkInPlaceConfig {
+    /// Clamps amplitude/interval and keeps hysteresis safely below the amplitude.
+    pub fn sanitize(&mut self) {
+        self.min_amplitude = if self.min_amplitude.is_finite() {
+            self.min_amplitude.clamp(0.005, 0.5)
+        } else {
+            0.04
+        };
+        let max_hysteresis = self.min_amplitude * 0.9;
+        self.hysteresis = if self.hysteresis.is_finite() {
+            self.hysteresis.clamp(0.0, max_hysteresis)
+        } else {
+            0.01_f32.min(max_hysteresis)
+        };
+        self.min_step_interval_s = if self.min_step_interval_s.is_finite() {
+            self.min_step_interval_s.clamp(0.0, 2.0)
+        } else {
+            0.2
+        };
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WalkPhase {
+    Rising,
+    Falling,
+}
+
+/// Detects walk-in-place steps from vertical head bob with hysteresis and a cooldown.
+///
+/// Fed the head height relative to the calibrated floor, the detector looks for a full
+/// rise-down oscillation: a rise of at least `min_amplitude` arms the detector, and then a
+/// drop of at least `min_amplitude - hysteresis` counts one step when at least
+/// `min_step_interval_s` has passed since the previous step. After a step the detector resets
+/// at the current low point, so noise around the thresholds cannot double-count.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WalkInPlaceDetector {
+    config: WalkInPlaceConfig,
+    phase: WalkPhase,
+    extreme: Option<f32>,
+    since_step: f32,
+    steps: u32,
+}
+
+impl Default for WalkInPlaceDetector {
+    fn default() -> Self {
+        Self::new(WalkInPlaceConfig::default())
+    }
+}
+
+impl WalkInPlaceDetector {
+    pub fn new(config: WalkInPlaceConfig) -> Self {
+        let mut config = config;
+        config.sanitize();
+        let since_step = config.min_step_interval_s;
+        Self {
+            config,
+            phase: WalkPhase::Rising,
+            extreme: None,
+            since_step,
+            steps: 0,
+        }
+    }
+
+    pub fn config(&self) -> WalkInPlaceConfig {
+        self.config
+    }
+
+    /// Number of steps counted since the last reset.
+    pub fn step_count(&self) -> u32 {
+        self.steps
+    }
+
+    /// Clears the oscillation state and step count.
+    pub fn reset(&mut self) {
+        self.phase = WalkPhase::Rising;
+        self.extreme = None;
+        self.since_step = self.config.min_step_interval_s;
+        self.steps = 0;
+    }
+
+    /// Feeds one head-height sample (metres above the calibrated floor) and `dt` seconds.
+    ///
+    /// Returns `true` when this sample completes a step. Non-finite heights are ignored.
+    pub fn update(&mut self, height: f32, dt: f32) -> bool {
+        if !height.is_finite() {
+            return false;
+        }
+        let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+        let interval = self.config.min_step_interval_s;
+        self.since_step = (self.since_step + dt).min(interval);
+        let Some(extreme) = self.extreme else {
+            self.extreme = Some(height);
+            return false;
+        };
+        let amplitude = self.config.min_amplitude;
+        let retrace = (amplitude - self.config.hysteresis).max(0.0);
+        match self.phase {
+            WalkPhase::Rising => {
+                if height < extreme {
+                    self.extreme = Some(height);
+                } else if height - extreme >= amplitude {
+                    self.phase = WalkPhase::Falling;
+                    self.extreme = Some(height);
+                }
+            }
+            WalkPhase::Falling => {
+                if height > extreme {
+                    self.extreme = Some(height);
+                } else if extreme - height >= retrace {
+                    self.phase = WalkPhase::Rising;
+                    self.extreme = Some(height);
+                    if self.since_step >= interval {
+                        self.since_step = 0.0;
+                        self.steps += 1;
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Comfort-mode helpers for the reduced FOV angle during artificial locomotion.
+///
+/// Returns the base FOV angle in degrees unchanged when not moving, when `speed` is
+/// zero/NaN, or when the reduction strength is zero. Otherwise the reduction follows a
+/// smoothstep of `|speed| / full_speed` so it fades in softly and saturates at `full_speed`
+/// (infinite speed therefore reaches full reduction); the reduced image never shrinks below
+/// [`FOV_REDUCTION_MIN_SCALE`] of the base angle. Non-finite or non-positive angles yield `0`.
+pub fn fov_reduction(angle_deg: f32, speed: f32, moving: bool) -> f32 {
+    fov_reduction_with(
+        angle_deg,
+        speed,
+        moving,
+        FOV_REDUCTION_STRENGTH,
+        FOV_REDUCTION_FULL_SPEED,
+    )
+}
+
+/// Configurable form of [`fov_reduction`] with explicit strength and full-speed constants.
+pub fn fov_reduction_with(
+    angle_deg: f32,
+    speed: f32,
+    moving: bool,
+    strength: f32,
+    full_speed: f32,
+) -> f32 {
+    if !angle_deg.is_finite() || angle_deg <= 0.0 {
+        return 0.0;
+    }
+    let amount = fov_reduction_amount(speed, moving, strength, full_speed);
+    let scale = (1.0 - amount).clamp(FOV_REDUCTION_MIN_SCALE, 1.0);
+    let reduced = angle_deg * scale;
+    if reduced.is_finite() {
+        reduced.clamp(0.0, angle_deg)
+    } else {
+        angle_deg
+    }
+}
+
+/// Applied FOV/overlay reduction fraction in `0..=1` for a locomotion speed.
+///
+/// This is the fraction subtracted from the base FOV angle; the simple [`fov_reduction`]
+/// multiplies the angle by `1 - amount` (floored by [`FOV_REDUCTION_MIN_SCALE`]). Zero when
+/// not moving or when invalid/disabled.
+pub fn fov_reduction_amount(speed: f32, moving: bool, strength: f32, full_speed: f32) -> f32 {
+    if !moving || speed.is_nan() || speed == 0.0 {
+        return 0.0;
+    }
+    let strength = if strength.is_finite() {
+        strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if strength <= 0.0 {
+        return 0.0;
+    }
+    let full_speed = if full_speed.is_finite() && full_speed > 0.0 {
+        full_speed
+    } else {
+        FOV_REDUCTION_FULL_SPEED
+    };
+    let t = (speed.abs() / full_speed).clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    let amount = strength * smooth;
+    amount.clamp(0.0, 1.0 - FOV_REDUCTION_MIN_SCALE)
+}
 
 /// Hysteresis state for snap turning from an analog stick's horizontal axis.
 ///
@@ -123,31 +402,26 @@ fn normalize_direction(direction: Vec3) -> Vec3 {
     }
 }
 
-/// Samples a teleport-aim parabola from `origin` along `direction`.
+/// Shared teleport-aim parabola sampler.
 ///
-/// The horizontal component of `direction` sets the travel direction; the horizontal speed
-/// is `max_distance` per second, so an unobstructed arc ends at `max_distance` after one
-/// second. A direction with no horizontal component (`direction.x == direction.z == 0`)
-/// travels vertically with no horizontal displacement. The vertical speed is the normalized
-/// direction's Y component times `max_distance`, and `gravity` (positive, m/s², falling back
-/// to `9.8` when invalid) bends the arc down. The arc is sampled every `dt` seconds (falling
-/// back to `1/60`), stops at `max_distance` or where it reaches the floor (`y = 0`), and
-/// never produces a sample below `y = 0`. The first sample is always `origin`.
-///
-/// Any finite non-zero direction magnitude is accepted and normalized. A zero/non-finite
-/// direction, a non-positive `max_distance`, or an origin already on or below the floor
-/// returns a single point (`[origin]` when the origin is on or below the floor).
-pub fn teleport_arc(
+/// With `floor` set, the legacy `y = floor` landing plane is applied (public [`teleport_arc`]
+/// keeps `floor = Some(0.0)` for compatibility); with `floor = None`, the parabola is traced
+/// in full world space, including negative Y (world floor is at `-64`, not `0`), and no
+/// implicit floor impact is fabricated.
+fn trace_teleport_arc(
     origin: Vec3,
     direction: Vec3,
     max_distance: f32,
     gravity: f32,
     dt: f32,
+    floor: Option<f32>,
 ) -> Vec<Vec3> {
     if !origin.is_finite() {
         return Vec::new();
     }
-    if origin.y <= 0.0 {
+    if let Some(floor) = floor
+        && origin.y <= floor
+    {
         return vec![origin];
     }
     if !max_distance.is_finite()
@@ -169,7 +443,7 @@ pub fn teleport_arc(
         } else {
             Vec3::ZERO
         };
-    let gravity = if gravity.is_finite() && gravity > 0.0 {
+    let gravity = if gravity.is_finite() && gravity >= 0.0 {
         gravity
     } else {
         9.8
@@ -181,12 +455,14 @@ pub fn teleport_arc(
     };
     let vertical_speed = dir.y * max_distance;
     let height = |t: f32| origin.y + vertical_speed * t - 0.5 * gravity * t * t;
-    // The arc is concave down and starts above zero, so it has at most one root in (0, 1].
-    let ground_hit = if height(1.0) <= 0.0 {
+    // The arc is concave down and starts above the floor, so it has at most one root in (0, 1].
+    let ground_hit = if let Some(floor) = floor
+        && height(1.0) <= floor
+    {
         let (mut lo, mut hi) = (0.0f32, 1.0f32);
         for _ in 0..32 {
             let mid = (lo + hi) * 0.5;
-            if height(mid) > 0.0 {
+            if height(mid) > floor {
                 lo = mid;
             } else {
                 hi = mid;
@@ -201,10 +477,15 @@ pub fn teleport_arc(
         return vec![origin];
     }
     let sample = |t: f32| -> Vec3 {
-        let y = if ground_hit.is_some() && t >= end_time {
-            0.0
-        } else {
-            height(t).max(0.0)
+        let y = match floor {
+            Some(floor) => {
+                if ground_hit.is_some() && t >= end_time {
+                    floor
+                } else {
+                    height(t).max(floor)
+                }
+            }
+            None => height(t),
         };
         let distance = max_distance * t;
         Vec3::new(
@@ -214,27 +495,76 @@ pub fn teleport_arc(
         )
     };
     const MAX_STEPS: usize = 10_000;
-    let max_points = if (end_time / dt).is_finite() {
-        ((end_time / dt).ceil() as usize).min(MAX_STEPS)
+    // Scale the step so the whole arc to `end_time` is always covered, even for a tiny `dt`:
+    // never truncate the loop and then jump straight to `end_time` (which would skip
+    // intermediate collision segments for callers like `plan_teleport`).
+    let raw_steps = end_time / dt;
+    let steps = if raw_steps.is_finite() && raw_steps >= 0.0 {
+        (raw_steps.ceil().max(1.0) as usize).min(MAX_STEPS)
     } else {
         MAX_STEPS
     };
-    let mut points = Vec::with_capacity(max_points + 2);
+    let step = end_time / steps as f32;
+    let mut points = Vec::with_capacity(steps + 1);
     points.push(origin);
-    let mut t = dt;
-    let mut steps = 0usize;
-    while t < end_time - 1e-6 && steps < MAX_STEPS {
-        points.push(sample(t));
-        t += dt;
-        steps += 1;
-    }
-    let last_point = sample(end_time);
-    if let Some(previous) = points.last()
-        && (*previous - last_point).length_squared() > 1e-12
-    {
-        points.push(last_point);
+    for index in 1..=steps {
+        let t = if index == steps {
+            end_time
+        } else {
+            index as f32 * step
+        };
+        let point = sample(t);
+        if point.is_finite() {
+            points.push(point);
+        }
     }
     points
+}
+
+/// Traces a gravity-bent teleport arc in world space without any implicit `y = 0` floor.
+///
+/// This is the arc used by [`crate::locomotion::plan_teleport`]: it supports negative Y origins
+/// and never invents a floor landing. The collision callback is responsible for reporting
+/// real world surfaces (or none, as in the void/End).
+pub(crate) fn teleport_arc_world(
+    origin: Vec3,
+    direction: Vec3,
+    max_distance: f32,
+    gravity: f32,
+    dt: f32,
+) -> Vec<Vec3> {
+    trace_teleport_arc(origin, direction, max_distance, gravity, dt, None)
+}
+
+/// Samples a teleport-aim parabola from `origin` along `direction`.
+///
+/// The horizontal component of `direction` sets the travel direction; the horizontal speed
+/// is `max_distance` per second, so an unobstructed arc ends at `max_distance` after one
+/// second. A direction with no horizontal component (`direction.x == direction.z == 0`)
+/// travels vertically with no horizontal displacement. The vertical speed is the normalized
+/// direction's Y component times `max_distance`, and `gravity` (positive, m/s², falling back
+/// to `9.8` when invalid) bends the arc down. The arc is sampled every `dt` seconds (falling
+/// back to `1/60`); when `dt` would need more than 10 000 samples the step is scaled so the
+/// whole arc through `end_time` is still sampled without gaps. The arc stops at
+/// `max_distance` or where it reaches the floor (`y = 0`), and never produces a sample below
+/// `y = 0`. The first sample is always `origin`.
+///
+/// Any finite non-zero direction magnitude is accepted and normalized. A zero/non-finite
+/// direction, a non-positive `max_distance`, or an origin already on or below the floor
+/// returns a single point (`[origin]` when the origin is on or below the floor).
+pub fn teleport_arc(
+    origin: Vec3,
+    direction: Vec3,
+    max_distance: f32,
+    gravity: f32,
+    dt: f32,
+) -> Vec<Vec3> {
+    let gravity = if gravity.is_finite() && gravity > 0.0 {
+        gravity
+    } else {
+        9.8
+    };
+    trace_teleport_arc(origin, direction, max_distance, gravity, dt, Some(0.0))
 }
 
 /// Floor calibration offset for a measured eye height in world space.
@@ -244,6 +574,19 @@ pub fn teleport_arc(
 /// `ComfortConfig::floor_height_offset`.
 pub fn calibrate_floor(eye_height_world: f32, target_height: f32) -> f32 {
     floor_offset(target_height, eye_height_world)
+}
+
+/// Applies a stored floor-height offset to a measured tracked eye height.
+pub fn calibrated_eye_height(measured_eye_height: f32, floor_height_offset: f32) -> f32 {
+    if !measured_eye_height.is_finite() {
+        return 0.0;
+    }
+    let offset = if floor_height_offset.is_finite() {
+        floor_height_offset
+    } else {
+        0.0
+    };
+    measured_eye_height + offset
 }
 
 #[cfg(test)]
@@ -379,6 +722,30 @@ mod tests {
     }
 
     #[test]
+    fn teleport_arc_scales_tiny_dt_without_skipping_the_end() {
+        let origin = Vec3::new(0.0, 1.6, 0.0);
+        let max = 12.0f32;
+        let points = teleport_arc(origin, Vec3::Z, max, 9.8, 1e-9);
+        assert!(points.len() <= 10_001, "too many samples: {}", points.len());
+        assert!(points.len() > 100, "arc was truncated: {}", points.len());
+        assert!(points.iter().all(|point| point.is_finite()));
+        assert_eq!(points[0], origin);
+        let last = *points.last().expect("non-empty arc");
+        assert_close(last.y, 0.0, 1e-6);
+        // Consecutive samples stay close together; no giant jump to `end_time`.
+        let mut max_step = 0.0f32;
+        for pair in points.windows(2) {
+            assert!(pair[1].z >= pair[0].z, "not monotonic: {pair:?}");
+            max_step = max_step.max((pair[1] - pair[0]).length());
+        }
+        let total = (last - origin).length();
+        assert!(
+            max_step < total / 100.0,
+            "arc jumped from a truncated loop to the end: max_step {max_step}, total {total}"
+        );
+    }
+
+    #[test]
     fn calibrate_floor_offsets_measured_eye_height() {
         assert_close(calibrate_floor(1.5, 1.62), 0.12, 1e-6);
         assert_close(calibrate_floor(1.8, 1.62), -0.18, 1e-6);
@@ -386,6 +753,30 @@ mod tests {
         assert_eq!(calibrate_floor(f32::NAN, 1.62), 0.0);
         let measured = 1.4;
         assert_close(measured + calibrate_floor(measured, 1.62), 1.62, 1e-6);
+    }
+
+    #[test]
+    fn teleport_arc_keeps_samples_for_tiny_max_distance_and_underflowed_steps() {
+        let origin = Vec3::new(0.0, 1.6, 0.0);
+        // Tiny max distances used to be wiped out by a fixed 1e-6 distance dedupe.
+        for max in [1e-6f32, 1e-9f32] {
+            let points = teleport_arc(origin, Vec3::Z, max, 9.8, 1.0 / 60.0);
+            assert!(points.len() > 10, "max {max}: only {} points", points.len());
+            assert_eq!(points[0], origin);
+            assert!(points.iter().all(|point| point.is_finite()));
+            let last = *points.last().expect("non-empty arc");
+            assert!(last.z > origin.z, "max {max}: did not advance: {last:?}");
+            assert!(last.z <= max * 1.001, "max {max}: overshoot {last:?}");
+        }
+        // end_time / dt that underflows to 0.0 must clamp to one step, not MAX_STEPS.
+        let underflow = teleport_arc(Vec3::new(0.0, 1.0, 0.0), Vec3::Z, 10.0, f32::MAX, f32::MAX);
+        assert!(
+            underflow.len() <= 2,
+            "underflowed steps produced {} samples",
+            underflow.len()
+        );
+        assert_eq!(underflow[0], Vec3::new(0.0, 1.0, 0.0));
+        assert!(underflow.iter().all(|point| point.is_finite()));
     }
 
     #[test]
@@ -426,5 +817,179 @@ mod tests {
             teleport_arc(underground, Vec3::Z, max, 9.8, 0.1),
             vec![underground]
         );
+    }
+
+    #[test]
+    fn fov_reduction_fades_in_with_speed_and_clamps() {
+        let base = 100.0f32;
+        // Still or not moving: unchanged.
+        assert_eq!(fov_reduction(base, 0.0, true), base);
+        assert_eq!(fov_reduction(base, 5.0, false), base);
+        assert_eq!(fov_reduction(base, f32::NAN, true), base);
+        // Saturation at the full-speed constant removes the default strength.
+        assert_close(
+            fov_reduction(base, FOV_REDUCTION_FULL_SPEED, true),
+            base * (1.0 - FOV_REDUCTION_STRENGTH),
+            1e-4,
+        );
+        assert_close(
+            fov_reduction(base, 1000.0, true),
+            base * (1.0 - FOV_REDUCTION_STRENGTH),
+            1e-4,
+        );
+        // Infinite speed saturates the reduction just like any finite speed past full speed.
+        assert_close(
+            fov_reduction(base, f32::INFINITY, true),
+            base * (1.0 - FOV_REDUCTION_STRENGTH),
+            1e-4,
+        );
+        assert_close(
+            fov_reduction_amount(f32::INFINITY, true, 1.0, 1.0),
+            1.0 - FOV_REDUCTION_MIN_SCALE,
+            1e-4,
+        );
+        // Hard floor: even an extreme strength keeps at least the minimum scale.
+        assert_close(
+            fov_reduction_with(base, 1000.0, true, 1.0, 1.0),
+            base * FOV_REDUCTION_MIN_SCALE,
+            1e-4,
+        );
+        // Monotonic with speed, smooth near rest, and symmetric in speed sign.
+        let speeds = [0.5, 1.0, 2.0, 3.5, 5.612];
+        let values: Vec<f32> = speeds
+            .iter()
+            .map(|&speed| fov_reduction(base, speed, true))
+            .collect();
+        for pair in values.windows(2) {
+            assert!(pair[1] < pair[0], "{values:?}");
+        }
+        assert!(values[0] < base);
+        let near_rest = fov_reduction_amount(0.1, true, 0.25, 5.612);
+        assert!(near_rest > 0.0);
+        assert!(near_rest < 0.25 * (0.1 / 5.612));
+        assert_eq!(
+            fov_reduction(base, 2.0, true),
+            fov_reduction(base, -2.0, true)
+        );
+        // Invalid angles, strengths and full speeds are safe.
+        assert_eq!(fov_reduction(0.0, 5.0, true), 0.0);
+        assert_eq!(fov_reduction(-10.0, 5.0, true), 0.0);
+        assert_eq!(fov_reduction(f32::NAN, 5.0, true), 0.0);
+        assert_eq!(fov_reduction_with(base, 5.0, true, 0.0, 5.0), base);
+        assert_eq!(fov_reduction_with(base, 5.0, true, f32::NAN, 5.0), base);
+        assert!(fov_reduction_with(base, 5.612, true, 0.25, f32::NAN) < base);
+        assert!(fov_reduction_with(base, 5.612, true, 0.25, -1.0) < base);
+        // Never enlarges FOV even with negative strength.
+        assert_eq!(fov_reduction_with(base, 5.0, true, -2.0, 5.0), base);
+        assert_eq!(fov_reduction_amount(2.0, false, 0.25, 5.612), 0.0);
+        assert_eq!(
+            fov_reduction_amount(2.0, true, 0.25, 0.0),
+            fov_reduction_amount(2.0, true, 0.25, FOV_REDUCTION_FULL_SPEED)
+        );
+    }
+
+    #[test]
+    fn walk_in_place_detector_counts_hysteresis_filtered_steps() {
+        let config = WalkInPlaceConfig {
+            min_amplitude: 0.04,
+            hysteresis: 0.01,
+            min_step_interval_s: 0.2,
+        };
+        let mut detector = WalkInPlaceDetector::new(config);
+        let dt = 0.05;
+        // Small jitter around the baseline never arms a step.
+        for height in [1.00, 1.02, 0.99, 1.021, 1.0, 1.03, 0.995] {
+            assert!(!detector.update(height, dt), "jitter at {height}");
+        }
+        // A full rise above the low arms the detector; a drop below
+        // min_amplitude - hysteresis counts exactly one step.
+        assert!(!detector.update(1.0, dt));
+        assert!(!detector.update(1.02, dt));
+        assert!(!detector.update(1.041, dt));
+        // Drop not big enough (only 0.02) does not count.
+        assert!(!detector.update(1.021, dt));
+        // A slight rebound does not reset the peak; dropping enough then counts.
+        assert!(!detector.update(1.045, dt));
+        assert!(detector.update(1.0, dt));
+        assert_eq!(detector.step_count(), 1);
+        // Noise around the low point cannot double-count without a fresh full rise.
+        assert!(!detector.update(1.01, dt));
+        assert!(!detector.update(0.99, dt));
+        assert!(!detector.update(1.02, dt));
+        assert_eq!(detector.step_count(), 1);
+
+        // Cooldown: a rapid oscillation before the interval is not counted.
+        let mut fast = WalkInPlaceDetector::new(WalkInPlaceConfig {
+            min_amplitude: 0.02,
+            hysteresis: 0.0,
+            min_step_interval_s: 0.5,
+        });
+        let mut counted = 0;
+        for _ in 0..4 {
+            fast.update(0.0, 0.05);
+            if fast.update(0.03, 0.05) {
+                counted += 1;
+            }
+            if fast.update(0.0, 0.05) {
+                counted += 1;
+            }
+        }
+        assert_eq!(counted, 1);
+        assert_eq!(fast.step_count(), counted);
+        let before = fast.step_count();
+        // Wait past the cooldown, then complete a full cycle.
+        for _ in 0..10 {
+            fast.update(0.0, 0.05);
+        }
+        assert!(!fast.update(0.03, 0.05));
+        assert!(fast.update(0.0, 0.05));
+        assert_eq!(fast.step_count(), before + 1);
+        fast.reset();
+        assert_eq!(fast.step_count(), 0);
+        // Non-finite input is ignored.
+        let mut invalid = WalkInPlaceDetector::default();
+        assert!(!invalid.update(f32::NAN, 0.1));
+        assert!(!invalid.update(1.0, f32::NAN));
+        assert_eq!(invalid.step_count(), 0);
+        // Sanitize keeps hysteresis below the amplitude.
+        let mut sanitized = WalkInPlaceConfig {
+            min_amplitude: -1.0,
+            hysteresis: 99.0,
+            min_step_interval_s: f32::NAN,
+        };
+        sanitized.sanitize();
+        assert_eq!(sanitized.min_amplitude, 0.005);
+        assert!(sanitized.hysteresis <= sanitized.min_amplitude * 0.9 + 1e-6);
+        assert_eq!(sanitized.min_step_interval_s, 0.2);
+    }
+
+    #[test]
+    fn comfort_mode_names_and_calibrated_height() {
+        for (raw, expected) in [
+            ("standing", ComfortMode::Standing),
+            (" Standing ", ComfortMode::Standing),
+            ("stand", ComfortMode::Standing),
+            ("seated", ComfortMode::Seated),
+            ("SEATED", ComfortMode::Seated),
+            ("sit", ComfortMode::Seated),
+            ("unknown", ComfortMode::Standing),
+        ] {
+            let json = serde_json::to_string(raw).expect("encode mode string");
+            let parsed: ComfortMode = serde_json::from_str(&json).expect("decode mode");
+            assert_eq!(parsed, expected, "raw {raw:?}");
+            assert_eq!(
+                parsed.as_str(),
+                serde_json::to_value(parsed).unwrap().as_str().unwrap()
+            );
+        }
+        assert!(!ComfortMode::Standing.is_seated());
+        assert!(ComfortMode::Standing.allows_roomscale());
+        assert!(ComfortMode::Seated.is_seated());
+        assert!(!ComfortMode::Seated.allows_roomscale());
+        assert_eq!(ComfortMode::Seated.to_string(), "seated");
+        assert_eq!(SEATED_EYE_HEIGHT, 1.52);
+        assert_close(calibrated_eye_height(1.5, 0.12), 1.62, 1e-6);
+        assert_eq!(calibrated_eye_height(f32::NAN, 0.5), 0.0);
+        assert_eq!(calibrated_eye_height(1.5, f32::NAN), 1.5);
     }
 }

@@ -22,9 +22,12 @@
 //! | Menu (either) | [`GameAction::Pause`] |
 //! | Oculus (either) | [`GameAction::Back`] (system Menu/Back) |
 //! | right stick click | [`GameAction::Sneak`] |
+//! | left stick click | [`GameAction::Teleport`] |
+//! | both stick clicks | [`GameAction::Radial`] (takes priority over the single clicks) |
 //!
-//! All bindings live in serde-serializable [`InputConfig`] and can be overridden or
-//! disabled (`null`) from JSON.
+//! [`resolve_input`] combines [`action_bits`], [`movement_axes`] and [`look_axes`] into one
+//! [`ResolvedInput`] sample per frame. All bindings live in serde-serializable
+//! [`InputConfig`] and can be overridden or disabled (`null`) from JSON.
 
 use std::fmt;
 use std::str::FromStr;
@@ -291,6 +294,8 @@ pub struct ActionBindings {
     pub menu: Option<GameAction>,
     pub oculus: Option<GameAction>,
     pub right_stick_click: Option<GameAction>,
+    pub left_stick_click: Option<GameAction>,
+    pub both_stick_clicks: Option<GameAction>,
 }
 
 impl Default for ActionBindings {
@@ -309,6 +314,8 @@ impl Default for ActionBindings {
             menu: Some(GameAction::Pause),
             oculus: Some(GameAction::Back),
             right_stick_click: Some(GameAction::Sneak),
+            left_stick_click: Some(GameAction::Teleport),
+            both_stick_clicks: Some(GameAction::Radial),
         }
     }
 }
@@ -350,13 +357,35 @@ impl InputConfig {
     }
 
     pub fn move_vector(&self, frame: &VrInputFrame) -> [f32; 2] {
-        let deadzone = sanitize_range(self.deadzone, 0.15, 0.0, 0.9);
-        move_vector(frame.left_stick, deadzone)
+        self.movement_axes(frame)
+    }
+
+    /// Deadzoned movement axes `[strafe right, forward]` after applying the bindings.
+    pub fn movement_axes(&self, frame: &VrInputFrame) -> [f32; 2] {
+        movement_axes(self, frame)
+    }
+
+    /// Deadzoned look axes `[yaw, pitch]` after applying the bindings.
+    pub fn look_axes(&self, frame: &VrInputFrame) -> [f32; 2] {
+        look_axes(self, frame)
     }
 
     pub fn look_delta(&self, frame: &VrInputFrame, speed_rad_s: f32, dt: f32) -> [f32; 2] {
-        let deadzone = sanitize_range(self.deadzone, 0.15, 0.0, 0.9);
-        look_delta(frame.right_stick, deadzone, speed_rad_s, dt)
+        if !speed_rad_s.is_finite() || !dt.is_finite() || speed_rad_s <= 0.0 || dt <= 0.0 {
+            return [0.0, 0.0];
+        }
+        let look = self.look_axes(frame);
+        let delta = [look[0] * speed_rad_s * dt, look[1] * speed_rad_s * dt];
+        if delta[0].is_finite() && delta[1].is_finite() {
+            delta
+        } else {
+            [0.0, 0.0]
+        }
+    }
+
+    /// Resolves actions and axes for one frame in a single call.
+    pub fn resolve(&self, frame: &VrInputFrame) -> ResolvedInput {
+        resolve_input(self, frame)
     }
 }
 
@@ -469,18 +498,25 @@ fn action_bits_with_analog(
     let bindings = &config.bindings;
     let mut bits = 0u32;
 
-    let movement = move_vector(frame.left_stick, deadzone);
-    or_action(
-        &mut bits,
-        bindings.left_stick,
-        movement[0] != 0.0 || movement[1] != 0.0,
-    );
-    let look = apply_radial_deadzone(frame.right_stick, deadzone);
-    or_action(
-        &mut bits,
-        bindings.right_stick,
-        look[0] != 0.0 || look[1] != 0.0,
-    );
+    let left_stick = apply_radial_deadzone(frame.left_stick, deadzone);
+    let right_stick = apply_radial_deadzone(frame.right_stick, deadzone);
+    let left_action = bindings.left_stick;
+    let right_action = bindings.right_stick;
+    if let Some(action) = left_action {
+        let held = if right_action == Some(action) {
+            let combined = combine_sticks(left_stick, right_stick);
+            combined[0] != 0.0 || combined[1] != 0.0
+        } else {
+            left_stick[0] != 0.0 || left_stick[1] != 0.0
+        };
+        or_action(&mut bits, Some(action), held);
+    }
+    if let Some(action) = right_action
+        && right_action != left_action
+    {
+        let held = right_stick[0] != 0.0 || right_stick[1] != 0.0;
+        or_action(&mut bits, Some(action), held);
+    }
 
     or_action(&mut bits, bindings.left_trigger, analog_down[0]);
     or_action(&mut bits, bindings.left_grip, analog_down[1]);
@@ -519,11 +555,14 @@ fn action_bits_with_analog(
         frame.is_pressed(VrHand::Left, VrButton::Oculus)
             || frame.is_pressed(VrHand::Right, VrButton::Oculus),
     );
-    or_action(
-        &mut bits,
-        bindings.right_stick_click,
-        frame.is_pressed(VrHand::Right, VrButton::StickClick),
-    );
+    let left_click = frame.is_pressed(VrHand::Left, VrButton::StickClick);
+    let right_click = frame.is_pressed(VrHand::Right, VrButton::StickClick);
+    if left_click && right_click && bindings.both_stick_clicks.is_some() {
+        or_action(&mut bits, bindings.both_stick_clicks, true);
+    } else {
+        or_action(&mut bits, bindings.left_stick_click, left_click);
+        or_action(&mut bits, bindings.right_stick_click, right_click);
+    }
 
     bits
 }
@@ -544,6 +583,83 @@ pub fn action_bits(config: &InputConfig, frame: &VrInputFrame) -> u32 {
         grip_down(frame, VrHand::Right, threshold),
     ];
     action_bits_with_analog(config, frame, analog_down)
+}
+
+/// Sums two deadzoned stick readings and clamps the result to the unit circle.
+fn combine_sticks(first: [f32; 2], second: [f32; 2]) -> [f32; 2] {
+    let sum = [first[0] + second[0], first[1] + second[1]];
+    if !sum[0].is_finite() || !sum[1].is_finite() {
+        return [0.0, 0.0];
+    }
+    let length_squared = sum[0] * sum[0] + sum[1] * sum[1];
+    if length_squared > 1.0 {
+        let length = length_squared.sqrt();
+        [sum[0] / length, sum[1] / length]
+    } else {
+        sum
+    }
+}
+
+fn bound_stick(config: &InputConfig, frame: &VrInputFrame, action: GameAction) -> Option<[f32; 2]> {
+    let deadzone = sanitize_range(config.deadzone, 0.15, 0.0, 0.9);
+    let left_bound = config.bindings.left_stick == Some(action);
+    let right_bound = config.bindings.right_stick == Some(action);
+    match (left_bound, right_bound) {
+        (false, false) => None,
+        (true, false) => Some(apply_radial_deadzone(frame.left_stick, deadzone)),
+        (false, true) => Some(apply_radial_deadzone(frame.right_stick, deadzone)),
+        (true, true) => Some(combine_sticks(
+            apply_radial_deadzone(frame.left_stick, deadzone),
+            apply_radial_deadzone(frame.right_stick, deadzone),
+        )),
+    }
+}
+
+/// Deadzoned movement axes `[strafe right, forward]` for the stick(s) bound to
+/// [`GameAction::Move`].
+///
+/// When both sticks are bound to Move their deadzoned readings are summed and clamped to the
+/// unit circle; `action_bits` uses the same combined rule, so either stick alone moves at full
+/// range and opposite equal deflections cancel coherently. Returns `[0.0, 0.0]` when neither
+/// stick is bound to Move.
+pub fn movement_axes(config: &InputConfig, frame: &VrInputFrame) -> [f32; 2] {
+    bound_stick(config, frame, GameAction::Move).unwrap_or([0.0, 0.0])
+}
+
+/// Deadzoned look axes `[yaw right, pitch up]` for the stick(s) bound to
+/// [`GameAction::Turn`].
+///
+/// Follows the same combined-stick rule as [`movement_axes`]. Returns `[0.0, 0.0]` when
+/// neither stick is bound to Turn.
+pub fn look_axes(config: &InputConfig, frame: &VrInputFrame) -> [f32; 2] {
+    bound_stick(config, frame, GameAction::Turn).unwrap_or([0.0, 0.0])
+}
+
+/// Actions and axes resolved from one [`VrInputFrame`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ResolvedInput {
+    /// Held actions as a bitmask of [`GameAction::bit`] values.
+    pub actions: u32,
+    /// Deadzoned movement axes `[strafe right, forward]`, magnitude `0..=1`.
+    pub movement: [f32; 2],
+    /// Deadzoned look axes `[yaw right, pitch up]`, magnitude `0..=1`.
+    pub look: [f32; 2],
+}
+
+impl ResolvedInput {
+    /// Whether the resolved actions include `action`.
+    pub fn is_pressed(&self, action: GameAction) -> bool {
+        self.actions & action.bit() != 0
+    }
+}
+
+/// Resolves [`VrInputFrame`] through `config` into actions and deadzoned axes.
+pub fn resolve_input(config: &InputConfig, frame: &VrInputFrame) -> ResolvedInput {
+    ResolvedInput {
+        actions: action_bits(config, frame),
+        movement: movement_axes(config, frame),
+        look: look_axes(config, frame),
+    }
 }
 
 /// Per-control analog trigger/grip hysteresis state.
@@ -697,6 +813,8 @@ mod tests {
         assert_eq!(bindings.menu, Some(GameAction::Pause));
         assert_eq!(bindings.oculus, Some(GameAction::Back));
         assert_eq!(bindings.right_stick_click, Some(GameAction::Sneak));
+        assert_eq!(bindings.left_stick_click, Some(GameAction::Teleport));
+        assert_eq!(bindings.both_stick_clicks, Some(GameAction::Radial));
 
         let bits = |frame: VrInputFrame| action_bits(&config, &frame);
         assert_eq!(bits(VrInputFrame::default()), 0);
@@ -778,6 +896,18 @@ mod tests {
             bits(VrInputFrame::default().with_pressed(VrHand::Right, VrButton::StickClick)),
             GameAction::Sneak.bit()
         );
+        assert_eq!(
+            bits(VrInputFrame::default().with_pressed(VrHand::Left, VrButton::StickClick)),
+            GameAction::Teleport.bit()
+        );
+        assert_eq!(
+            bits(
+                VrInputFrame::default()
+                    .with_pressed(VrHand::Left, VrButton::StickClick)
+                    .with_pressed(VrHand::Right, VrButton::StickClick)
+            ),
+            GameAction::Radial.bit()
+        );
         // Digital trigger/grip bits mirror the analog inputs.
         assert_eq!(
             bits(VrInputFrame::default().with_pressed(VrHand::Right, VrButton::Trigger)),
@@ -790,10 +920,6 @@ mod tests {
         // Hand-specific buttons don't fire from the wrong controller.
         assert_eq!(
             bits(VrInputFrame::default().with_pressed(VrHand::Left, VrButton::A)),
-            0
-        );
-        assert_eq!(
-            bits(VrInputFrame::default().with_pressed(VrHand::Left, VrButton::StickClick)),
             0
         );
         assert_eq!(
@@ -1113,5 +1239,164 @@ mod tests {
         let error = "warp".parse::<GameAction>().expect_err("unknown action");
         assert_eq!(error.input(), "warp");
         assert!(error.to_string().contains("warp"));
+    }
+
+    #[test]
+    fn stick_clicks_map_to_sneak_teleport_and_radial_chord() {
+        let config = InputConfig::default();
+        let left = VrInputFrame::default().with_pressed(VrHand::Left, VrButton::StickClick);
+        let right = VrInputFrame::default().with_pressed(VrHand::Right, VrButton::StickClick);
+        let both = VrInputFrame::default()
+            .with_pressed(VrHand::Left, VrButton::StickClick)
+            .with_pressed(VrHand::Right, VrButton::StickClick);
+        assert_eq!(action_bits(&config, &left), GameAction::Teleport.bit());
+        assert_eq!(action_bits(&config, &right), GameAction::Sneak.bit());
+        // Both clicks fire only the chord action, not Teleport | Sneak.
+        assert_eq!(action_bits(&config, &both), GameAction::Radial.bit());
+
+        // Clearing the chord falls back to the individual click bindings.
+        let fallback: InputConfig =
+            serde_json::from_str(r#"{"bindings": {"both_stick_clicks": null}}"#)
+                .expect("valid override");
+        assert_eq!(fallback.bindings.both_stick_clicks, None);
+        assert_eq!(
+            fallback.bindings.left_stick_click,
+            Some(GameAction::Teleport)
+        );
+        assert_eq!(
+            action_bits(&fallback, &both),
+            GameAction::Teleport.bit() | GameAction::Sneak.bit()
+        );
+        // A custom single binding can replace teleport.
+        let custom: InputConfig =
+            serde_json::from_str(r#"{"bindings": {"left_stick_click": "inventory"}}"#)
+                .expect("valid override");
+        assert_eq!(action_bits(&custom, &left), GameAction::Inventory.bit());
+    }
+
+    #[test]
+    fn axes_and_resolve_follow_bindings_and_deadzone() {
+        let config = InputConfig {
+            deadzone: 0.2,
+            ..InputConfig::default()
+        };
+        let frame = VrInputFrame {
+            left_stick: [0.6, 0.0],
+            right_stick: [0.0, -0.5],
+            right_trigger: 0.8,
+            ..Default::default()
+        };
+        let movement = movement_axes(&config, &frame);
+        assert_close(movement[0], 0.5, 1e-6);
+        assert_eq!(movement[1], 0.0);
+        let look = look_axes(&config, &frame);
+        assert_eq!(look[0], 0.0);
+        assert_close(look[1], -0.375, 1e-6);
+        assert_eq!(config.movement_axes(&frame), movement);
+        assert_eq!(config.look_axes(&frame), look);
+        // Methods delegate to the same bound axes.
+        assert_eq!(config.move_vector(&frame), movement);
+        let delta = config.look_delta(&frame, 90f32.to_radians(), 0.5);
+        assert_close(delta[1], -0.375 * 90f32.to_radians() * 0.5, 1e-6);
+
+        let resolved = resolve_input(&config, &frame);
+        assert_eq!(resolved, config.resolve(&frame));
+        assert_eq!(
+            resolved.actions,
+            GameAction::Move.bit() | GameAction::Turn.bit() | GameAction::Attack.bit()
+        );
+        assert!(resolved.is_pressed(GameAction::Attack));
+        assert!(!resolved.is_pressed(GameAction::Jump));
+        assert_eq!(resolved.movement, movement);
+        assert_eq!(resolved.look, look);
+
+        // Swapping bindings swaps which stick feeds each axis.
+        let swapped = InputConfig {
+            bindings: ActionBindings {
+                left_stick: Some(GameAction::Turn),
+                right_stick: Some(GameAction::Move),
+                ..ActionBindings::default()
+            },
+            ..InputConfig::default()
+        };
+        let swapped_move = swapped.movement_axes(&frame);
+        assert_close(swapped_move[1], -(0.5 - 0.15) / 0.85, 1e-6);
+        let swapped_look = swapped.look_axes(&frame);
+        assert_close(swapped_look[0], (0.6 - 0.15) / 0.85, 1e-6);
+        assert_eq!(swapped.look_axes(&frame)[1], 0.0);
+
+        // Unbinding both sticks disables both axes and actions.
+        let unbound: InputConfig =
+            serde_json::from_str(r#"{"bindings": {"left_stick": null, "right_stick": null}}"#)
+                .expect("valid override");
+        assert_eq!(unbound.movement_axes(&frame), [0.0, 0.0]);
+        assert_eq!(unbound.look_axes(&frame), [0.0, 0.0]);
+        assert_eq!(unbound.look_delta(&frame, 1.0, 0.1), [0.0, 0.0]);
+        assert_eq!(action_bits(&unbound, &frame), GameAction::Attack.bit());
+        // Invalid inputs collapse to zero axes instead of NaN.
+        let broken = VrInputFrame {
+            left_stick: [f32::NAN, 1.0],
+            right_stick: [f32::INFINITY, 0.0],
+            ..Default::default()
+        };
+        assert_eq!(movement_axes(&config, &broken), [0.0, 0.0]);
+        assert_eq!(look_axes(&config, &broken), [0.0, 0.0]);
+        assert_eq!(config.look_delta(&broken, f32::NAN, 0.1), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn both_sticks_bound_to_move_combine_and_match_action_bits() {
+        let config = InputConfig {
+            deadzone: 0.0,
+            bindings: ActionBindings {
+                right_stick: Some(GameAction::Move),
+                ..ActionBindings::default()
+            },
+            ..InputConfig::default()
+        };
+        // Deflecting only the right stick moves and marks Move, matching movement_axes.
+        let right_only = VrInputFrame {
+            right_stick: [1.0, 0.0],
+            ..Default::default()
+        };
+        assert_eq!(config.movement_axes(&right_only), [1.0, 0.0]);
+        assert_eq!(action_bits(&config, &right_only), GameAction::Move.bit());
+        let left_only = VrInputFrame {
+            left_stick: [0.0, 0.5],
+            ..Default::default()
+        };
+        assert_eq!(config.movement_axes(&left_only), [0.0, 0.5]);
+        assert_eq!(action_bits(&config, &left_only), GameAction::Move.bit());
+        // Summed sticks clamp to the unit circle instead of exceeding stick range.
+        let both = VrInputFrame {
+            left_stick: [0.0, 0.8],
+            right_stick: [0.0, 0.8],
+            ..Default::default()
+        };
+        let movement = config.movement_axes(&both);
+        assert_close(movement[0], 0.0, 1e-6);
+        assert_close(movement[1], 1.0, 1e-6);
+        assert_eq!(action_bits(&config, &both), GameAction::Move.bit());
+        // Opposite equal deflections cancel in both axes and action bits coherently.
+        let opposite = VrInputFrame {
+            left_stick: [0.5, 0.0],
+            right_stick: [-0.5, 0.0],
+            ..Default::default()
+        };
+        assert_eq!(config.movement_axes(&opposite), [0.0, 0.0]);
+        assert_eq!(action_bits(&config, &opposite), 0);
+        // The same rule applies to Turn when both sticks are bound there.
+        let turn_both = InputConfig {
+            deadzone: 0.0,
+            bindings: ActionBindings {
+                left_stick: Some(GameAction::Turn),
+                right_stick: Some(GameAction::Turn),
+                ..ActionBindings::default()
+            },
+            ..InputConfig::default()
+        };
+        assert_eq!(turn_both.look_axes(&right_only), [1.0, 0.0]);
+        assert_eq!(action_bits(&turn_both, &right_only), GameAction::Turn.bit());
+        assert_eq!(turn_both.movement_axes(&right_only), [0.0, 0.0]);
     }
 }
