@@ -1,0 +1,86 @@
+<!-- Fuente: https://raw.githubusercontent.com/KhronosGroup/OpenXR-Docs/18ebc0374da23c020ef4c949f9b144ffae6160ef/specification/sources/openxr.adoc
+     Descargado: 2026-12-18. Documentación pública; ver docs/vr/references/README.md -->
+
+// Copyright (c) 2017-2026 The Khronos Group Inc.
+//
+// SPDX-License-Identifier: CC-BY-4.0
+
+// Core versions and extensions to enable
+// Must be included before the header and attribs.adoc
+include::{generated}/specattribs.adoc[]
+
+= The OpenXR™ {revnumber} Specification {apititle}
+:regtitle: pass:q,r[^®^]
+The Khronos{regtitle} OpenXR Working Group
+:data-uri:
+:icons: font
+:toc2:
+:toclevels: 2
+:max-width: 100
+:numbered:
+:imagewidth: 800
+:fullimagewidth: width="800"
+:source-highlighter: rouge
+:rouge-style: github
+:docinfo: shared-footer
+:attribute-missing: warn
+
+// Include attributes for special symbols
+include::{config}/attribs.adoc[]
+
+toc::[]
+
+<<<<
+
+// Preamble "chapter"
+
+:numbered!:
+include::{chapters}/preamble.adoc[]
+
+:numbered:
+// Actual chapters
+
+include::{chapters}/introduction.adoc[]
+
+include::{chapters}/fundamentals.adoc[]
+
+include::{chapters}/api_initialization.adoc[]
+
+include::{chapters}/instance.adoc[]
+
+include::{chapters}/system.adoc[]
+
+include::{chapters}/semantic_paths.adoc[]
+
+include::{chapters}/spaces.adoc[]
+
+include::{chapters}/view_configurations.adoc[]
+
+include::{chapters}/session.adoc[]
+
+include::{chapters}/rendering.adoc[]
+
+include::{chapters}/input.adoc[]
+
+include::{generated}/meta/current_extensions_appendix.adoc[]
+
+include::{generated}/meta/provisional_extensions_appendix.adoc[]
+
+include::{generated}/meta/deprecated_extensions_appendix.adoc[]
+
+include::{chapters}/versions.adoc[]
+
+:numbered!:
+
+// In non-PDF, use our custom index.
+ifndef::backend-pdf[]
+include::{generated}/index.adoc[]
+endif::backend-pdf[]
+
+include::{chapters}/appendix.adoc[]
+
+// In PDF, use the auto-generated index.
+ifdef::backend-pdf[]
+[index]
+= Index
+endif::backend-pdf[]
