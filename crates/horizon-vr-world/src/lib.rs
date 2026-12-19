@@ -25,15 +25,19 @@
 //!    forward, `+Y` up and `+X` right, with one block equal to one metre. Create
 //!    [`VoxelRay::new`] from the world-space origin and forward direction; the hand ray
 //!    uses [`DEFAULT_HAND_REACH`](raycast::DEFAULT_HAND_REACH) and the HMD gaze fallback
-//!    ray uses [`DEFAULT_HEAD_REACH`](raycast::DEFAULT_HEAD_REACH), both configurable via
-//!    [`TargetConfig`]. [`TargetSelector`] picks the hand hit first (within its reach)
-//!    and falls back to the head hit, and gates clicks with its cooldown.
+//!    ray uses [`DEFAULT_HEAD_REACH`](raycast::DEFAULT_HEAD_REACH), both 4.5 blocks
+//!    (vanilla survival block reach), and entity targeting uses
+//!    [`DEFAULT_ENTITY_REACH`](raycast::DEFAULT_ENTITY_REACH) (3.0 blocks). All are
+//!    configurable via [`TargetConfig`] for creative/override reach. [`TargetSelector`]
+//!    picks the nearest in-reach hit by default (configurable via
+//!    [`AimPriority`]) and gates clicks with its cooldown.
 //! 2. **World lookup.** [`VoxelRay::raycast`] / [`raycast_voxels`] take a
 //!    `FnMut([i32; 3]) -> bool` closure, so the adapter queries Starling's `World` /
 //!    chunk storage for the block state at the integer block position and returns whether
 //!    it is solid/outlined (non-air, with a collision or selection shape, matching
-//!    vanilla's block clip rules). The DDA itself only walks voxel boundaries and does
-//!    not depend on the world representation.
+//!    vanilla's block clip rules). The origin voxel is checked first (a solid origin
+//!    reports a distance-0 hit); otherwise the DDA walks voxel boundaries and does not
+//!    depend on the world representation.
 //! 3. **Input and actions.** Feed the analog trigger/grip values for the active hand
 //!    (for example from `horizon_xr::input::VrInputFrame::trigger`/`grip`) into
 //!    [`GestureInput`] and call [`InteractMachine::update`] once per game tick with the
@@ -54,6 +58,9 @@
 //!      entity collisions before committing, and let LAN/dedicated paths broadcast it.
 //!    * `WorldAction::Use(block)` -> `Game`'s `use_hand` interaction path for doors,
 //!      buttons, levers, containers and other right-click block behavior.
+//!    * `WorldAction::UseItem` -> `Game`'s item-use path when there is no block target
+//!      (eating, bow, shield, etc.; disable through
+//!      [`InteractConfig::allow_item_use`] if the adapter wants block-only use).
 //!
 //!    Entity attacks and roomscale swing mining remain in the gameplay adapter and reuse
 //!    `Game::attack`; this crate supplies the block ray, reach selection and AABB data.
@@ -73,11 +80,13 @@ pub use hands::{
 };
 pub use interaction::{
     Aabb, DEFAULT_BREAK_COOLDOWN, DEFAULT_BREAK_HOLD_TIME, DEFAULT_PLACE_COOLDOWN,
-    DEFAULT_PRESS_THRESHOLD, DEFAULT_RELEASE_THRESHOLD, GestureEdges, GestureHysteresis,
-    GestureInput, InteractConfig, InteractMachine, InteractState, InteractionFrame, PlacementError,
-    WorldAction, is_unit_cardinal, placement_position, validate_placement,
+    DEFAULT_PRESS_THRESHOLD, DEFAULT_RELEASE_THRESHOLD, DEFAULT_USE_INTERVAL, GestureEdges,
+    GestureHysteresis, GestureInput, InteractConfig, InteractMachine, InteractState,
+    InteractionFrame, PlacementError, WorldAction, is_unit_cardinal, placement_position,
+    validate_placement,
 };
 pub use raycast::{
-    AimSource, BlockFace, DEFAULT_CLICK_COOLDOWN, DEFAULT_HAND_REACH, DEFAULT_HEAD_REACH, RayHit,
-    SelectedTarget, TargetConfig, TargetSelector, VoxelRay, raycast_voxels, select_target,
+    AimPriority, AimSource, BlockFace, DEFAULT_CLICK_COOLDOWN, DEFAULT_ENTITY_REACH,
+    DEFAULT_HAND_REACH, DEFAULT_HEAD_REACH, RayHit, SelectedTarget, TargetConfig, TargetSelector,
+    VoxelRay, raycast_voxels, select_target,
 };

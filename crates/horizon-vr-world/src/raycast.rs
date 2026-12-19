@@ -1,18 +1,22 @@
 //! Voxel DDA raycasting and hand/head block target selection.
 //!
-//! The raycast walks the voxel grid with the Amanatides-Woo DDA, testing only the cells
-//! the ray enters (the cell containing the origin is skipped). It handles negative and
-//! zero direction components and breaks exact axis ties deterministically in X, then Y,
-//! then Z order. Directions are normalized internally, so [`RayHit::distance`] and
-//! [`VoxelRay::max_distance`] are measured in world units (blocks/metres).
+//! The raycast walks the voxel grid with the Amanatides-Woo DDA. The cell containing
+//! the origin is checked first: if it is solid, the hit is at the origin (distance 0)
+//! on the face opposite the ray's dominant direction. Otherwise only cells entered
+//! after crossing faces are tested. It handles negative and zero direction components
+//! and breaks exact axis ties deterministically in X, then Y, then Z order. Directions
+//! are normalized internally, so [`RayHit::distance`] and [`VoxelRay::max_distance`]
+//! are measured in world units (blocks/metres).
 
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
-/// Default reach of a controller/hand aim ray, in blocks.
-pub const DEFAULT_HAND_REACH: f32 = 5.0;
-/// Default reach of the HMD/head gaze fallback ray, in blocks.
+/// Default survival block reach of a controller/hand aim ray, in blocks.
+pub const DEFAULT_HAND_REACH: f32 = 4.5;
+/// Default survival block reach of the HMD/head gaze fallback ray, in blocks.
 pub const DEFAULT_HEAD_REACH: f32 = 4.5;
+/// Default survival entity interaction reach, in blocks.
+pub const DEFAULT_ENTITY_REACH: f32 = 3.0;
 /// Default click cooldown for [`TargetSelector`], in seconds.
 pub const DEFAULT_CLICK_COOLDOWN: f32 = 0.2;
 
@@ -108,11 +112,12 @@ impl VoxelRay {
 
     /// Casts the ray through the voxel grid, returning the first solid voxel entered.
     ///
-    /// `is_solid` is queried with each integer block position the ray enters. The cell
-    /// containing `origin` is not queried; only cells reached after crossing its faces
-    /// are tested. At an exact boundary crossing on two or three axes simultaneously,
-    /// the axis tie resolves in X, then Y, then Z order (each crossing consumes a DDA
-    /// step at the same distance).
+    /// `is_solid` is queried first with the block containing `origin`; if that block is
+    /// solid, the hit is reported at distance `0` with the cardinal face opposite the
+    /// ray's dominant direction (ties resolve in X, then Y, then Z order). Otherwise the
+    /// DDA tests each cell reached after crossing a face. At an exact boundary crossing
+    /// on two or three axes simultaneously, the axis tie resolves in X, then Y, then Z
+    /// order (each crossing consumes a DDA step at the same distance).
     ///
     /// A hit at distance `d` is accepted when `d <= max_distance` within a small
     /// floating-point tolerance; [`RayHit::distance`] is clamped to `max_distance` so it
@@ -146,6 +151,34 @@ impl VoxelRay {
             }
             voxel[axis] = floored as i64;
             lower[axis] = floored;
+        }
+
+        let origin_block = [voxel[0] as i32, voxel[1] as i32, voxel[2] as i32];
+        if is_solid(origin_block) {
+            let mut dominant = 0usize;
+            let mut dominant_abs = dir[0].abs();
+            for axis in 1..3 {
+                let abs = dir[axis].abs();
+                if abs > dominant_abs {
+                    dominant_abs = abs;
+                    dominant = axis;
+                }
+            }
+            let positive = dir[dominant] > 0.0;
+            let (normal, face) = match dominant {
+                0 if positive => ([-1, 0, 0], BlockFace::West),
+                0 => ([1, 0, 0], BlockFace::East),
+                1 if positive => ([0, -1, 0], BlockFace::Down),
+                1 => ([0, 1, 0], BlockFace::Up),
+                _ if positive => ([0, 0, -1], BlockFace::North),
+                _ => ([0, 0, 1], BlockFace::South),
+            };
+            return Some(RayHit {
+                block: origin_block,
+                normal,
+                distance: 0.0,
+                face,
+            });
         }
 
         let mut step = [0i64; 3];
@@ -254,7 +287,26 @@ pub enum AimSource {
     Head,
 }
 
+/// Which ray wins when both the hand ray and the head ray hit within reach.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AimPriority {
+    /// Pick the hit with the smallest actual distance along its ray; exact ties prefer
+    /// the hand ray.
+    #[default]
+    Nearest,
+    /// Always prefer a hand-ray hit within reach, regardless of the head hit's distance.
+    Hand,
+    /// Always prefer a head-ray hit within reach, regardless of the hand hit's distance.
+    Head,
+}
+
 /// Reach and click-cooldown configuration for [`TargetSelector`].
+///
+/// Defaults follow vanilla survival reach: 4.5 blocks for block targeting (both the
+/// hand aim ray and the head/eye fallback) and 3.0 blocks for entities. Set the fields
+/// explicitly to override them (for example creative mode reach or a server-specific
+/// limit).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TargetConfig {
@@ -262,8 +314,12 @@ pub struct TargetConfig {
     pub hand_reach: f32,
     /// Maximum head/eye-ray fallback reach in blocks.
     pub head_reach: f32,
+    /// Maximum entity interaction reach in blocks (for adapters that target entities).
+    pub entity_reach: f32,
     /// Minimum seconds between [`TargetSelector::try_click`] successes.
     pub click_cooldown: f32,
+    /// Which aim ray wins when both rays hit within reach.
+    pub aim_priority: AimPriority,
 }
 
 impl Default for TargetConfig {
@@ -271,7 +327,9 @@ impl Default for TargetConfig {
         Self {
             hand_reach: DEFAULT_HAND_REACH,
             head_reach: DEFAULT_HEAD_REACH,
+            entity_reach: DEFAULT_ENTITY_REACH,
             click_cooldown: DEFAULT_CLICK_COOLDOWN,
+            aim_priority: AimPriority::Nearest,
         }
     }
 }
@@ -281,6 +339,7 @@ impl TargetConfig {
     pub fn sanitize(&mut self) {
         self.hand_reach = sanitize_non_negative(self.hand_reach, DEFAULT_HAND_REACH);
         self.head_reach = sanitize_non_negative(self.head_reach, DEFAULT_HEAD_REACH);
+        self.entity_reach = sanitize_non_negative(self.entity_reach, DEFAULT_ENTITY_REACH);
         self.click_cooldown = sanitize_non_negative(self.click_cooldown, DEFAULT_CLICK_COOLDOWN);
     }
 
@@ -301,9 +360,10 @@ pub struct SelectedTarget {
 /// Selects a target block from the hand ray and the head ray.
 ///
 /// Each ray is clipped to its configured reach (`hand_reach` / `head_reach`, and also
-/// to the ray's own `max_distance`). The hand ray has priority: if it hits within its
-/// reach, that hit wins even when the head ray hits something closer. The head ray is
-/// used only as a fallback when the hand ray has no hit in reach.
+/// to the ray's own `max_distance`). With [`AimPriority::Nearest`] (the default), the
+/// hit with the smallest actual distance along its ray wins and exact distance ties
+/// prefer the hand ray. [`AimPriority::Hand`] and [`AimPriority::Head`] force the
+/// configured ray to win whenever it hits within reach.
 pub fn select_target(
     hand_ray: Option<VoxelRay>,
     head_ray: Option<VoxelRay>,
@@ -311,30 +371,49 @@ pub fn select_target(
     mut is_solid: impl FnMut([i32; 3]) -> bool,
 ) -> Option<SelectedTarget> {
     config.sanitize();
-    if let Some(ray) = hand_ray.and_then(|ray| clipped_ray(ray, config.hand_reach))
-        && let Some(hit) = ray.raycast(&mut is_solid)
-    {
-        return Some(SelectedTarget {
-            hit,
-            source: AimSource::Hand,
-        });
+    let mut cast = |ray: Option<VoxelRay>, reach: f32, source: AimSource| {
+        let ray = ray.and_then(|ray| clipped_ray(ray, reach))?;
+        let hit = ray.raycast(&mut is_solid)?;
+        Some(SelectedTarget { hit, source })
+    };
+    match config.aim_priority {
+        AimPriority::Hand => {
+            if let Some(hit) = cast(hand_ray, config.hand_reach, AimSource::Hand) {
+                return Some(hit);
+            }
+            cast(head_ray, config.head_reach, AimSource::Head)
+        }
+        AimPriority::Head => {
+            if let Some(hit) = cast(head_ray, config.head_reach, AimSource::Head) {
+                return Some(hit);
+            }
+            cast(hand_ray, config.hand_reach, AimSource::Hand)
+        }
+        AimPriority::Nearest => {
+            let hand = cast(hand_ray, config.hand_reach, AimSource::Hand);
+            let head = cast(head_ray, config.head_reach, AimSource::Head);
+            match (hand, head) {
+                (Some(hand), Some(head)) => {
+                    if hand.hit.distance <= head.hit.distance {
+                        Some(hand)
+                    } else {
+                        Some(head)
+                    }
+                }
+                (Some(hand), None) => Some(hand),
+                (None, Some(head)) => Some(head),
+                (None, None) => None,
+            }
+        }
     }
-    if let Some(ray) = head_ray.and_then(|ray| clipped_ray(ray, config.head_reach))
-        && let Some(hit) = ray.raycast(&mut is_solid)
-    {
-        return Some(SelectedTarget {
-            hit,
-            source: AimSource::Head,
-        });
-    }
-    None
 }
 
 /// Hand/head target selector with a click cooldown.
 ///
-/// Call [`TargetSelector::advance`] with the frame delta every update, then
-/// [`TargetSelector::select`] for the current highlight target or
-/// [`TargetSelector::try_click`] to act on a click. A successful click arms the
+/// Selection picks the nearest in-reach hit by default (see [`select_target`] and
+/// [`TargetConfig::aim_priority`]). Call [`TargetSelector::advance`] with the frame
+/// delta every update, then [`TargetSelector::select`] for the current highlight target
+/// or [`TargetSelector::try_click`] to act on a click. A successful click arms the
 /// configured cooldown; clicks while the cooldown is active are ignored and do not
 /// extend it.
 #[derive(Clone, Debug, PartialEq)]
@@ -587,11 +666,60 @@ mod tests {
             VoxelRay::new(Vec3::new(f32::NAN, 0.0, 0.0), Vec3::X, 10.0).raycast(solid),
             None
         );
-        // The cell containing the origin is skipped.
-        assert_eq!(
-            VoxelRay::new(origin, Vec3::X, 10.0).raycast(solid_at(&[[0, 0, 0]])),
-            None
-        );
+        // The cell containing the origin is checked first, so a solid origin hits at 0.
+        let origin_hit = VoxelRay::new(origin, Vec3::X, 10.0)
+            .raycast(solid_at(&[[0, 0, 0]]))
+            .expect("solid origin hit");
+        assert_eq!(origin_hit.block, [0, 0, 0]);
+        assert_eq!(origin_hit.distance, 0.0);
+        assert_eq!(origin_hit.normal, [-1, 0, 0]);
+        assert_eq!(origin_hit.face, BlockFace::West);
+    }
+
+    #[test]
+    fn raycast_reports_origin_voxel_with_coherent_face_when_starting_inside_solid() {
+        let origin = Vec3::new(2.5, 3.5, 4.5);
+        let solid = solid_at(&[[2, 3, 4]]);
+        let hit = VoxelRay::new(origin, Vec3::new(1.0, -0.4, 0.0), 10.0)
+            .raycast(solid)
+            .expect("origin solid hit");
+        assert_eq!(hit.block, [2, 3, 4]);
+        assert_eq!(hit.distance, 0.0);
+        // Dominant +X direction: entry face normal points back along -X.
+        assert_eq!(hit.normal, [-1, 0, 0]);
+        assert_eq!(hit.face, BlockFace::West);
+        assert_eq!(hit.adjacent(), Some([1, 3, 4]));
+
+        // Dominant -Y direction: normal points up (+Y).
+        let down = VoxelRay::new(origin, Vec3::new(0.0, -1.0, 0.0), 10.0)
+            .raycast(solid)
+            .expect("origin solid hit downward");
+        assert_eq!(down.distance, 0.0);
+        assert_eq!(down.normal, [0, 1, 0]);
+        assert_eq!(down.face, BlockFace::Up);
+
+        // Dominant -Z direction: normal points south (+Z).
+        let north = VoxelRay::new(origin, Vec3::new(0.0, 0.0, -1.0), 10.0)
+            .raycast(solid)
+            .expect("origin solid hit north");
+        assert_eq!(north.normal, [0, 0, 1]);
+        assert_eq!(north.face, BlockFace::South);
+
+        // Equal components break deterministically toward X.
+        let tie = VoxelRay::new(origin, Vec3::new(1.0, 1.0, 0.0), 10.0)
+            .raycast(solid)
+            .expect("origin solid tie hit");
+        assert_eq!(tie.normal, [-1, 0, 0]);
+        assert_eq!(tie.face, BlockFace::West);
+
+        // A positive max_distance is still required even for an origin hit.
+        assert_eq!(VoxelRay::new(origin, Vec3::X, 0.0).raycast(solid), None);
+        // When the origin block is not solid, the DDA enters the next cell normally.
+        let next = VoxelRay::new(origin, Vec3::X, 10.0)
+            .raycast(solid_at(&[[3, 3, 4]]))
+            .expect("cell entered after origin");
+        assert_eq!(next.block, [3, 3, 4]);
+        assert_close(next.distance, 0.5, 1e-5, "next cell distance");
     }
 
     #[test]
@@ -632,24 +760,74 @@ mod tests {
     }
 
     #[test]
-    fn target_selection_prefers_hand_reach_and_falls_back_to_head() {
+    fn target_selection_picks_nearest_hit_with_deterministic_tie_and_priority_override() {
         let config = TargetConfig {
             hand_reach: 4.0,
             head_reach: 3.0,
+            entity_reach: 3.0,
             click_cooldown: 0.2,
+            aim_priority: AimPriority::Nearest,
         };
+        let origin = Vec3::new(0.5, 0.5, 0.5);
+        let hand = VoxelRay::new(origin, Vec3::X, 10.0);
+        let head = VoxelRay::new(origin, Vec3::Z, 10.0);
+
         // Hand hits block at x=2 (distance 1.5); head hits closer block at z=1
-        // (distance 0.5). Hand has priority.
-        let hand = VoxelRay::new(Vec3::new(0.5, 0.5, 0.5), Vec3::X, 10.0);
-        let head = VoxelRay::new(Vec3::new(0.5, 0.5, 0.5), Vec3::Z, 10.0);
-        let solid = [[2, 0, 0], [0, 0, 1]];
+        // (distance 0.5). The closer head target wins despite the hand ray priority.
+        let head_closer = [[2, 0, 0], [0, 0, 1]];
+        let selected = select_target(Some(hand), Some(head), config, solid_at(&head_closer))
+            .expect("nearest head target");
+        assert_eq!(selected.source, AimSource::Head);
+        assert_eq!(selected.hit.block, [0, 0, 1]);
+        assert_close(selected.hit.distance, 0.5, 1e-5, "head distance");
+
+        // Hand closer than head: hand target wins.
+        let hand_closer = [[1, 0, 0], [0, 0, 3]];
+        let selected = select_target(Some(hand), Some(head), config, solid_at(&hand_closer))
+            .expect("nearest hand target");
+        assert_eq!(selected.source, AimSource::Hand);
+        assert_eq!(selected.hit.block, [1, 0, 0]);
+        assert_close(selected.hit.distance, 0.5, 1e-5, "hand distance");
+
+        // Equal distances deterministically prefer the hand ray.
+        let tie = [[1, 0, 0], [0, 0, 1]];
         let selected =
-            select_target(Some(hand), Some(head), config, solid_at(&solid)).expect("hand target");
+            select_target(Some(hand), Some(head), config, solid_at(&tie)).expect("tie target");
+        assert_eq!(selected.source, AimSource::Hand);
+        assert_eq!(selected.hit.block, [1, 0, 0]);
+
+        // Priority can be overridden per config: Hand wins even against a closer head
+        // hit, and Head wins even against a closer hand hit.
+        let hand_priority = TargetConfig {
+            aim_priority: AimPriority::Hand,
+            ..config
+        };
+        let selected = select_target(
+            Some(hand),
+            Some(head),
+            hand_priority,
+            solid_at(&head_closer),
+        )
+        .expect("forced hand target");
         assert_eq!(selected.source, AimSource::Hand);
         assert_eq!(selected.hit.block, [2, 0, 0]);
 
+        let head_priority = TargetConfig {
+            aim_priority: AimPriority::Head,
+            ..config
+        };
+        let selected = select_target(
+            Some(hand),
+            Some(head),
+            head_priority,
+            solid_at(&hand_closer),
+        )
+        .expect("forced head target");
+        assert_eq!(selected.source, AimSource::Head);
+        assert_eq!(selected.hit.block, [0, 0, 3]);
+
         // Hand target beyond its reach: the head ray is used.
-        let far_hand = VoxelRay::new(Vec3::new(0.5, 0.5, 0.5), Vec3::X, 10.0);
+        let far_hand = VoxelRay::new(origin, Vec3::X, 10.0);
         let far_solid = [[5, 0, 0], [0, 0, 1]];
         let selected = select_target(Some(far_hand), Some(head), config, solid_at(&far_solid))
             .expect("head fallback");
@@ -664,9 +842,9 @@ mod tests {
         assert_eq!(select_target(None, None, config, |_| true), None);
 
         // Reach is clipped by both the config and the ray's own max_distance.
-        let short_head = VoxelRay::new(Vec3::new(0.5, 0.5, 0.5), Vec3::Z, 0.4);
+        let short_head = VoxelRay::new(origin, Vec3::Z, 0.4);
         let selected = select_target(
-            Some(VoxelRay::new(Vec3::new(0.5, 0.5, 0.5), Vec3::X, 0.5)),
+            Some(VoxelRay::new(origin, Vec3::X, 0.5)),
             Some(short_head),
             config,
             solid_at(&[[6, 0, 0], [0, 0, 1]]),
@@ -675,11 +853,59 @@ mod tests {
     }
 
     #[test]
+    fn target_config_defaults_match_vanilla_survival_and_stay_configurable() {
+        let config = TargetConfig::default();
+        assert_eq!(DEFAULT_HAND_REACH, 4.5);
+        assert_eq!(DEFAULT_HEAD_REACH, 4.5);
+        assert_eq!(DEFAULT_ENTITY_REACH, 3.0);
+        assert_eq!(config.hand_reach, 4.5);
+        assert_eq!(config.head_reach, 4.5);
+        assert_eq!(config.entity_reach, 3.0);
+        assert_eq!(config.click_cooldown, DEFAULT_CLICK_COOLDOWN);
+        assert_eq!(config.aim_priority, AimPriority::Nearest);
+
+        // A block at 4.8 blocks is out of survival block reach.
+        let origin = Vec3::new(0.2, 0.5, 0.5);
+        let ray = VoxelRay::new(origin, Vec3::X, 10.0);
+        let solid = solid_at(&[[5, 0, 0]]);
+        assert_eq!(select_target(Some(ray), None, config, solid), None);
+        assert_eq!(
+            select_target(
+                Some(ray),
+                None,
+                TargetConfig {
+                    head_reach: 5.0,
+                    ..config
+                },
+                solid
+            ),
+            None
+        );
+
+        // Explicit overrides (creative reach or server limits) still work and are not
+        // clamped by sanitization.
+        let creative = TargetConfig {
+            hand_reach: 5.0,
+            head_reach: 5.0,
+            entity_reach: 5.0,
+            ..config
+        }
+        .sanitized();
+        assert_eq!(creative.entity_reach, 5.0);
+        let hit = select_target(Some(ray), None, creative, solid).expect("creative hand reach");
+        assert_eq!(hit.source, AimSource::Hand);
+        assert_eq!(hit.hit.block, [5, 0, 0]);
+        assert_close(hit.hit.distance, 4.8, 1e-5, "creative reach distance");
+    }
+
+    #[test]
     fn target_selector_enforces_click_cooldown() {
         let config = TargetConfig {
             hand_reach: 5.0,
             head_reach: 4.5,
+            entity_reach: 3.0,
             click_cooldown: 0.25,
+            aim_priority: AimPriority::Nearest,
         };
         let mut selector = TargetSelector::new(config);
         assert!(selector.is_click_ready());
@@ -741,7 +967,9 @@ mod tests {
         let bad = TargetConfig {
             hand_reach: -1.0,
             head_reach: f32::NAN,
+            entity_reach: f32::INFINITY,
             click_cooldown: -5.0,
+            aim_priority: AimPriority::Nearest,
         };
         assert_eq!(bad.sanitized(), TargetConfig::default());
     }
@@ -775,7 +1003,9 @@ mod tests {
         let config = TargetConfig {
             hand_reach: 5.0,
             head_reach: 4.5,
+            entity_reach: 3.0,
             click_cooldown: 0.2,
+            aim_priority: AimPriority::Nearest,
         };
         let nan_hand = VoxelRay::new(origin, Vec3::X, f32::NAN);
         let head = VoxelRay::new(origin, Vec3::Z, 10.0);

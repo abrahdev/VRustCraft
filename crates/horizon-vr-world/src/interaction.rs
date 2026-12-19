@@ -2,9 +2,22 @@
 //!
 //! [`InteractMachine`] turns the active hand's analog trigger/grip values into a small
 //! state machine (`Idle`, `Placing`, `Breaking`, `Using`) with hysteresis, placement and
-//! break cooldowns, adjacent-face placement (`block + normal`) and simple AABB overlap
-//! checks against the player and entities. It emits at most one [`WorldAction`] per tick
-//! for the gameplay adapter to translate into `Game` calls.
+//! break cooldowns, adjacent-face placement (`block + normal`), simple AABB overlap
+//! checks against the player and entities, and held use/placement repetition. It emits
+//! at most one [`WorldAction`] per tick for the gameplay adapter to translate into
+//! `Game` calls.
+//!
+//! # T4 MVP mining model
+//!
+//! This crate intentionally models mining as a fixed, configurable
+//! [`InteractConfig::break_hold_time`] hold followed by a single [`WorldAction::Break`]
+//! and a configurable [`InteractConfig::break_cooldown`] before another trigger press
+//! may start breaking. It does not simulate vanilla per-block hardness, tools, cracks or
+//! continuous multi-block mining; the gameplay adapter translates each `Break` through
+//! `Game`'s vanilla-aware block-breaking path (hardness, harvest checks, protection and
+//! networking) and can set `break_hold_time` from the targeted block if desired. Holding
+//! the trigger after a break does not auto-repeat; releasing and pressing again after
+//! the cooldown starts a fresh hold.
 
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
@@ -15,11 +28,17 @@ use crate::raycast::RayHit;
 pub const DEFAULT_PRESS_THRESHOLD: f32 = 0.5;
 /// Default analog release threshold for trigger/grip.
 pub const DEFAULT_RELEASE_THRESHOLD: f32 = 0.4;
-/// Default seconds the trigger must be held before a [`WorldAction::Break`] is emitted.
+/// Default T4 MVP seconds the trigger must be held before a [`WorldAction::Break`] is
+/// emitted. This is a configurable hold-time proxy, not vanilla block hardness.
 pub const DEFAULT_BREAK_HOLD_TIME: f32 = 0.25;
-/// Default cooldown in seconds after a successful block placement.
-pub const DEFAULT_PLACE_COOLDOWN: f32 = 0.25;
-/// Default cooldown in seconds after a successful block break.
+/// Default cooldown in seconds after a successful block placement (vanilla right-click
+/// delay is four ticks, about 0.2 s).
+pub const DEFAULT_PLACE_COOLDOWN: f32 = 0.2;
+/// Default interval in seconds between repeated item/block uses while grip is held
+/// (vanilla right-click delay is four ticks, about 0.2 s).
+pub const DEFAULT_USE_INTERVAL: f32 = 0.2;
+/// Default cooldown in seconds after a successful block break before another trigger
+/// press may start breaking again.
 pub const DEFAULT_BREAK_COOLDOWN: f32 = 0.35;
 
 const COOLDOWN_EPSILON: f32 = 1.0e-6;
@@ -39,14 +58,20 @@ pub enum InteractState {
 
 /// A world mutation/use the gameplay adapter should execute.
 ///
-/// `block` is always the targeted block position from the raycast. For
-/// [`WorldAction::Place`], `pos` is the adjacent cell computed as `block + normal`.
+/// * `Use(block)` targets an existing block from the raycast.
+/// * `UseItem` uses the held item in the air when there is no block target (eating,
+///   bow, shield, etc.).
+///
+/// `block` for [`WorldAction::Place`] is always the targeted block position from the
+/// raycast. For [`WorldAction::Place`], `pos` is the adjacent cell computed as
+/// `block + normal`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorldAction {
     Break([i32; 3]),
     Place { block: [i32; 3], pos: [i32; 3] },
     Use([i32; 3]),
+    UseItem,
 }
 
 /// Analog trigger and grip values for the active hand (`0..=1`; invalid values count as 0).
@@ -128,8 +153,19 @@ impl GestureHysteresis {
 pub struct InteractConfig {
     pub press_threshold: f32,
     pub release_threshold: f32,
+    /// T4 MVP fixed hold duration before emitting [`WorldAction::Break`], in seconds.
     pub break_hold_time: f32,
+    /// Cooldown in seconds between placements while grip is held (also gates a fresh
+    /// grip press after a placement).
     pub place_cooldown: f32,
+    /// Interval in seconds between uses while grip is held (also gates a fresh grip
+    /// press after a use).
+    pub use_interval: f32,
+    /// Whether grip with no block target emits [`WorldAction::UseItem`] (using the held
+    /// item in the air, e.g. eating or drawing a bow). Disable to require a block target.
+    pub allow_item_use: bool,
+    /// Cooldown in seconds after a successful break before another trigger press may
+    /// start breaking.
     pub break_cooldown: f32,
 }
 
@@ -140,6 +176,8 @@ impl Default for InteractConfig {
             release_threshold: DEFAULT_RELEASE_THRESHOLD,
             break_hold_time: DEFAULT_BREAK_HOLD_TIME,
             place_cooldown: DEFAULT_PLACE_COOLDOWN,
+            use_interval: DEFAULT_USE_INTERVAL,
+            allow_item_use: true,
             break_cooldown: DEFAULT_BREAK_COOLDOWN,
         }
     }
@@ -153,6 +191,7 @@ impl InteractConfig {
         self.release_threshold = release;
         self.break_hold_time = sanitize_non_negative(self.break_hold_time, DEFAULT_BREAK_HOLD_TIME);
         self.place_cooldown = sanitize_non_negative(self.place_cooldown, DEFAULT_PLACE_COOLDOWN);
+        self.use_interval = sanitize_non_negative(self.use_interval, DEFAULT_USE_INTERVAL);
         self.break_cooldown = sanitize_non_negative(self.break_cooldown, DEFAULT_BREAK_COOLDOWN);
     }
 
@@ -293,7 +332,8 @@ pub struct InteractionFrame<'a> {
     /// Current block selected by the hand/head raycast.
     pub target: Option<RayHit>,
     /// Whether the held item places a block (grip -> [`WorldAction::Place`]) or uses the
-    /// targeted block (grip -> [`WorldAction::Use`]).
+    /// held item / targeted block (grip -> [`WorldAction::Use`], or
+    /// [`WorldAction::UseItem`] when no block is targeted and item use is allowed).
     pub placing: bool,
     /// Player and entity boxes that a placement must not overlap.
     pub blockers: &'a [Aabb],
@@ -316,18 +356,28 @@ impl<'a> InteractionFrame<'a> {
 ///   once `break_hold_time` has elapsed
 ///   [`WorldAction::Break`] is emitted once and arms the break cooldown; releasing returns
 ///   to [`InteractState::Idle`]. A short click that releases before `break_hold_time` emits
-///   nothing. Trigger has priority over grip if both are pressed in the same update.
-///   Releasing one gesture and pressing the other in the same update is evaluated in that
-///   same tick.
+///   nothing. Trigger has priority over grip if both are pressed in the same update; a
+///   requested trigger is consumed even when the cooldown or missing target blocks it,
+///   and grip does not start in that tick. Releasing one gesture and pressing the other
+///   in the same update is evaluated in that same tick.
 /// * **Grip** (press): when `placing` is true, validates `block + normal` against the
 ///   blockers and, if valid and the place cooldown is ready, emits [`WorldAction::Place`]
 ///   immediately and enters [`InteractState::Placing`]; an invalid/overlapping placement
 ///   emits nothing and stays idle. When `placing` is false, emits [`WorldAction::Use`]
-///   and enters [`InteractState::Using`]. Both states return to idle on grip release,
-///   and holding the grip does not repeat the action.
+///   for the targeted block (or [`WorldAction::UseItem`] with no block target when
+///   `allow_item_use` is true) and enters [`InteractState::Using`]. Both states return
+///   to idle on grip release. While grip stays held, `Use`/`UseItem` repeats every
+///   `use_interval` (default 0.2 s, vanilla's four-tick use delay) and `Place` repeats
+///   every `place_cooldown` (default 0.2 s), unless a trigger press is pending (trigger
+///   priority) or no valid action is available. A fresh grip press is also gated by the
+///   same cooldown/interval.
 /// * Both gestures use [`GestureHysteresis`], and cooldowns are ticked down by the `dt`
 ///   passed to [`InteractMachine::update`]. Presses while a cooldown is active are
 ///   ignored (they do not queue); release and press again once the cooldown has expired.
+///
+/// The T4 MVP mining model is a fixed `break_hold_time` hold plus a `break_cooldown`;
+/// see the module documentation for why real block hardness and continuous mining stay
+/// in the gameplay adapter.
 #[derive(Clone, Debug)]
 pub struct InteractMachine {
     config: InteractConfig,
@@ -340,6 +390,7 @@ pub struct InteractMachine {
     pending_trigger: bool,
     pending_grip: bool,
     place_cooldown: f32,
+    use_cooldown: f32,
     break_cooldown: f32,
 }
 
@@ -363,6 +414,7 @@ impl InteractMachine {
             pending_trigger: false,
             pending_grip: false,
             place_cooldown: 0.0,
+            use_cooldown: 0.0,
             break_cooldown: 0.0,
         }
     }
@@ -390,6 +442,11 @@ impl InteractMachine {
         self.place_cooldown
     }
 
+    /// Seconds left before a repeated or fresh use action is accepted.
+    pub fn use_cooldown_remaining(&self) -> f32 {
+        self.use_cooldown
+    }
+
     pub fn break_cooldown_remaining(&self) -> f32 {
         self.break_cooldown
     }
@@ -413,6 +470,7 @@ impl InteractMachine {
         self.pending_trigger = false;
         self.pending_grip = false;
         self.place_cooldown = 0.0;
+        self.use_cooldown = 0.0;
         self.break_cooldown = 0.0;
     }
 
@@ -428,6 +486,7 @@ impl InteractMachine {
     ) -> Option<WorldAction> {
         let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         self.place_cooldown = tick_cooldown(self.place_cooldown, dt);
+        self.use_cooldown = tick_cooldown(self.use_cooldown, dt);
         self.break_cooldown = tick_cooldown(self.break_cooldown, dt);
 
         let config = self.config;
@@ -473,7 +532,21 @@ impl InteractMachine {
                     self.clear_active();
                     return self.start_from_idle(dt, trigger, grip, frame);
                 }
-                None
+                // A pending trigger dominates grip until grip releases; do not repeat
+                // the grip action while trigger has priority.
+                if self.pending_trigger {
+                    return None;
+                }
+                if self.state == InteractState::Placing {
+                    if self.place_cooldown > 0.0 {
+                        return None;
+                    }
+                    return self.emit_place(frame);
+                }
+                if self.use_cooldown > 0.0 {
+                    return None;
+                }
+                self.emit_use(frame)
             }
         }
     }
@@ -488,20 +561,25 @@ impl InteractMachine {
         let trigger_requested = self.pending_trigger || trigger.pressed;
         let grip_requested = self.pending_grip || grip.pressed;
         self.pending_trigger = false;
-        if trigger_requested
-            && self.break_cooldown <= 0.0
-            && let Some(target) = frame.target
-        {
-            // A grip press during the trigger action stays pending until the trigger is
-            // released, then fires once without repeating while held.
-            self.pending_grip = grip_requested && grip.held;
-            self.state = InteractState::Breaking;
-            self.active_block = Some(target.block);
-            self.hold_time = dt;
-            self.break_emitted = false;
-            if self.hold_time >= self.config.break_hold_time {
-                return self.emit_break();
+        if trigger_requested {
+            if self.break_cooldown <= 0.0
+                && let Some(target) = frame.target
+            {
+                // A grip press during the trigger action stays pending until the trigger
+                // is released, then fires once without repeating while held.
+                self.pending_grip = grip_requested && grip.held;
+                self.state = InteractState::Breaking;
+                self.active_block = Some(target.block);
+                self.hold_time = dt;
+                self.break_emitted = false;
+                if self.hold_time >= self.config.break_hold_time {
+                    return self.emit_break();
+                }
+                return None;
             }
+            // Trigger was requested but blocked by its cooldown or a missing target.
+            // Consume the request and do not fall through to grip in the same tick.
+            self.pending_grip = false;
             return None;
         }
         self.pending_grip = false;
@@ -512,24 +590,41 @@ impl InteractMachine {
     }
 
     fn start_grip(&mut self, frame: InteractionFrame<'_>) -> Option<WorldAction> {
-        let target = frame.target?;
         if frame.placing {
             if self.place_cooldown > 0.0 {
                 return None;
             }
-            let pos = validate_placement(&target, frame.blockers).ok()?;
-            self.state = InteractState::Placing;
-            self.active_block = Some(target.block);
-            self.place_cooldown = self.config.place_cooldown;
-            Some(WorldAction::Place {
-                block: target.block,
-                pos,
-            })
+            self.emit_place(frame)
         } else {
-            self.state = InteractState::Using;
-            self.active_block = Some(target.block);
-            Some(WorldAction::Use(target.block))
+            if self.use_cooldown > 0.0 {
+                return None;
+            }
+            self.emit_use(frame)
         }
+    }
+
+    fn emit_place(&mut self, frame: InteractionFrame<'_>) -> Option<WorldAction> {
+        let target = frame.target?;
+        let pos = validate_placement(&target, frame.blockers).ok()?;
+        self.state = InteractState::Placing;
+        self.active_block = Some(target.block);
+        self.place_cooldown = self.config.place_cooldown;
+        Some(WorldAction::Place {
+            block: target.block,
+            pos,
+        })
+    }
+
+    fn emit_use(&mut self, frame: InteractionFrame<'_>) -> Option<WorldAction> {
+        let (action, block) = match frame.target {
+            Some(target) => (WorldAction::Use(target.block), Some(target.block)),
+            None if self.config.allow_item_use => (WorldAction::UseItem, None),
+            None => return None,
+        };
+        self.state = InteractState::Using;
+        self.active_block = block;
+        self.use_cooldown = self.config.use_interval;
+        Some(action)
     }
 
     fn emit_break(&mut self) -> Option<WorldAction> {
@@ -1015,6 +1110,8 @@ mod tests {
             release_threshold: 5.0,
             break_hold_time: f32::NAN,
             place_cooldown: -1.0,
+            use_interval: f32::NAN,
+            allow_item_use: true,
             break_cooldown: f32::INFINITY,
         };
         config.sanitize();
@@ -1022,6 +1119,8 @@ mod tests {
         assert_close(config.release_threshold, 0.9, 1e-6, "clamped release");
         assert_eq!(config.break_hold_time, DEFAULT_BREAK_HOLD_TIME);
         assert_eq!(config.place_cooldown, DEFAULT_PLACE_COOLDOWN);
+        assert_eq!(config.use_interval, DEFAULT_USE_INTERVAL);
+        assert!(config.allow_item_use);
         assert_eq!(config.break_cooldown, DEFAULT_BREAK_COOLDOWN);
     }
 
@@ -1290,5 +1389,360 @@ mod tests {
             None
         );
         assert_eq!(machine.state(), InteractState::Idle);
+    }
+
+    #[test]
+    fn blocked_trigger_is_consumed_and_does_not_start_grip_same_tick() {
+        let target = hit([2, 64, 1], [0, 1, 0]);
+
+        // Break cooldown blocks the trigger; a simultaneous grip must not fall through
+        // to placing in that tick.
+        let mut placing = InteractMachine::new(InteractConfig {
+            break_hold_time: 0.0,
+            break_cooldown: 0.5,
+            place_cooldown: 0.0,
+            ..Default::default()
+        });
+        let placing_frame = InteractionFrame::new(Some(target), true, &[]);
+        assert_eq!(
+            placing.update(0.0, GestureInput::new(1.0, 0.0), placing_frame),
+            Some(WorldAction::Break([2, 64, 1]))
+        );
+        assert_eq!(
+            placing.update(0.0, GestureInput::new(0.0, 0.0), placing_frame),
+            None
+        );
+        assert_eq!(placing.state(), InteractState::Idle);
+        assert_close(
+            placing.break_cooldown_remaining(),
+            0.5,
+            1e-6,
+            "trigger blocked by cooldown",
+        );
+        assert_eq!(
+            placing.update(0.0, GestureInput::new(1.0, 1.0), placing_frame),
+            None
+        );
+        assert_eq!(placing.state(), InteractState::Idle);
+        assert_eq!(placing.active_block(), None);
+        // Release, let the cooldown expire, then a fresh grip press places normally.
+        assert_eq!(
+            placing.update(0.4, GestureInput::new(0.0, 0.0), placing_frame),
+            None
+        );
+        assert_eq!(
+            placing.update(0.1, GestureInput::new(0.0, 0.0), placing_frame),
+            None
+        );
+        assert_eq!(
+            placing.update(0.0, GestureInput::new(0.0, 1.0), placing_frame),
+            Some(WorldAction::Place {
+                block: [2, 64, 1],
+                pos: [2, 65, 1]
+            })
+        );
+
+        // The same priority hold applies to Use: cooldown-blocked trigger must not emit
+        // Use for the held grip.
+        let mut using = InteractMachine::new(InteractConfig {
+            break_hold_time: 0.0,
+            break_cooldown: 0.5,
+            ..Default::default()
+        });
+        let use_frame = InteractionFrame::new(Some(target), false, &[]);
+        assert_eq!(
+            using.update(0.0, GestureInput::new(1.0, 0.0), use_frame),
+            Some(WorldAction::Break([2, 64, 1]))
+        );
+        assert_eq!(
+            using.update(0.0, GestureInput::new(0.0, 0.0), use_frame),
+            None
+        );
+        assert_eq!(
+            using.update(0.0, GestureInput::new(1.0, 1.0), use_frame),
+            None
+        );
+        assert_eq!(using.state(), InteractState::Idle);
+
+        // With no target the trigger is also blocked; grip must not fall through to
+        // UseItem in the same tick.
+        let mut no_target = InteractMachine::default();
+        let empty = InteractionFrame::default();
+        assert_eq!(
+            no_target.update(0.0, GestureInput::new(1.0, 1.0), empty),
+            None
+        );
+        assert_eq!(no_target.state(), InteractState::Idle);
+        assert_eq!(no_target.active_block(), None);
+        assert_eq!(
+            no_target.update(0.0, GestureInput::new(0.0, 0.0), empty),
+            None
+        );
+        assert_eq!(
+            no_target.update(0.0, GestureInput::new(0.0, 1.0), empty),
+            Some(WorldAction::UseItem)
+        );
+    }
+
+    #[test]
+    fn held_grip_repeats_use_and_use_item_on_use_interval() {
+        assert_eq!(DEFAULT_USE_INTERVAL, 0.2);
+        let mut machine = InteractMachine::new(InteractConfig {
+            use_interval: 0.2,
+            ..Default::default()
+        });
+        let target = hit([1, 64, 2], [0, 1, 0]);
+        let block_frame = InteractionFrame::new(Some(target), false, &[]);
+        let empty = InteractionFrame::default();
+
+        // First press emits Use for the targeted block and arms the use interval.
+        assert_eq!(
+            machine.update(0.0, GestureInput::new(0.0, 1.0), block_frame),
+            Some(WorldAction::Use([1, 64, 2]))
+        );
+        assert_eq!(machine.state(), InteractState::Using);
+        assert_close(
+            machine.use_cooldown_remaining(),
+            0.2,
+            1e-6,
+            "use cooldown after press",
+        );
+        assert_eq!(
+            machine.update(0.1, GestureInput::new(0.0, 1.0), block_frame),
+            None
+        );
+        assert_eq!(
+            machine.update(0.1, GestureInput::new(0.0, 1.0), block_frame),
+            Some(WorldAction::Use([1, 64, 2]))
+        );
+        assert_close(
+            machine.use_cooldown_remaining(),
+            0.2,
+            1e-6,
+            "use cooldown after repeat",
+        );
+
+        // Still holding grip with no block target repeats UseItem instead.
+        assert_eq!(
+            machine.update(0.1, GestureInput::new(0.0, 1.0), empty),
+            None
+        );
+        assert_eq!(
+            machine.update(0.1, GestureInput::new(0.0, 1.0), empty),
+            Some(WorldAction::UseItem)
+        );
+        assert_eq!(machine.state(), InteractState::Using);
+        assert_eq!(machine.active_block(), None);
+
+        // Release and re-press inside the interval is ignored, not queued.
+        assert_eq!(
+            machine.update(0.1, GestureInput::new(0.0, 0.0), empty),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Idle);
+        assert_close(
+            machine.use_cooldown_remaining(),
+            0.1,
+            1e-6,
+            "use cooldown persists after release",
+        );
+        assert_eq!(
+            machine.update(0.0, GestureInput::new(0.0, 1.0), empty),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Idle);
+        // Finish releasing and wait out the interval, then a fresh press works.
+        assert_eq!(
+            machine.update(0.0, GestureInput::new(0.0, 0.0), empty),
+            None
+        );
+        assert_eq!(
+            machine.update(0.1, GestureInput::new(0.0, 0.0), empty),
+            None
+        );
+        assert_eq!(
+            machine.update(0.0, GestureInput::new(0.0, 1.0), empty),
+            Some(WorldAction::UseItem)
+        );
+    }
+
+    #[test]
+    fn item_use_without_block_can_be_disabled() {
+        let mut machine = InteractMachine::new(InteractConfig {
+            allow_item_use: false,
+            ..Default::default()
+        });
+        let empty = InteractionFrame::default();
+        assert_eq!(
+            machine.update(0.0, GestureInput::new(0.0, 1.0), empty),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Idle);
+        assert_eq!(machine.active_block(), None);
+        assert_eq!(
+            machine.update(0.0, GestureInput::new(0.0, 0.0), empty),
+            None
+        );
+
+        // Targeting a block still emits Use.
+        let target = hit([1, 64, 2], [0, 1, 0]);
+        let frame = InteractionFrame::new(Some(target), false, &[]);
+        assert_eq!(
+            machine.update(0.0, GestureInput::new(0.0, 1.0), frame),
+            Some(WorldAction::Use([1, 64, 2]))
+        );
+    }
+
+    #[test]
+    fn held_grip_repeats_placement_on_place_cooldown() {
+        assert_eq!(DEFAULT_PLACE_COOLDOWN, 0.2);
+        let mut machine = InteractMachine::default();
+        let target = hit([1, 64, 2], [1, 0, 0]);
+        let frame = InteractionFrame::new(Some(target), true, &[]);
+        let expected = WorldAction::Place {
+            block: [1, 64, 2],
+            pos: [2, 64, 2],
+        };
+
+        assert_eq!(
+            machine.update(0.0, GestureInput::new(0.0, 0.6), frame),
+            Some(expected)
+        );
+        assert_eq!(machine.state(), InteractState::Placing);
+        assert_close(
+            machine.place_cooldown_remaining(),
+            0.2,
+            1e-6,
+            "place cooldown after press",
+        );
+        assert_eq!(
+            machine.update(0.1, GestureInput::new(0.0, 0.6), frame),
+            None
+        );
+        assert_close(
+            machine.place_cooldown_remaining(),
+            0.1,
+            1e-6,
+            "place cooldown mid-interval",
+        );
+        assert_eq!(
+            machine.update(0.1, GestureInput::new(0.0, 0.6), frame),
+            Some(expected)
+        );
+        assert_close(
+            machine.place_cooldown_remaining(),
+            0.2,
+            1e-6,
+            "place cooldown after repeat",
+        );
+
+        // An overlapping repeat emits nothing and does not consume the cooldown.
+        assert_eq!(
+            machine.update(0.1, GestureInput::new(0.0, 0.6), frame),
+            None
+        );
+        let blocker = Aabb::block([2, 64, 2]);
+        let blockers = [blocker];
+        let blocked = InteractionFrame::new(Some(target), true, &blockers);
+        assert_eq!(
+            machine.update(0.1, GestureInput::new(0.0, 0.6), blocked),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Placing);
+        assert_eq!(machine.place_cooldown_remaining(), 0.0);
+        assert_eq!(
+            machine.update(0.0, GestureInput::new(0.0, 0.0), blocked),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Idle);
+    }
+
+    #[test]
+    fn mining_hold_and_cooldown_follow_t4_mvp_model_without_instant_break() {
+        let mut machine = InteractMachine::new(InteractConfig {
+            break_hold_time: 0.25,
+            break_cooldown: 0.35,
+            ..Default::default()
+        });
+        let target = hit([8, 64, 8], [0, 1, 0]);
+        let frame = InteractionFrame::new(Some(target), false, &[]);
+
+        // Break needs the full hold time; a press alone never breaks instantly.
+        assert_eq!(
+            machine.update(0.10, GestureInput::new(1.0, 0.0), frame),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Breaking);
+        assert_eq!(
+            machine.update(0.10, GestureInput::new(1.0, 0.0), frame),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Breaking);
+        assert_eq!(
+            machine.update(0.05, GestureInput::new(1.0, 0.0), frame),
+            Some(WorldAction::Break([8, 64, 8]))
+        );
+        assert_eq!(machine.state(), InteractState::Breaking);
+        assert_close(
+            machine.break_cooldown_remaining(),
+            0.35,
+            1e-6,
+            "break cooldown armed",
+        );
+
+        // Holding trigger emits one Break per hold; the cooldown ticks while held.
+        assert_eq!(
+            machine.update(0.20, GestureInput::new(1.0, 0.0), frame),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Breaking);
+        assert_close(
+            machine.break_cooldown_remaining(),
+            0.15,
+            1e-6,
+            "cooldown ticks while held",
+        );
+
+        // Release; a new press during the cooldown is ignored (not queued).
+        assert_eq!(
+            machine.update(0.0, GestureInput::new(0.0, 0.0), frame),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Idle);
+        assert_eq!(
+            machine.update(0.0, GestureInput::new(1.0, 0.0), frame),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Idle);
+        assert_close(
+            machine.break_cooldown_remaining(),
+            0.15,
+            1e-6,
+            "ignored press keeps cooldown",
+        );
+
+        // Release, let the cooldown expire, then press again: a full new hold is needed.
+        assert_eq!(
+            machine.update(0.0, GestureInput::new(0.0, 0.0), frame),
+            None
+        );
+        assert_eq!(
+            machine.update(0.15, GestureInput::new(0.0, 0.0), frame),
+            None
+        );
+        assert_eq!(machine.break_cooldown_remaining(), 0.0);
+        assert_eq!(
+            machine.update(0.10, GestureInput::new(1.0, 0.0), frame),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Breaking);
+        assert_eq!(
+            machine.update(0.10, GestureInput::new(1.0, 0.0), frame),
+            None
+        );
+        assert_eq!(
+            machine.update(0.05, GestureInput::new(1.0, 0.0), frame),
+            Some(WorldAction::Break([8, 64, 8]))
+        );
     }
 }
