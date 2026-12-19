@@ -11,13 +11,14 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::comfort::{
-    ComfortMode, SEATED_EYE_HEIGHT, WalkInPlaceConfig, WalkInPlaceDetector, calibrate_floor,
-    calibrated_eye_height, fov_reduction_with, vignette_intensity,
+    AUTO_CALIBRATION_WINDOW_S, ComfortMode, FOV_REDUCTION_OFFSET_DEFAULT, SEATED_EYE_HEIGHT,
+    WalkInPlaceConfig, WalkInPlaceDetector, average_height_in_window, calibrated_eye_height,
+    calibrated_player_height, fov_reduction_with, vignette_intensity,
 };
 use crate::input::InputConfig;
 use crate::locomotion::{
-    LocomotionConfig, TeleportDestination, TeleportError, TeleportHit, plan_flat_teleport,
-    plan_teleport,
+    LocomotionConfig, TELEPORT_LIMIT_DOWN_DEFAULT, TELEPORT_LIMIT_HORIZ_DEFAULT,
+    TELEPORT_LIMIT_UP_DEFAULT, TeleportDestination, TeleportError, TeleportHit, plan_teleport,
 };
 use crate::math::EYE_HEIGHT;
 
@@ -25,21 +26,39 @@ use crate::math::EYE_HEIGHT;
 const FLOOR_HEIGHT_OFFSET_MIN: f32 = -2.0;
 const FLOOR_HEIGHT_OFFSET_MAX: f32 = 2.0;
 
+/// Default snap-turn threshold (`MCVR.java:1066`: `Math.abs(axis) > 0.5` on the raw axis).
+pub const SNAP_TURN_THRESHOLD_DEFAULT: f32 = 0.5;
+/// Vivecraft `worldRotationIncrement` default (`VRSettings.java:172`).
+pub const SNAP_TURN_DEGREES_DEFAULT: f32 = 45.0;
+/// `WORLD_ROTATION_INCREMENT` choices: 10, 36, 45, 90, 180 degrees; `0` selects smooth turn.
+pub const TURN_INCREMENT_OPTIONS: [f32; 5] = [10.0, 36.0, 45.0, 90.0, 180.0];
+/// Smooth rotation per 20 Hz tick at full stick deflection (`10 * axis`, `MCVR.java:1052`).
+pub const SMOOTH_TURN_DEGREES_PER_TICK: f32 = 10.0;
+/// Smooth rotation speed in degrees per second (`10 * 20 Hz`).
+pub const SMOOTH_TURN_DEGREES_PER_SECOND: f32 = SMOOTH_TURN_DEGREES_PER_TICK * 20.0;
+/// Default arc teleport distance cap in blocks.
+pub const TELEPORT_MAX_DISTANCE_DEFAULT: f32 = 20.0;
+
 /// Comfort options, matching the fields of the comfort helpers.
+///
+/// Defaults follow Vivecraft 1.17 (`VRSettings.java`) where noted; Quest-specific comfort
+/// additions (vignette and its strength, snap release hysteresis, separate smooth toggle)
+/// remain configurable fields.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ComfortConfig {
-    /// Snap-turn step in degrees.
+    /// Snap-turn step in degrees. Vivecraft's `worldRotationIncrement` default is `45`;
+    /// configured presets are 10/36/45/90/180, and `0` selects smooth turn.
     pub snap_turn_degrees: f32,
-    /// Stick magnitude that triggers a snap turn.
+    /// Raw stick magnitude that triggers a snap turn (`0.5` in Vivecraft `MCVR.java:1066`).
     pub snap_turn_threshold: f32,
-    /// Stick magnitude at or below which the snap detector re-arms.
+    /// Stick magnitude at or below which the snap detector re-arms (Quest hysteresis field).
     pub snap_turn_release: f32,
-    /// Use smooth turn instead of snap turn on the right stick.
+    /// Use smooth turn instead of snap turn on the right stick (Vivecraft uses increment `0`).
     pub smooth_turn: bool,
-    /// Smooth-turn speed in degrees per second.
+    /// Smooth-turn speed in degrees per second (default 200 = 10°/tick at 20 Hz).
     pub smooth_turn_speed_deg_s: f32,
-    /// Draw the comfort vignette while turning artificially.
+    /// Draw the comfort vignette while turning artificially (Quest comfort overlay).
     pub vignette: bool,
     /// Maximum vignette strength (0..=1).
     pub vignette_strength: f32,
@@ -49,49 +68,85 @@ pub struct ComfortConfig {
     pub floor_height_offset: f32,
     /// Seated-mode calibration offset added to the tracked eye height, in blocks/metres.
     pub seated_floor_height_offset: f32,
+    /// Full 3D origin offset from Reset Origin (`MCVR.resetPosition`): recentered X/Z and
+    /// vertical offset to reach the vanilla eye height `1.62`. Kept in sync with the active
+    /// mode's floor-height offset.
+    pub origin_offset: Vec3,
     /// Standing roomscale or seated/desktop-style setup.
     pub mode: ComfortMode,
-    /// Allow the floor/origin height to be offset and reset.
+    /// Allow standing origin offset/reset (`VRSettings.allowStandingOriginOffset`, default
+    /// `false`). Seated mode always applies origin offset like Vivecraft.
     pub allow_origin_offset: bool,
     /// Target eye height for standing mode calibration, in blocks/metres.
     pub standing_eye_height: f32,
-    /// Target eye height for seated mode calibration, in blocks/metres.
+    /// Seated player-height default (`AutoCalibration.defaultHeight`, 1.52 m).
     pub seated_eye_height: f32,
-    /// Shrink the FOV dynamically while moving artificially.
+    /// Manual height calibration (`AutoCalibration.calibrateManual`, average over 0.5 s).
+    /// When `None`, `AutoCalibration.getPlayerHeight` reports 1.52.
+    pub manual_calibration: Option<f32>,
+    /// Shrink the FOV dynamically while moving artificially (`VRSettings.useFOVReduction`,
+    /// Vivecraft default `false`).
     pub fov_reduction: bool,
     /// Maximum fraction of the FOV removed at full speed (`0..=0.75`).
     pub fov_reduction_strength: f32,
     /// Speed at which FOV reduction saturates, in blocks/s.
     pub fov_reduction_full_speed: f32,
+    /// Per-eye circular mask offset (`VRSettings.fovRedutioncOffset`, default `0.1`).
+    pub fov_reduction_offset: f32,
     /// Maximum arc teleport distance, in blocks.
     pub teleport_max_distance: f32,
-    /// Follow the arc's vertical movement when teleporting.
+    /// Finite survival teleport limits (`VRSettings.vrLimitedSurvivalTeleport`, default `true`):
+    /// adds exhaustion, spends energy (with miss time and arc aiming) and enforces the
+    /// up/down/horizontal limits when not flying.
+    pub limited_survival_teleport: bool,
+    /// Survival teleport up limit in blocks (`VRSettings.vrTeleportUpLimit`, default `1`,
+    /// `0` = off).
+    pub teleport_limit_up: i32,
+    /// Survival teleport down limit in blocks (`VRSettings.vrTeleportDownLimit`, default `4`,
+    /// `0` = off).
+    pub teleport_limit_down: i32,
+    /// Survival teleport horizontal limit in blocks (`VRSettings.vrTeleportHorizLimit`, default
+    /// `16`, `0` = off).
+    pub teleport_limit_horiz: i32,
+    /// Roomscale/tracker falling simulation (`VRSettings.simulateFalling`, default `true`).
+    ///
+    /// Only affects roomscale movement and roomscale trackers (physical jump/sneak/climb),
+    /// as in Vivecraft's `getFreeMove() || simulateFalling` guard. Teleport arcs are always
+    /// ballistic and ignore this flag.
     pub simulate_falling: bool,
-    /// Walk-in-place head-bob detector tuning.
+    /// Walk-in-place head-bob detector tuning (Quest/desktop fallback; Vivecraft uses the
+    /// controller-swing `RunInPlaceTracker`).
     pub walk_in_place: WalkInPlaceConfig,
 }
 
 impl Default for ComfortConfig {
     fn default() -> Self {
         Self {
-            snap_turn_degrees: 30.0,
-            snap_turn_threshold: 0.6,
+            snap_turn_degrees: SNAP_TURN_DEGREES_DEFAULT,
+            snap_turn_threshold: SNAP_TURN_THRESHOLD_DEFAULT,
             snap_turn_release: 0.25,
             smooth_turn: false,
-            smooth_turn_speed_deg_s: 120.0,
+            smooth_turn_speed_deg_s: SMOOTH_TURN_DEGREES_PER_SECOND,
             vignette: true,
             vignette_strength: 0.75,
             teleport: false,
             floor_height_offset: 0.0,
             seated_floor_height_offset: 0.0,
+            origin_offset: Vec3::ZERO,
             mode: ComfortMode::Standing,
-            allow_origin_offset: true,
+            allow_origin_offset: false,
             standing_eye_height: EYE_HEIGHT,
             seated_eye_height: SEATED_EYE_HEIGHT,
-            fov_reduction: true,
+            manual_calibration: None,
+            fov_reduction: false,
             fov_reduction_strength: 0.25,
             fov_reduction_full_speed: 5.612,
-            teleport_max_distance: 20.0,
+            fov_reduction_offset: FOV_REDUCTION_OFFSET_DEFAULT,
+            teleport_max_distance: TELEPORT_MAX_DISTANCE_DEFAULT,
+            limited_survival_teleport: true,
+            teleport_limit_up: TELEPORT_LIMIT_UP_DEFAULT,
+            teleport_limit_down: TELEPORT_LIMIT_DOWN_DEFAULT,
+            teleport_limit_horiz: TELEPORT_LIMIT_HORIZ_DEFAULT,
             simulate_falling: true,
             walk_in_place: WalkInPlaceConfig::default(),
         }
@@ -100,16 +155,33 @@ impl Default for ComfortConfig {
 
 impl ComfortConfig {
     pub fn sanitize(&mut self) {
-        self.snap_turn_degrees = sanitize_range(self.snap_turn_degrees, 30.0, 5.0, 90.0);
-        self.snap_turn_threshold = sanitize_range(self.snap_turn_threshold, 0.6, 0.1, 1.0);
+        // Vivecraft's rotation-increment slider offers 0 (smooth) and 10/36/45/90/180.
+        if !self.snap_turn_degrees.is_finite() {
+            self.snap_turn_degrees = SNAP_TURN_DEGREES_DEFAULT;
+        } else if self.snap_turn_degrees <= 0.0 {
+            self.smooth_turn = true;
+            self.snap_turn_degrees = SNAP_TURN_DEGREES_DEFAULT;
+        } else {
+            self.snap_turn_degrees = self.snap_turn_degrees.clamp(5.0, 180.0);
+        }
+        self.snap_turn_threshold = sanitize_range(
+            self.snap_turn_threshold,
+            SNAP_TURN_THRESHOLD_DEFAULT,
+            0.1,
+            1.0,
+        );
         self.snap_turn_release = sanitize_range(
             self.snap_turn_release,
             0.25,
             0.0,
             (self.snap_turn_threshold - 0.05).max(0.0),
         );
-        self.smooth_turn_speed_deg_s =
-            sanitize_range(self.smooth_turn_speed_deg_s, 120.0, 10.0, 720.0);
+        self.smooth_turn_speed_deg_s = sanitize_range(
+            self.smooth_turn_speed_deg_s,
+            SMOOTH_TURN_DEGREES_PER_SECOND,
+            10.0,
+            720.0,
+        );
         self.vignette_strength = sanitize_range(self.vignette_strength, 0.75, 0.0, 1.0);
         self.floor_height_offset = sanitize_range(
             self.floor_height_offset,
@@ -123,13 +195,34 @@ impl ComfortConfig {
             FLOOR_HEIGHT_OFFSET_MIN,
             FLOOR_HEIGHT_OFFSET_MAX,
         );
+        if !self.origin_offset.is_finite() {
+            self.origin_offset = Vec3::ZERO;
+        }
         self.standing_eye_height = sanitize_range(self.standing_eye_height, EYE_HEIGHT, 1.0, 2.5);
         self.seated_eye_height =
             sanitize_range(self.seated_eye_height, SEATED_EYE_HEIGHT, 0.5, 2.5);
+        self.manual_calibration = match self.manual_calibration {
+            Some(height) if height.is_finite() && height > 0.0 => Some(height.clamp(0.5, 2.5)),
+            _ => None,
+        };
         self.fov_reduction_strength = sanitize_range(self.fov_reduction_strength, 0.25, 0.0, 0.75);
         self.fov_reduction_full_speed =
             sanitize_range(self.fov_reduction_full_speed, 5.612, 0.5, 20.0);
-        self.teleport_max_distance = sanitize_range(self.teleport_max_distance, 20.0, 1.0, 64.0);
+        self.fov_reduction_offset = sanitize_range(
+            self.fov_reduction_offset,
+            FOV_REDUCTION_OFFSET_DEFAULT,
+            0.0,
+            0.3,
+        );
+        self.teleport_max_distance = sanitize_range(
+            self.teleport_max_distance,
+            TELEPORT_MAX_DISTANCE_DEFAULT,
+            1.0,
+            64.0,
+        );
+        self.teleport_limit_up = self.teleport_limit_up.clamp(0, 4);
+        self.teleport_limit_down = self.teleport_limit_down.clamp(0, 16);
+        self.teleport_limit_horiz = self.teleport_limit_horiz.clamp(0, 32);
         self.walk_in_place.sanitize();
     }
 
@@ -156,6 +249,9 @@ impl ComfortConfig {
     }
 
     /// Target eye height for the active [`ComfortMode`].
+    ///
+    /// Note: Reset Origin always targets the vanilla eye height `1.62` like
+    /// `MCVR.resetPosition`; this accessor returns the configurable Quest targets.
     pub fn target_eye_height(&self) -> f32 {
         match self.mode {
             ComfortMode::Standing => self.standing_eye_height,
@@ -163,47 +259,148 @@ impl ComfortConfig {
         }
     }
 
+    /// Whether origin offset/reset is active in the current mode.
+    ///
+    /// Vivecraft always applies `originOffset` when seated and requires
+    /// `allowStandingOriginOffset` (default `false`) when standing.
+    pub fn origin_offset_applied(&self) -> bool {
+        self.mode.is_seated() || self.allow_origin_offset
+    }
+
     /// Calibrated in-game eye height for a measured tracked eye height.
     ///
-    /// Standing mode uses `floor_height_offset`; seated mode uses
-    /// `seated_floor_height_offset`, so calibrating one mode does not leak into the other.
+    /// Standing mode uses `floor_height_offset` (only when `allow_origin_offset` is on);
+    /// seated mode uses `seated_floor_height_offset` (always active), so calibrating one mode
+    /// does not leak into the other and standing offsets respect `allowStandingOriginOffset`.
     pub fn calibrated_eye_height(&self, measured_eye_height: f32) -> f32 {
-        let offset = match self.mode {
-            ComfortMode::Standing => self.floor_height_offset,
-            ComfortMode::Seated => self.seated_floor_height_offset,
+        let offset = if self.origin_offset_applied() {
+            match self.mode {
+                ComfortMode::Standing => self.floor_height_offset,
+                ComfortMode::Seated => self.seated_floor_height_offset,
+            }
+        } else {
+            0.0
         };
         calibrated_eye_height(measured_eye_height, offset)
     }
 
-    /// Resets the origin height so a measured tracked eye height reaches
-    /// [`Self::target_eye_height`] for the active mode, storing the offset in
-    /// `floor_height_offset` (standing) or `seated_floor_height_offset` (seated).
+    /// Resets the origin height so a measured tracked eye height reaches the vanilla eye
+    /// height `1.62` (`MCVR.resetPosition`), storing the offset in `floor_height_offset`
+    /// (standing) or `seated_floor_height_offset` (seated) and in `origin_offset`.
     ///
-    /// Returns the new offset, or `None` when `allow_origin_offset` is off, the measurement is
-    /// invalid, or the required offset lies outside the supported `-2..=2` range (the stored
-    /// offsets are left unchanged rather than accepting an offset that cannot reach the target).
+    /// Returns the new vertical offset, or `None` when origin offset is not active
+    /// (`allow_origin_offset` off while standing), the measurement is invalid, or the offset
+    /// lies outside `-2..=2`. Seated mode always allows Reset Origin like Vivecraft.
     pub fn reset_origin(&mut self, measured_eye_height: f32) -> Option<f32> {
-        if !self.allow_origin_offset || !measured_eye_height.is_finite() {
+        if !measured_eye_height.is_finite() {
             return None;
         }
-        let target = self.target_eye_height();
-        if !target.is_finite() {
+        self.reset_origin_position(Vec3::new(0.0, measured_eye_height, 0.0))
+            .map(|offset| offset.y)
+    }
+
+    /// 3D Reset Origin matching `MCVR.resetPosition` (`MCVR.java:488-495`).
+    ///
+    /// Recenters the room origin on the tracked eye horizontally (offset X/Z cancel the
+    /// measured eye X/Z) and offsets Y so the eye reaches vanilla height `1.62`. Stores the
+    /// full offset in `origin_offset` and syncs the active mode's floor-height offset.
+    pub fn reset_origin_position(&mut self, measured_eye_position: Vec3) -> Option<Vec3> {
+        if !self.origin_offset_applied() || !measured_eye_position.is_finite() {
             return None;
         }
-        let offset = calibrate_floor(measured_eye_height, target);
+        let offset = Vec3::new(
+            -measured_eye_position.x,
+            EYE_HEIGHT - measured_eye_position.y,
+            -measured_eye_position.z,
+        );
         if !offset.is_finite()
-            || !(FLOOR_HEIGHT_OFFSET_MIN..=FLOOR_HEIGHT_OFFSET_MAX).contains(&offset)
+            || !(FLOOR_HEIGHT_OFFSET_MIN..=FLOOR_HEIGHT_OFFSET_MAX).contains(&offset.y)
         {
             return None;
         }
-        if (calibrated_eye_height(measured_eye_height, offset) - target).abs() > 1e-4 {
+        if (measured_eye_position.y + offset.y - EYE_HEIGHT).abs() > 1e-4 {
             return None;
         }
+        self.origin_offset = offset;
         match self.mode {
-            ComfortMode::Standing => self.floor_height_offset = offset,
-            ComfortMode::Seated => self.seated_floor_height_offset = offset,
+            ComfortMode::Standing => self.floor_height_offset = offset.y,
+            ComfortMode::Seated => self.seated_floor_height_offset = offset.y,
         }
         Some(offset)
+    }
+
+    /// Performs `AutoCalibration.calibrateManual`: averages head heights over the last
+    /// `0.5 s` and stores the result as `manual_calibration`.
+    pub fn calibrate_manual_height(&mut self, samples: &[(f32, f32)], now_s: f32) -> Option<f32> {
+        let height = average_height_in_window(samples, now_s, AUTO_CALIBRATION_WINDOW_S)?;
+        self.manual_calibration = Some(height);
+        Some(height)
+    }
+
+    /// Player height for physical sneak/jump thresholds (`AutoCalibration.getPlayerHeight`):
+    /// 1.52 in seated mode or without a manual calibration, otherwise the manual height.
+    pub fn player_height(&self) -> f32 {
+        calibrated_player_height(self.mode.is_seated(), self.manual_calibration)
+    }
+
+    /// Whether roomscale falling/tracker behaviour is enabled for the given free-move state.
+    ///
+    /// Matches Vivecraft's `!seated && (getFreeMove() || simulateFalling)` guard used by
+    /// physical jump/sneak/climb trackers. Teleport arcs do not consult `simulate_falling`.
+    pub fn roomscale_falling_active(&self, free_move: bool) -> bool {
+        !self.mode.is_seated() && (free_move || self.simulate_falling)
+    }
+
+    /// Checks Vivecraft's survival teleport limits (`TeleportTracker.java:322-341`).
+    ///
+    /// `from` is the player's current position and `to` the candidate destination. Limits
+    /// apply only when not flying and `limited_survival_teleport` is on; a limit of `0` is
+    /// off. Sneaking forbids teleporting downward by more than `0.2`, and each directional
+    /// limit allows a `0.2` tolerance (up/down/horizontal multiplied by the jump/speed
+    /// factors).
+    pub fn teleport_within_limits(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        may_fly: bool,
+        sneaking: bool,
+        jump_factor: f32,
+        speed_factor: f32,
+    ) -> bool {
+        if !from.is_finite() || !to.is_finite() {
+            return false;
+        }
+        if may_fly || !self.limited_survival_teleport {
+            return true;
+        }
+        let delta = from - to;
+        let dy = delta.y;
+        let horizontal = (delta.x * delta.x + delta.z * delta.z).sqrt();
+        let jump_factor = if jump_factor.is_finite() && jump_factor > 0.0 {
+            jump_factor
+        } else {
+            1.0
+        };
+        let speed_factor = if speed_factor.is_finite() && speed_factor > 0.0 {
+            speed_factor
+        } else {
+            1.0
+        };
+        if sneaking && dy > 0.2 {
+            return false;
+        }
+        if self.teleport_limit_down > 0 && dy > self.teleport_limit_down as f32 + 0.2 {
+            return false;
+        }
+        if self.teleport_limit_up > 0 && -dy > self.teleport_limit_up as f32 * jump_factor + 0.2 {
+            return false;
+        }
+        if self.teleport_limit_horiz > 0
+            && horizontal > self.teleport_limit_horiz as f32 * speed_factor + 0.2
+        {
+            return false;
+        }
+        true
     }
 
     /// Creates a walk-in-place detector configured from this profile.
@@ -211,19 +408,18 @@ impl ComfortConfig {
         WalkInPlaceDetector::new(self.walk_in_place)
     }
 
-    /// Traces a teleport arc under this profile's `teleport`, distance and falling options.
+    /// Traces a teleport arc under this profile's `teleport`, distance and energy settings.
     ///
-    /// Returns [`TeleportError::Disabled`] when `teleport` is off. With `simulate_falling` on
-    /// this is a gravity-bent arc resolved by [`plan_teleport`]. With `simulate_falling` off it
-    /// traces a flat horizontal ray (direction projected onto the XZ plane) without gravity or
-    /// an implicit floor impact, keeping the vertical coordinate at `origin.y`; in open air the
-    /// ray lands at `teleport_max_distance`.
+    /// Returns [`TeleportError::Disabled`] when `teleport` is off. Teleport is always the
+    /// Vivecraft ballistic arc resolved by [`plan_teleport`], independent of
+    /// `simulate_falling` (which only affects roomscale movement/trackers). The arc is cut
+    /// when `teleport_energy` is insufficient and a missing collision returns
+    /// [`TeleportError::NoSurface`].
     pub fn teleport_plan<F>(
         &self,
         origin: Vec3,
         direction: Vec3,
-        gravity: f32,
-        dt: f32,
+        teleport_energy: f32,
         collide: F,
     ) -> Result<TeleportDestination, TeleportError>
     where
@@ -232,18 +428,13 @@ impl ComfortConfig {
         if !self.teleport {
             return Err(TeleportError::Disabled);
         }
-        if self.simulate_falling {
-            plan_teleport(
-                origin,
-                direction,
-                self.teleport_max_distance,
-                gravity,
-                dt,
-                collide,
-            )
-        } else {
-            plan_flat_teleport(origin, direction, self.teleport_max_distance, dt, collide)
-        }
+        plan_teleport(
+            origin,
+            direction,
+            self.teleport_max_distance,
+            teleport_energy,
+            collide,
+        )
     }
 }
 
@@ -400,28 +591,48 @@ mod tests {
         assert_eq!(config.foveation_level, 0);
         assert_eq!(config.display_mode, "vr");
         let comfort = &config.comfort;
-        assert_eq!(comfort.snap_turn_degrees, 30.0);
-        assert_eq!(comfort.snap_turn_threshold, 0.6);
+        // Vivecraft 1.17 defaults: worldRotationIncrement=45, snap threshold 0.5 on raw axis,
+        // smooth=10*axis per 20 Hz tick (200 deg/s), FOV reduction off, offset 0.1,
+        // allowStandingOriginOffset=false, survival teleport limits 1/4/16.
+        assert_eq!(comfort.snap_turn_degrees, 45.0);
+        assert_eq!(comfort.snap_turn_threshold, 0.5);
         assert_eq!(comfort.snap_turn_release, 0.25);
         assert!(!comfort.smooth_turn);
-        assert_eq!(comfort.smooth_turn_speed_deg_s, 120.0);
+        assert_eq!(comfort.smooth_turn_speed_deg_s, 200.0);
+        assert_eq!(SMOOTH_TURN_DEGREES_PER_TICK, 10.0);
+        assert_eq!(TURN_INCREMENT_OPTIONS, [10.0, 36.0, 45.0, 90.0, 180.0]);
         assert!(comfort.vignette);
         assert_eq!(comfort.vignette_strength, 0.75);
         assert!(!comfort.teleport);
         assert_eq!(comfort.floor_height_offset, 0.0);
         assert_eq!(comfort.seated_floor_height_offset, 0.0);
+        assert_eq!(comfort.origin_offset, Vec3::ZERO);
         assert_eq!(comfort.mode, ComfortMode::Standing);
-        assert!(comfort.allow_origin_offset);
+        assert!(!comfort.allow_origin_offset);
+        assert!(!comfort.origin_offset_applied());
         assert_eq!(comfort.standing_eye_height, 1.62);
         assert_eq!(comfort.seated_eye_height, 1.52);
-        assert!(comfort.fov_reduction);
+        assert_eq!(comfort.manual_calibration, None);
+        assert_eq!(comfort.player_height(), 1.52);
+        assert!(!comfort.fov_reduction);
         assert_eq!(comfort.fov_reduction_strength, 0.25);
         assert_eq!(comfort.fov_reduction_full_speed, 5.612);
+        assert_eq!(comfort.fov_reduction_offset, 0.1);
         assert_eq!(comfort.teleport_max_distance, 20.0);
+        assert!(comfort.limited_survival_teleport);
+        assert_eq!(comfort.teleport_limit_up, 1);
+        assert_eq!(comfort.teleport_limit_down, 4);
+        assert_eq!(comfort.teleport_limit_horiz, 16);
         assert!(comfort.simulate_falling);
         assert_eq!(comfort.walk_in_place, WalkInPlaceConfig::default());
         assert_eq!(config.input, InputConfig::default());
+        assert_eq!(config.input.deadzone, 0.05);
         assert_eq!(config.locomotion, LocomotionConfig::default());
+        assert_eq!(
+            config.locomotion.free_move_mode,
+            crate::locomotion::FreeMoveMode::Controller
+        );
+        assert!(config.locomotion.analog_movement);
     }
 
     #[test]
@@ -430,7 +641,7 @@ mod tests {
             .expect("valid partial config");
         assert_eq!(partial.refresh_hz, 90);
         assert!(partial.comfort.smooth_turn);
-        assert_eq!(partial.comfort.snap_turn_degrees, 30.0);
+        assert_eq!(partial.comfort.snap_turn_degrees, 45.0);
         assert_eq!(partial.eye_resolution_scale, 0.8);
         assert_eq!(partial.display_mode, "vr");
 
@@ -450,9 +661,14 @@ mod tests {
                     "mode": "seated",
                     "standing_eye_height": 10.0,
                     "seated_eye_height": 0.1,
+                    "manual_calibration": 9.0,
                     "fov_reduction_strength": 2.0,
                     "fov_reduction_full_speed": 0.0,
+                    "fov_reduction_offset": 1.0,
                     "teleport_max_distance": 1000.0,
+                    "teleport_limit_up": 20,
+                    "teleport_limit_down": -2,
+                    "teleport_limit_horiz": 100,
                     "walk_in_place": {
                         "min_amplitude": 5.0,
                         "hysteresis": 4.0,
@@ -475,7 +691,7 @@ mod tests {
         assert_eq!(clamped.refresh_hz, 72);
         assert_eq!(clamped.render_distance_chunks, 2);
         assert_eq!(clamped.foveation_level, 3);
-        assert_eq!(clamped.comfort.snap_turn_degrees, 90.0);
+        assert_eq!(clamped.comfort.snap_turn_degrees, 180.0);
         assert_eq!(clamped.comfort.snap_turn_threshold, 1.0);
         assert_eq!(clamped.comfort.snap_turn_release, 0.95);
         assert_eq!(clamped.comfort.smooth_turn_speed_deg_s, 10.0);
@@ -484,9 +700,14 @@ mod tests {
         assert_eq!(clamped.comfort.mode, ComfortMode::Seated);
         assert_eq!(clamped.comfort.standing_eye_height, 2.5);
         assert_eq!(clamped.comfort.seated_eye_height, 0.5);
+        assert_eq!(clamped.comfort.manual_calibration, Some(2.5));
         assert_eq!(clamped.comfort.fov_reduction_strength, 0.75);
         assert_eq!(clamped.comfort.fov_reduction_full_speed, 0.5);
+        assert_eq!(clamped.comfort.fov_reduction_offset, 0.3);
         assert_eq!(clamped.comfort.teleport_max_distance, 64.0);
+        assert_eq!(clamped.comfort.teleport_limit_up, 4);
+        assert_eq!(clamped.comfort.teleport_limit_down, 0);
+        assert_eq!(clamped.comfort.teleport_limit_horiz, 32);
         assert_eq!(clamped.comfort.walk_in_place.min_amplitude, 0.5);
         assert_eq!(clamped.comfort.walk_in_place.hysteresis, 0.45);
         assert_eq!(clamped.comfort.walk_in_place.min_step_interval_s, 2.0);
@@ -500,14 +721,18 @@ mod tests {
         assert_eq!(clamped.display_mode, "vr");
 
         let low = VrConfig::parse(
-            r#"{"eye_resolution_scale": 0.1, "refresh_hz": 120, "render_distance_chunks": 1000, "foveation_level": 0, "comfort": {"snap_turn_release": 0.8}}"#,
+            r#"{"eye_resolution_scale": 0.1, "refresh_hz": 120, "render_distance_chunks": 1000, "foveation_level": 0, "comfort": {"snap_turn_release": 0.8, "snap_turn_degrees": 0}}"#,
         )
         .expect("valid low config");
         assert_eq!(low.eye_resolution_scale, 0.5);
         assert_eq!(low.refresh_hz, 90);
         assert_eq!(low.render_distance_chunks, 32);
-        // Release stays strictly below the 0.6 default threshold so hysteresis cannot chatter.
-        assert!((low.comfort.snap_turn_release - 0.55).abs() < 1e-6);
+        // snap_turn_degrees 0 selects smooth turning (Vivecraft WORLD_ROTATION_INCREMENT 0)
+        // and falls back to the 45-degree snap step.
+        assert!(low.comfort.smooth_turn);
+        assert_eq!(low.comfort.snap_turn_degrees, 45.0);
+        // Release stays strictly below the 0.5 default threshold so hysteresis cannot chatter.
+        assert!((low.comfort.snap_turn_release - 0.45).abs() < 1e-6);
         assert!(VrConfig::parse("{ not json").is_err());
     }
 
@@ -578,10 +803,19 @@ mod tests {
             vignette_strength: 0.5,
             floor_height_offset: -0.1,
             seated_floor_height_offset: 0.05,
+            origin_offset: Vec3::new(0.1, -0.05, 0.25),
             mode: ComfortMode::Seated,
+            allow_origin_offset: true,
+            manual_calibration: Some(1.6),
             teleport: true,
             teleport_max_distance: 12.0,
+            limited_survival_teleport: false,
+            teleport_limit_up: 2,
+            teleport_limit_down: 8,
+            teleport_limit_horiz: 24,
+            fov_reduction: true,
             fov_reduction_strength: 0.35,
+            fov_reduction_offset: 0.2,
             simulate_falling: false,
             ..crate::config::ComfortConfig::default()
         };
@@ -597,6 +831,8 @@ mod tests {
         let locomotion = LocomotionConfig {
             walk_speed: 4.5,
             auto_sprint: false,
+            free_move_mode: crate::locomotion::FreeMoveMode::Hmd,
+            analog_movement: false,
             ..LocomotionConfig::default()
         };
         let config = VrConfig {
@@ -631,28 +867,43 @@ mod tests {
     fn comfort_helpers_apply_profile_settings() {
         let mut comfort = ComfortConfig::default();
         assert_eq!(comfort.target_eye_height(), 1.62);
+        // Standing origin offset is off by default (Vivecraft allowStandingOriginOffset=false).
+        assert!(!comfort.allow_origin_offset);
+        comfort.floor_height_offset = 0.2;
+        assert!((comfort.calibrated_eye_height(1.4) - 1.4).abs() < 1e-6);
+        comfort.floor_height_offset = 0.0;
+        assert_eq!(comfort.reset_origin(1.3), None);
+        comfort.allow_origin_offset = true;
+        let offset = comfort.reset_origin(1.3).expect("standing origin allowed");
+        // MCVR.resetPosition always aligns to vanilla eye height 1.62.
+        assert!((offset - 0.32).abs() < 1e-6, "offset {offset}");
+        assert_eq!(comfort.floor_height_offset, offset);
+        assert_eq!(comfort.seated_floor_height_offset, 0.0);
+        assert_eq!(comfort.origin_offset, Vec3::new(0.0, offset, 0.0));
+        assert!((comfort.calibrated_eye_height(1.3) - 1.62).abs() < 1e-5);
+        assert_eq!(comfort.reset_origin(f32::NAN), None);
+
+        // Seated mode always applies origin offset and Reset Origin, even with the standing
+        // option off.
         comfort.mode = ComfortMode::Seated;
         assert_eq!(comfort.target_eye_height(), 1.52);
-        // Reset Origin computes and stores the offset for the active mode.
-        let offset = comfort.reset_origin(1.3).expect("origin allowed");
-        assert!((offset - 0.22).abs() < 1e-6, "offset {offset}");
-        assert_eq!(comfort.seated_floor_height_offset, offset);
-        assert_eq!(comfort.floor_height_offset, 0.0);
-        assert!((comfort.calibrated_eye_height(1.3) - 1.52).abs() < 1e-5);
-        assert_eq!(comfort.reset_origin(f32::NAN), None);
-        comfort.seated_floor_height_offset = 0.0;
         comfort.allow_origin_offset = false;
-        assert_eq!(comfort.reset_origin(1.3), None);
-        assert_eq!(comfort.seated_floor_height_offset, 0.0);
-        comfort.allow_origin_offset = true;
-        comfort.mode = ComfortMode::Standing;
-        comfort.standing_eye_height = 1.7;
-        let offset = comfort.reset_origin(1.6).expect("standing origin reset");
-        assert!((offset - 0.1).abs() < 1e-5, "offset {offset}");
-        assert_eq!(comfort.floor_height_offset, offset);
+        assert!(comfort.origin_offset_applied());
+        let seated = comfort.reset_origin(1.2).expect("seated origin allowed");
+        assert!((seated - 0.42).abs() < 1e-5, "seated offset {seated}");
+        assert_eq!(comfort.seated_floor_height_offset, seated);
+        assert!(comfort.origin_offset_applied());
+        assert!((comfort.calibrated_eye_height(1.2) - 1.62).abs() < 1e-5);
+        let recalibrated = comfort.reset_origin(1.3).expect("seated recalibration");
+        assert!((recalibrated - 0.32).abs() < 1e-5);
+        assert!((comfort.seated_floor_height_offset - 0.32).abs() < 1e-6);
 
-        // FOV reduction integrates the profile settings and disabled switch.
+        // FOV reduction is off by default (Vivecraft useFOVReduction=false); when enabled it
+        // integrates the profile settings and disabled switch.
         assert_eq!(comfort.fov_angle(100.0, 0.0, true), 100.0);
+        assert_eq!(comfort.fov_angle(100.0, 5.612, true), 100.0);
+        assert_eq!(comfort.fov_reduction_offset, 0.1);
+        comfort.fov_reduction = true;
         assert!(comfort.fov_angle(100.0, 5.612, true) < 100.0);
         assert!((comfort.fov_angle(100.0, f32::INFINITY, true) - 75.0).abs() < 1e-4);
         comfort.fov_reduction = false;
@@ -664,12 +915,37 @@ mod tests {
         assert_eq!(detector.step_count(), 0);
         detector.update(1.0, 0.1);
         assert_eq!(detector.step_count(), 0);
+
+        // AutoCalibration.calibrateManual: 0.5 s average stored as manual height; seated
+        // player height stays 1.52.
+        comfort.mode = ComfortMode::Standing;
+        let samples = [(0.0, 1.70), (0.6, 1.55), (0.9, 1.45), (1.0, 1.60)];
+        let manual = comfort
+            .calibrate_manual_height(&samples, 1.0)
+            .expect("samples within 0.5 s");
+        assert!((manual - (1.55 + 1.45 + 1.60) / 3.0).abs() < 1e-5);
+        assert_eq!(comfort.manual_calibration, Some(manual));
+        assert!((comfort.player_height() - manual).abs() < 1e-6);
+        comfort.mode = ComfortMode::Seated;
+        assert_eq!(comfort.player_height(), 1.52);
+
+        // simulateFalling gates roomscale/trackers (not teleport arcs).
+        comfort.mode = ComfortMode::Standing;
+        comfort.simulate_falling = true;
+        assert!(comfort.roomscale_falling_active(false));
+        comfort.simulate_falling = false;
+        assert!(!comfort.roomscale_falling_active(false));
+        assert!(comfort.roomscale_falling_active(true));
+        comfort.simulate_falling = true;
+        comfort.mode = ComfortMode::Seated;
+        assert!(!comfort.roomscale_falling_active(true));
     }
 
     #[test]
     fn calibration_offsets_are_per_mode_and_reject_unreachable_targets() {
         let mut comfort = ComfortConfig {
             mode: ComfortMode::Standing,
+            allow_origin_offset: true,
             ..ComfortConfig::default()
         };
         let standing = comfort.reset_origin(1.52).expect("standing calibration");
@@ -679,12 +955,23 @@ mod tests {
         comfort.mode = ComfortMode::Seated;
         assert!((comfort.calibrated_eye_height(1.52) - 1.52).abs() < 1e-5);
         let seated = comfort.reset_origin(1.3).expect("seated calibration");
-        assert!((seated - 0.22).abs() < 1e-5, "seated offset {seated}");
-        assert!((comfort.calibrated_eye_height(1.3) - 1.52).abs() < 1e-5);
+        // Reset Origin targets vanilla 1.62 in both modes (MCVR.resetPosition).
+        assert!((seated - 0.32).abs() < 1e-5, "seated offset {seated}");
+        assert!((comfort.calibrated_eye_height(1.3) - 1.62).abs() < 1e-5);
         assert_eq!(comfort.floor_height_offset, standing);
         // Switching back restores the standing calibration.
         comfort.mode = ComfortMode::Standing;
         assert!((comfort.calibrated_eye_height(1.52) - 1.62).abs() < 1e-5);
+
+        // 3D Reset Origin recenters X/Z and stores the full originOffset vector.
+        let recentered = comfort
+            .reset_origin_position(Vec3::new(0.35, 1.3, -0.2))
+            .expect("standing 3D origin reset");
+        assert!((recentered.x + 0.35).abs() < 1e-6);
+        assert!((recentered.y - 0.32).abs() < 1e-6);
+        assert!((recentered.z - 0.2).abs() < 1e-6);
+        assert_eq!(comfort.origin_offset, recentered);
+        assert_eq!(comfort.reset_origin_position(Vec3::NAN), None);
 
         // Required offsets outside [-2, 2] fail without mutating stored state.
         let standing_before = comfort.floor_height_offset;
@@ -694,38 +981,48 @@ mod tests {
         let seated_before = comfort.seated_floor_height_offset;
         assert_eq!(comfort.reset_origin(4.0), None);
         assert_eq!(comfort.seated_floor_height_offset, seated_before);
-        assert!((comfort.calibrated_eye_height(1.3) - 1.52).abs() < 1e-5);
+        assert!((comfort.calibrated_eye_height(1.3) - 1.62).abs() < 1e-5);
     }
 
     #[test]
     fn teleport_plan_respects_profile_switch_distance_and_falling() {
         let origin = Vec3::new(0.0, 2.0, 0.0);
         let direction = Vec3::Z;
+        let energy = crate::locomotion::TELEPORT_ENERGY_MAX;
         let collide = |_prev: Vec3, next: Vec3| {
             (next.z >= 2.0).then_some(TeleportHit::new(Vec3::new(next.x, 1.45, next.z), true))
         };
         let mut comfort = ComfortConfig::default();
         assert_eq!(
-            comfort.teleport_plan(origin, direction, 9.8, 1.0 / 60.0, collide),
+            comfort.teleport_plan(origin, direction, energy, collide),
             Err(TeleportError::Disabled)
         );
         comfort.teleport = true;
         let plan = comfort
-            .teleport_plan(origin, direction, 9.8, 1.0 / 60.0, collide)
+            .teleport_plan(origin, direction, energy, collide)
             .expect("teleport plan");
         // The reported hit surface height is preserved instead of ceil-snapped.
         assert_eq!(plan.position.y, 1.45);
         assert!(plan.position.z >= 2.0);
-        // simulate_falling off keeps the origin's vertical level.
+        // Vivecraft's teleport arc is always ballistic: simulate_falling only controls
+        // roomscale/trackers and does not flatten the arc.
         comfort.simulate_falling = false;
-        let flat = comfort
-            .teleport_plan(origin, direction, 9.8, 1.0 / 60.0, collide)
-            .expect("flat teleport");
-        assert_eq!(flat.position.y, origin.y);
+        let still_arc = comfort
+            .teleport_plan(origin, direction, energy, collide)
+            .expect("ballistic teleport");
+        assert_eq!(still_arc, plan);
+        // Energy cuts the arc: with zero energy no step is simulated -> NoSurface.
+        assert_eq!(
+            comfort.teleport_plan(origin, direction, 0.0, |_, _| Some(TeleportHit::new(
+                Vec3::new(0.0, 1.45, 0.5),
+                true
+            ))),
+            Err(TeleportError::NoSurface)
+        );
         // A short max distance rejects a landing whose true 3D distance is too far.
         comfort.teleport_max_distance = 1.0;
         comfort.simulate_falling = true;
-        let rejected = comfort.teleport_plan(origin, direction, 9.8, 1.0 / 60.0, |_prev, next| {
+        let rejected = comfort.teleport_plan(origin, direction, energy, |_prev, next| {
             (next.z >= 0.5).then_some(TeleportHit::new(Vec3::new(next.x, 5.0, next.z), true))
         });
         assert!(
@@ -735,7 +1032,7 @@ mod tests {
     }
 
     #[test]
-    fn teleport_plan_without_falling_traces_flat_ray_in_open_air_and_upward() {
+    fn teleport_plan_requires_collision_and_stays_ballistic_without_simulate_falling() {
         let mut comfort = ComfortConfig {
             teleport: true,
             simulate_falling: false,
@@ -743,60 +1040,165 @@ mod tests {
             ..ComfortConfig::default()
         };
         let origin = Vec3::new(1.0, 8.0, 2.0);
-        let collide = |_prev: Vec3, _next: Vec3| None;
-        // Open air far above the old y = 0 floor: no gravity, no floor requirement.
-        let flat = comfort
-            .teleport_plan(origin, Vec3::Z, 9.8, 1.0 / 60.0, collide)
-            .expect("open-air flat teleport");
-        assert_eq!(flat.position.y, origin.y);
-        assert!((flat.position.x - origin.x).abs() < 1e-4);
-        assert!((flat.position.z - (origin.z + 12.0)).abs() < 1e-4);
-        assert!((flat.distance - 12.0).abs() < 1e-4);
-        // Looking upward (angled) still traces the horizontal projection to max distance.
-        let upward = Vec3::new(0.0, 1.0, 1.0);
+        let energy = crate::locomotion::TELEPORT_ENERGY_MAX;
+        // Open air with no collision is NoSurface in every mode; no open-air endpoint is
+        // fabricated and the vertical level is not held flat.
+        assert_eq!(
+            comfort.teleport_plan(origin, Vec3::Z, energy, |_, _| None),
+            Err(TeleportError::NoSurface)
+        );
         let plan = comfort
-            .teleport_plan(origin, upward, 9.8, 1.0 / 60.0, collide)
-            .expect("upward flat teleport");
-        assert_eq!(plan.position.y, origin.y);
-        assert!((plan.position.x - origin.x).abs() < 1e-4);
-        assert!((plan.position.z - (origin.z + 12.0)).abs() < 1e-3);
-        // Negative origin is valid in flat mode too.
+            .teleport_plan(origin, Vec3::Z, energy, |_prev, next| {
+                (next.z >= origin.z + 3.0)
+                    .then_some(TeleportHit::new(Vec3::new(next.x, next.y, next.z), true))
+            })
+            .expect("arc collision");
+        assert!(plan.position.z >= origin.z + 3.0);
+        assert!(
+            plan.position.y < origin.y,
+            "ballistic arc must drop even with simulate_falling off: {plan:?}"
+        );
+        // Negative origins remain valid in the world-space arc.
         let low_origin = Vec3::new(0.0, -20.0, 0.0);
         let low = comfort
-            .teleport_plan(low_origin, Vec3::Z, 9.8, 1.0 / 60.0, collide)
-            .expect("negative-y flat teleport");
-        assert_eq!(low.position.y, -20.0);
-        assert!((low.position.z - 12.0).abs() < 1e-4);
-        // A straight-up aim has no horizontal projection.
-        assert_eq!(
-            comfort.teleport_plan(origin, Vec3::Y, 9.8, 1.0 / 60.0, collide),
-            Err(TeleportError::InvalidInput)
-        );
-        // Collisions still apply along the flat ray; the vertical level stays origin.y.
-        let hit = comfort
-            .teleport_plan(origin, Vec3::Z, 9.8, 1.0 / 60.0, |_prev, next| {
-                (next.z >= origin.z + 3.0)
-                    .then_some(TeleportHit::new(Vec3::new(next.x, 0.5, next.z), true))
+            .teleport_plan(low_origin, Vec3::Z, energy, |_prev, next| {
+                (next.z >= 1.0).then_some(TeleportHit::new(next, true))
             })
-            .expect("flat ray hit");
-        assert_eq!(hit.position.y, origin.y);
-        assert!(hit.position.z >= origin.z + 3.0);
-        let rejected = comfort.teleport_plan(origin, Vec3::Z, 9.8, 1.0 / 60.0, |_prev, next| {
-            (next.z >= origin.z + 3.0).then_some(TeleportHit::new(next, false))
-        });
-        assert_eq!(rejected, Err(TeleportError::NotLandable));
-        // Non-finite hit data is rejected as invalid input.
-        let invalid = comfort.teleport_plan(origin, Vec3::Z, 9.8, 1.0 / 60.0, |_prev, next| {
-            (next.z >= origin.z + 3.0)
+            .expect("negative-y arc");
+        assert!(low.position.y < -20.0);
+        // Invalid hit data is rejected as invalid input.
+        let invalid = comfort.teleport_plan(origin, Vec3::Z, energy, |_prev, next| {
+            (next.z >= origin.z + 1.0)
                 .then_some(TeleportHit::new(Vec3::new(f32::NAN, 0.0, next.z), true))
         });
         assert_eq!(invalid, Err(TeleportError::InvalidInput));
-        // Disabled still wins over the flat path.
+        // Disabled still wins.
         comfort.teleport = false;
         assert_eq!(
-            comfort.teleport_plan(origin, Vec3::Z, 9.8, 1.0 / 60.0, collide),
+            comfort.teleport_plan(origin, Vec3::Z, energy, |_, _| None),
             Err(TeleportError::Disabled)
         );
+    }
+
+    #[test]
+    fn survival_teleport_limits_match_vivecraft_defaults() {
+        let mut comfort = ComfortConfig::default();
+        let from = Vec3::new(0.0, 64.0, 0.0);
+        // Defaults 1/4/16 with +/-0.2 tolerance.
+        assert!(comfort.teleport_within_limits(
+            from,
+            Vec3::new(0.0, 60.0, 0.0),
+            false,
+            false,
+            1.0,
+            1.0
+        ));
+        assert!(!comfort.teleport_within_limits(
+            from,
+            Vec3::new(0.0, 59.7, 0.0),
+            false,
+            false,
+            1.0,
+            1.0
+        ));
+        assert!(comfort.teleport_within_limits(
+            from,
+            Vec3::new(0.0, 65.0, 0.0),
+            false,
+            false,
+            1.0,
+            1.0
+        ));
+        assert!(!comfort.teleport_within_limits(
+            from,
+            Vec3::new(0.0, 65.3, 0.0),
+            false,
+            false,
+            1.0,
+            1.0
+        ));
+        assert!(comfort.teleport_within_limits(
+            from,
+            Vec3::new(16.0, 64.0, 0.0),
+            false,
+            false,
+            1.0,
+            1.0
+        ));
+        assert!(!comfort.teleport_within_limits(
+            from,
+            Vec3::new(16.3, 64.0, 0.0),
+            false,
+            false,
+            1.0,
+            1.0
+        ));
+        // Sneaking forbids downward teleports greater than 0.2.
+        assert!(!comfort.teleport_within_limits(
+            from,
+            Vec3::new(0.0, 63.7, 0.0),
+            false,
+            true,
+            1.0,
+            1.0
+        ));
+        // Flying bypasses survival limits, as does turning limited survival off.
+        assert!(comfort.teleport_within_limits(
+            from,
+            Vec3::new(100.0, 0.0, 0.0),
+            true,
+            true,
+            1.0,
+            1.0
+        ));
+        comfort.limited_survival_teleport = false;
+        assert!(comfort.teleport_within_limits(
+            from,
+            Vec3::new(100.0, 0.0, 0.0),
+            false,
+            true,
+            1.0,
+            1.0
+        ));
+        comfort.limited_survival_teleport = true;
+        // Jump/speed factors scale up/down/horizontal limits.
+        assert!(comfort.teleport_within_limits(
+            from,
+            Vec3::new(0.0, 66.0, 0.0),
+            false,
+            false,
+            2.0,
+            1.0
+        ));
+        assert!(!comfort.teleport_within_limits(
+            from,
+            Vec3::new(0.0, 66.3, 0.0),
+            false,
+            false,
+            2.0,
+            1.0
+        ));
+        assert!(comfort.teleport_within_limits(
+            from,
+            Vec3::new(32.0, 64.0, 0.0),
+            false,
+            false,
+            1.0,
+            2.0
+        ));
+        assert!(!comfort.teleport_within_limits(from, Vec3::NAN, false, false, 1.0, 1.0));
+        // Zero disables a directional limit.
+        comfort.teleport_limit_up = 0;
+        comfort.teleport_limit_down = 0;
+        comfort.teleport_limit_horiz = 0;
+        assert!(comfort.teleport_within_limits(
+            from,
+            Vec3::new(100.0, 0.0, 0.0),
+            false,
+            false,
+            1.0,
+            1.0
+        ));
     }
 
     #[test]
@@ -852,16 +1254,27 @@ mod tests {
         // New comfort fields fall back to their defaults.
         assert_eq!(config.comfort.seated_floor_height_offset, 0.0);
         assert_eq!(config.comfort.mode, ComfortMode::Standing);
-        assert!(config.comfort.allow_origin_offset);
+        assert!(!config.comfort.allow_origin_offset);
         assert_eq!(config.comfort.standing_eye_height, 1.62);
         assert_eq!(config.comfort.seated_eye_height, 1.52);
-        assert!(config.comfort.fov_reduction);
+        assert_eq!(config.comfort.manual_calibration, None);
+        assert!(!config.comfort.fov_reduction);
         assert_eq!(config.comfort.fov_reduction_strength, 0.25);
+        assert_eq!(config.comfort.fov_reduction_offset, 0.1);
         assert_eq!(config.comfort.teleport_max_distance, 20.0);
+        assert!(config.comfort.limited_survival_teleport);
+        assert_eq!(config.comfort.teleport_limit_up, 1);
+        assert_eq!(config.comfort.teleport_limit_down, 4);
+        assert_eq!(config.comfort.teleport_limit_horiz, 16);
         assert!(config.comfort.simulate_falling);
         assert_eq!(config.comfort.walk_in_place, WalkInPlaceConfig::default());
         // New locomotion section falls back to defaults.
         assert_eq!(config.locomotion, LocomotionConfig::default());
+        assert_eq!(
+            config.locomotion.free_move_mode,
+            crate::locomotion::FreeMoveMode::Controller
+        );
+        assert!(config.locomotion.analog_movement);
         // Existing input overrides survive and newly added bindings use defaults.
         assert_eq!(config.input.deadzone, 0.2);
         assert_eq!(config.input.trigger_threshold, 0.6);

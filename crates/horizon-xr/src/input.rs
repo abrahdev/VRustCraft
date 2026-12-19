@@ -320,11 +320,18 @@ impl Default for ActionBindings {
     }
 }
 
+/// Default radial deadzone for both sticks (`VivecraftMovementInput` applies `0.05` to
+/// analog impulse axes; kept configurable for Quest stick drift).
+pub const DEFAULT_DEADZONE: f32 = 0.05;
+/// Digital movement threshold (`VivecraftMovementInput.axisToDigitalMovement`: `> 0.5` / `< -0.5`).
+pub const DIGITAL_AXIS_THRESHOLD: f32 = 0.5;
+
 /// Serde configuration for Touch Plus input mapping.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InputConfig {
-    /// Radial deadzone for both sticks, `0..=0.9` (default `0.15`).
+    /// Radial deadzone for both sticks, `0..=0.9` (default `0.05`, matching Vivecraft's
+    /// `VivecraftMovementInput` axis/key deadzone).
     pub deadzone: f32,
     /// Analog trigger/grip press threshold, `0.01..=1.0` (default `0.5`).
     pub trigger_threshold: f32,
@@ -337,7 +344,7 @@ pub struct InputConfig {
 impl Default for InputConfig {
     fn default() -> Self {
         Self {
-            deadzone: 0.15,
+            deadzone: DEFAULT_DEADZONE,
             trigger_threshold: 0.5,
             sneak_toggle: true,
             bindings: ActionBindings::default(),
@@ -348,7 +355,7 @@ impl Default for InputConfig {
 impl InputConfig {
     /// Clamps deadzone and trigger threshold into their supported ranges.
     pub fn sanitize(&mut self) {
-        self.deadzone = sanitize_range(self.deadzone, 0.15, 0.0, 0.9);
+        self.deadzone = sanitize_range(self.deadzone, DEFAULT_DEADZONE, 0.0, 0.9);
         self.trigger_threshold = sanitize_range(self.trigger_threshold, 0.5, 0.01, 1.0);
     }
 
@@ -363,6 +370,14 @@ impl InputConfig {
     /// Deadzoned movement axes `[strafe right, forward]` after applying the bindings.
     pub fn movement_axes(&self, frame: &VrInputFrame) -> [f32; 2] {
         movement_axes(self, frame)
+    }
+
+    /// Raw movement axes `[strafe right, forward]` before applying `deadzone`.
+    ///
+    /// Locomotion and Vivecraft's auto-sprint threshold use these raw axes so the deadzone
+    /// rescaling cannot shift the threshold (`VivecraftMovementInput.java:176`).
+    pub fn raw_movement_axes(&self, frame: &VrInputFrame) -> [f32; 2] {
+        raw_movement_axes(self, frame)
     }
 
     /// Deadzoned look axes `[yaw, pitch]` after applying the bindings.
@@ -413,6 +428,38 @@ pub fn apply_radial_deadzone(stick: [f32; 2], deadzone: f32) -> [f32; 2] {
     let rescaled = ((length - deadzone) / (1.0 - deadzone)).clamp(0.0, 1.0);
     let scale = rescaled / length;
     [stick[0] * scale, stick[1] * scale]
+}
+
+/// Applies Vivecraft's `Utils.applyDeadzone` to a single axis.
+///
+/// Inside the deadzone the result is zero; outside it the remaining travel is rescaled to
+/// `0..=1` with the sign preserved. Non-finite input yields `0`.
+pub fn apply_axis_deadzone(axis: f32, deadzone: f32) -> f32 {
+    if !axis.is_finite() || !deadzone.is_finite() || deadzone >= 1.0 {
+        return 0.0;
+    }
+    let deadzone = deadzone.max(0.0);
+    let magnitude = axis.abs();
+    if magnitude <= deadzone {
+        return 0.0;
+    }
+    let rescaled = ((magnitude - deadzone) / (1.0 - deadzone)).clamp(0.0, 1.0);
+    rescaled.copysign(axis)
+}
+
+/// Maps one raw axis to a digital movement impulse (`VivecraftMovementInput.axisToDigitalMovement`).
+///
+/// Values above `0.5` become `1.0`, values below `-0.5` become `-1.0`, everything else `0.0`.
+pub fn axis_to_digital_movement(value: f32) -> f32 {
+    if !value.is_finite() {
+        0.0
+    } else if value > DIGITAL_AXIS_THRESHOLD {
+        1.0
+    } else if value < -DIGITAL_AXIS_THRESHOLD {
+        -1.0
+    } else {
+        0.0
+    }
 }
 
 /// Left-stick movement vector ([x] strafe right, [y] forward) with a radial deadzone.
@@ -494,7 +541,7 @@ fn action_bits_with_analog(
     frame: &VrInputFrame,
     analog_down: [bool; ANALOG_CONTROLS.len()],
 ) -> u32 {
-    let deadzone = sanitize_range(config.deadzone, 0.15, 0.0, 0.9);
+    let deadzone = sanitize_range(config.deadzone, DEFAULT_DEADZONE, 0.0, 0.9);
     let bindings = &config.bindings;
     let mut bits = 0u32;
 
@@ -585,7 +632,7 @@ pub fn action_bits(config: &InputConfig, frame: &VrInputFrame) -> u32 {
     action_bits_with_analog(config, frame, analog_down)
 }
 
-/// Sums two deadzoned stick readings and clamps the result to the unit circle.
+/// Sums two stick readings and clamps the result to the unit circle.
 fn combine_sticks(first: [f32; 2], second: [f32; 2]) -> [f32; 2] {
     let sum = [first[0] + second[0], first[1] + second[1]];
     if !sum[0].is_finite() || !sum[1].is_finite() {
@@ -600,8 +647,37 @@ fn combine_sticks(first: [f32; 2], second: [f32; 2]) -> [f32; 2] {
     }
 }
 
+fn raw_stick(stick: [f32; 2]) -> [f32; 2] {
+    let axis = |value: f32| {
+        if value.is_finite() {
+            value.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    [axis(stick[0]), axis(stick[1])]
+}
+
+fn bound_stick_raw(
+    config: &InputConfig,
+    frame: &VrInputFrame,
+    action: GameAction,
+) -> Option<[f32; 2]> {
+    let left_bound = config.bindings.left_stick == Some(action);
+    let right_bound = config.bindings.right_stick == Some(action);
+    match (left_bound, right_bound) {
+        (false, false) => None,
+        (true, false) => Some(raw_stick(frame.left_stick)),
+        (false, true) => Some(raw_stick(frame.right_stick)),
+        (true, true) => Some(combine_sticks(
+            raw_stick(frame.left_stick),
+            raw_stick(frame.right_stick),
+        )),
+    }
+}
+
 fn bound_stick(config: &InputConfig, frame: &VrInputFrame, action: GameAction) -> Option<[f32; 2]> {
-    let deadzone = sanitize_range(config.deadzone, 0.15, 0.0, 0.9);
+    let deadzone = sanitize_range(config.deadzone, DEFAULT_DEADZONE, 0.0, 0.9);
     let left_bound = config.bindings.left_stick == Some(action);
     let right_bound = config.bindings.right_stick == Some(action);
     match (left_bound, right_bound) {
@@ -615,13 +691,25 @@ fn bound_stick(config: &InputConfig, frame: &VrInputFrame, action: GameAction) -
     }
 }
 
+/// Raw movement axes `[strafe right, forward]` for the stick(s) bound to [`GameAction::Move`]
+/// before applying the deadzone.
+///
+/// Auto-sprint compares the raw forward axis against its threshold and analog movement reads
+/// the raw magnitude, so callers feed these axes to [`crate::locomotion::LocomotionState`]
+/// while [`movement_axes`] remains the deadzoned vector for action detection. Both sticks
+/// bound to Move are summed and clamped to the unit circle exactly like [`movement_axes`].
+pub fn raw_movement_axes(config: &InputConfig, frame: &VrInputFrame) -> [f32; 2] {
+    bound_stick_raw(config, frame, GameAction::Move).unwrap_or([0.0, 0.0])
+}
+
 /// Deadzoned movement axes `[strafe right, forward]` for the stick(s) bound to
 /// [`GameAction::Move`].
 ///
 /// When both sticks are bound to Move their deadzoned readings are summed and clamped to the
 /// unit circle; `action_bits` uses the same combined rule, so either stick alone moves at full
 /// range and opposite equal deflections cancel coherently. Returns `[0.0, 0.0]` when neither
-/// stick is bound to Move.
+/// stick is bound to Move. Locomotion and auto-sprint should use [`raw_movement_axes`] so the
+/// deadzone rescale does not move the sprint threshold.
 pub fn movement_axes(config: &InputConfig, frame: &VrInputFrame) -> [f32; 2] {
     bound_stick(config, frame, GameAction::Move).unwrap_or([0.0, 0.0])
 }
@@ -796,7 +884,8 @@ mod tests {
     #[test]
     fn default_bindings_map_every_touch_plus_control() {
         let config = InputConfig::default();
-        assert_eq!(config.deadzone, 0.15);
+        assert_eq!(config.deadzone, DEFAULT_DEADZONE);
+        assert_eq!(config.deadzone, 0.05);
         assert_eq!(config.trigger_threshold, 0.5);
         assert!(config.sneak_toggle);
         let bindings = &config.bindings;
@@ -1004,6 +1093,85 @@ mod tests {
         sanitized.sanitize();
         assert_eq!(sanitized.deadzone, 0.9);
         assert_eq!(sanitized.trigger_threshold, 0.5);
+    }
+
+    #[test]
+    fn raw_movement_axes_ignore_deadzone_and_keep_auto_sprint_threshold() {
+        let config = InputConfig {
+            deadzone: 0.15,
+            ..InputConfig::default()
+        };
+        let frame = VrInputFrame {
+            left_stick: [0.0, 0.9],
+            ..Default::default()
+        };
+        // The deadzoned action vector is rescaled down to ~0.882, but the raw axis stays 0.9.
+        let deadzoned = config.movement_axes(&frame);
+        assert_close(deadzoned[1], (0.9 - 0.15) / 0.85, 1e-6);
+        let raw = config.raw_movement_axes(&frame);
+        assert_close(raw[1], 0.9, 1e-6);
+        assert_eq!(raw, raw_movement_axes(&config, &frame));
+        // Full 1.0 raw forward equals the threshold exactly after no deadzone shift.
+        assert_close(raw[1], 0.9, 1e-6);
+        assert!(crate::locomotion::wants_sprint(
+            raw,
+            false,
+            &crate::locomotion::LocomotionConfig::default()
+        ));
+        // Raw values are clamped component-wise (no radial normalize before threshold compare).
+        let diagonal = VrInputFrame {
+            left_stick: [0.9, 0.9],
+            ..Default::default()
+        };
+        assert_eq!(config.raw_movement_axes(&diagonal), [0.9, 0.9]);
+        // Binding/combine rules match movement_axes.
+        let both = InputConfig {
+            deadzone: 0.0,
+            bindings: ActionBindings {
+                right_stick: Some(GameAction::Move),
+                ..ActionBindings::default()
+            },
+            ..InputConfig::default()
+        };
+        let combined = VrInputFrame {
+            left_stick: [0.0, 0.8],
+            right_stick: [0.0, 0.8],
+            ..Default::default()
+        };
+        assert_close(both.raw_movement_axes(&combined)[1], 1.0, 1e-6);
+        let unbound = InputConfig {
+            bindings: ActionBindings {
+                left_stick: None,
+                right_stick: Some(GameAction::Turn),
+                ..ActionBindings::default()
+            },
+            ..InputConfig::default()
+        };
+        assert_eq!(unbound.raw_movement_axes(&frame), [0.0, 0.0]);
+        let invalid = VrInputFrame {
+            left_stick: [f32::NAN, f32::INFINITY],
+            ..Default::default()
+        };
+        assert_eq!(config.raw_movement_axes(&invalid), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn axis_deadzone_and_digital_threshold_match_vivecraft() {
+        // Utils.applyDeadzone: 0.05 default rescales outside the deadzone.
+        assert_eq!(apply_axis_deadzone(0.05, 0.05), 0.0);
+        assert_eq!(apply_axis_deadzone(-0.04, 0.05), 0.0);
+        assert_close(apply_axis_deadzone(0.5, 0.05), 0.45 / 0.95, 1e-6);
+        assert_close(apply_axis_deadzone(-0.5, 0.05), -(0.45 / 0.95), 1e-6);
+        assert_close(apply_axis_deadzone(1.0, 0.05), 1.0, 1e-6);
+        assert_eq!(apply_axis_deadzone(f32::NAN, 0.05), 0.0);
+        assert_eq!(apply_axis_deadzone(0.5, 1.0), 0.0);
+        // axisToDigitalMovement: >0.5 -> 1, <-0.5 -> -1, otherwise 0.
+        assert_eq!(axis_to_digital_movement(0.5), 0.0);
+        assert_eq!(axis_to_digital_movement(0.51), 1.0);
+        assert_eq!(axis_to_digital_movement(-0.5), 0.0);
+        assert_eq!(axis_to_digital_movement(-0.51), -1.0);
+        assert_eq!(axis_to_digital_movement(f32::NAN), 0.0);
+        assert_eq!(DIGITAL_AXIS_THRESHOLD, 0.5);
     }
 
     #[test]
@@ -1320,9 +1488,9 @@ mod tests {
             ..InputConfig::default()
         };
         let swapped_move = swapped.movement_axes(&frame);
-        assert_close(swapped_move[1], -(0.5 - 0.15) / 0.85, 1e-6);
+        assert_close(swapped_move[1], -(0.5 - 0.05) / 0.95, 1e-6);
         let swapped_look = swapped.look_axes(&frame);
-        assert_close(swapped_look[0], (0.6 - 0.15) / 0.85, 1e-6);
+        assert_close(swapped_look[0], (0.6 - 0.05) / 0.95, 1e-6);
         assert_eq!(swapped.look_axes(&frame)[1], 0.0);
 
         // Unbinding both sticks disables both axes and actions.

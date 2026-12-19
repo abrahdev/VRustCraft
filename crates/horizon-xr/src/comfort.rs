@@ -19,10 +19,17 @@ pub const VIGNETTE_FULL_TURN_DPS: f32 = 120.0;
 pub const FOV_REDUCTION_STRENGTH: f32 = 0.25;
 /// Default locomotion speed (blocks/s) at which FOV reduction saturates.
 pub const FOV_REDUCTION_FULL_SPEED: f32 = 5.612;
-/// Hard lower bound for the reduced/base FOV ratio.
+/// Hard lower bound for the reduced/base FOV ratio (`VRSettings.fovReductionMin`).
 pub const FOV_REDUCTION_MIN_SCALE: f32 = 0.25;
+/// Default per-eye mask offset (`VRSettings.fovRedutioncOffset`, `0.1`).
+pub const FOV_REDUCTION_OFFSET_DEFAULT: f32 = 0.1;
 /// Default eye height target when calibrated in seated mode, in blocks/metres.
 pub const SEATED_EYE_HEIGHT: f32 = 1.52;
+/// `AutoCalibration.defaultHeight`: default player height used by Vivecraft's physical
+/// sneak/jump thresholds, in blocks/metres.
+pub const AUTO_CALIBRATION_DEFAULT_HEIGHT: f32 = 1.52;
+/// `AutoCalibration.calibrateManual` averages `hmdPivotHistory` over this many seconds.
+pub const AUTO_CALIBRATION_WINDOW_S: f32 = 0.5;
 
 /// Whether the player uses standing roomscale controls or a seated/desktop-style setup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -78,7 +85,12 @@ impl<'de> Deserialize<'de> for ComfortMode {
     }
 }
 
-/// Tuning for the walk-in-place head-bob step detector.
+/// Tuning for the Quest/desktop walk-in-place head-bob step detector.
+///
+/// Note: Vivecraft's `RunTracker` does **not** use head height; it derives run-in-place
+/// speed from controller swing history (`controllerHistory[i].averageSpeed(0.33)`). This
+/// height-based detector is kept as a Quest/desktop fallback; see
+/// [`crate::locomotion::RunInPlaceTracker`] for the Vivecraft controller-swing tracker.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WalkInPlaceConfig {
@@ -402,27 +414,21 @@ fn normalize_direction(direction: Vec3) -> Vec3 {
     }
 }
 
-/// Shared teleport-aim parabola sampler.
+/// World-space teleport-aim parabola sampler without any implicit floor plane.
 ///
-/// With `floor` set, the legacy `y = floor` landing plane is applied (public [`teleport_arc`]
-/// keeps `floor = Some(0.0)` for compatibility); with `floor = None`, the parabola is traced
-/// in full world space, including negative Y (world floor is at `-64`, not `0`), and no
-/// implicit floor impact is fabricated.
+/// The arc is traced in full world space, including negative Y (the world bottom is `-64`,
+/// not `0`), and never fabricates a floor impact. Callers that need collisions (such as
+/// [`crate::locomotion::plan_teleport`]) supply a collision callback or use
+/// [`crate::locomotion::teleport_arc_vivecraft`] for the fixed-step Vivecraft arc.
 fn trace_teleport_arc(
     origin: Vec3,
     direction: Vec3,
     max_distance: f32,
     gravity: f32,
     dt: f32,
-    floor: Option<f32>,
 ) -> Vec<Vec3> {
     if !origin.is_finite() {
         return Vec::new();
-    }
-    if let Some(floor) = floor
-        && origin.y <= floor
-    {
-        return vec![origin];
     }
     if !max_distance.is_finite()
         || max_distance <= 0.0
@@ -454,39 +460,8 @@ fn trace_teleport_arc(
         1.0 / 60.0
     };
     let vertical_speed = dir.y * max_distance;
-    let height = |t: f32| origin.y + vertical_speed * t - 0.5 * gravity * t * t;
-    // The arc is concave down and starts above the floor, so it has at most one root in (0, 1].
-    let ground_hit = if let Some(floor) = floor
-        && height(1.0) <= floor
-    {
-        let (mut lo, mut hi) = (0.0f32, 1.0f32);
-        for _ in 0..32 {
-            let mid = (lo + hi) * 0.5;
-            if height(mid) > floor {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        Some((lo + hi) * 0.5)
-    } else {
-        None
-    };
-    let end_time = ground_hit.unwrap_or(1.0);
-    if end_time <= 0.0 {
-        return vec![origin];
-    }
     let sample = |t: f32| -> Vec3 {
-        let y = match floor {
-            Some(floor) => {
-                if ground_hit.is_some() && t >= end_time {
-                    floor
-                } else {
-                    height(t).max(floor)
-                }
-            }
-            None => height(t),
-        };
+        let y = origin.y + vertical_speed * t - 0.5 * gravity * t * t;
         let distance = max_distance * t;
         Vec3::new(
             origin.x + horizontal.x * distance,
@@ -495,21 +470,21 @@ fn trace_teleport_arc(
         )
     };
     const MAX_STEPS: usize = 10_000;
-    // Scale the step so the whole arc to `end_time` is always covered, even for a tiny `dt`:
-    // never truncate the loop and then jump straight to `end_time` (which would skip
-    // intermediate collision segments for callers like `plan_teleport`).
-    let raw_steps = end_time / dt;
+    // Scale the step so the whole arc is always covered, even for a tiny `dt`: never
+    // truncate the loop and then jump straight to the end (which would skip intermediate
+    // collision segments for callers like `plan_teleport`).
+    let raw_steps = 1.0 / dt;
     let steps = if raw_steps.is_finite() && raw_steps >= 0.0 {
         (raw_steps.ceil().max(1.0) as usize).min(MAX_STEPS)
     } else {
         MAX_STEPS
     };
-    let step = end_time / steps as f32;
+    let step = 1.0 / steps as f32;
     let mut points = Vec::with_capacity(steps + 1);
     points.push(origin);
     for index in 1..=steps {
         let t = if index == steps {
-            end_time
+            1.0
         } else {
             index as f32 * step
         };
@@ -521,22 +496,7 @@ fn trace_teleport_arc(
     points
 }
 
-/// Traces a gravity-bent teleport arc in world space without any implicit `y = 0` floor.
-///
-/// This is the arc used by [`crate::locomotion::plan_teleport`]: it supports negative Y origins
-/// and never invents a floor landing. The collision callback is responsible for reporting
-/// real world surfaces (or none, as in the void/End).
-pub(crate) fn teleport_arc_world(
-    origin: Vec3,
-    direction: Vec3,
-    max_distance: f32,
-    gravity: f32,
-    dt: f32,
-) -> Vec<Vec3> {
-    trace_teleport_arc(origin, direction, max_distance, gravity, dt, None)
-}
-
-/// Samples a teleport-aim parabola from `origin` along `direction`.
+/// Samples a teleport-aim parabola from `origin` along `direction` in world space.
 ///
 /// The horizontal component of `direction` sets the travel direction; the horizontal speed
 /// is `max_distance` per second, so an unobstructed arc ends at `max_distance` after one
@@ -545,13 +505,16 @@ pub(crate) fn teleport_arc_world(
 /// direction's Y component times `max_distance`, and `gravity` (positive, m/s², falling back
 /// to `9.8` when invalid) bends the arc down. The arc is sampled every `dt` seconds (falling
 /// back to `1/60`); when `dt` would need more than 10 000 samples the step is scaled so the
-/// whole arc through `end_time` is still sampled without gaps. The arc stops at
-/// `max_distance` or where it reaches the floor (`y = 0`), and never produces a sample below
-/// `y = 0`. The first sample is always `origin`.
+/// whole arc is still sampled without gaps. The first sample is always `origin`.
+///
+/// There is no implicit `y = 0` floor: negative Y origins and samples below `y = 0` are
+/// valid and the arc is never clamped or stopped by a fabricated ground plane. Collision
+/// with real world geometry belongs to [`crate::locomotion::plan_teleport`] and
+/// [`crate::locomotion::teleport_arc_vivecraft`] (fixed-step Vivecraft arc).
 ///
 /// Any finite non-zero direction magnitude is accepted and normalized. A zero/non-finite
-/// direction, a non-positive `max_distance`, or an origin already on or below the floor
-/// returns a single point (`[origin]` when the origin is on or below the floor).
+/// direction or a non-positive/non-finite `max_distance` returns a single point `[origin]`.
+/// A non-finite origin returns an empty vector.
 pub fn teleport_arc(
     origin: Vec3,
     direction: Vec3,
@@ -564,7 +527,7 @@ pub fn teleport_arc(
     } else {
         9.8
     };
-    trace_teleport_arc(origin, direction, max_distance, gravity, dt, Some(0.0))
+    trace_teleport_arc(origin, direction, max_distance, gravity, dt)
 }
 
 /// Floor calibration offset for a measured eye height in world space.
@@ -587,6 +550,46 @@ pub fn calibrated_eye_height(measured_eye_height: f32, floor_height_offset: f32)
         0.0
     };
     measured_eye_height + offset
+}
+
+/// Averages height samples in the last `window_s` seconds ending at `now_s`.
+///
+/// Each sample is `(timestamp_seconds, height)`. This mirrors Vivecraft's
+/// `AutoCalibration.calibrateManual`: it averages `hmdPivotHistory.averagePosition(0.5).y`,
+/// ignoring samples older than the window (or in the future) and non-finite samples. Returns
+/// `None` when no sample lies inside the window.
+pub fn average_height_in_window(samples: &[(f32, f32)], now_s: f32, window_s: f32) -> Option<f32> {
+    if !now_s.is_finite() || !window_s.is_finite() || window_s < 0.0 {
+        return None;
+    }
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    for &(timestamp, height) in samples {
+        if !timestamp.is_finite() || !height.is_finite() {
+            continue;
+        }
+        let age = now_s - timestamp;
+        if age < 0.0 || age > window_s {
+            continue;
+        }
+        sum += height;
+        count += 1;
+    }
+    (count > 0).then_some(sum / count as f32)
+}
+
+/// Player height for physical sneak/jump thresholds (`AutoCalibration.getPlayerHeight`).
+///
+/// Seated mode always reports the 1.52 default; standing mode reports the manual
+/// calibration when present and finite, otherwise 1.52.
+pub fn calibrated_player_height(seated: bool, manual_calibration: Option<f32>) -> f32 {
+    if seated {
+        return AUTO_CALIBRATION_DEFAULT_HEIGHT;
+    }
+    match manual_calibration {
+        Some(height) if height.is_finite() && height > 0.0 => height,
+        _ => AUTO_CALIBRATION_DEFAULT_HEIGHT,
+    }
 }
 
 #[cfg(test)]
@@ -669,48 +672,47 @@ mod tests {
     }
 
     #[test]
-    fn teleport_arc_lands_above_or_on_the_floor_within_range() {
+    fn teleport_arc_traces_world_space_without_a_magic_floor() {
         let origin = Vec3::new(2.0, 1.6, -3.0);
         let max = 12.0f32;
         let flat = Vec3::new(0.0, 0.0, 1.0);
         let points = teleport_arc(origin, flat, max, 9.8, 1.0 / 60.0);
         assert!(points.len() > 10, "too few samples: {}", points.len());
         assert_eq!(points[0], origin);
-        assert!(
-            points.iter().all(|p| p.y >= 0.0),
-            "crossed the floor: {points:?}"
-        );
         for pair in points.windows(2) {
             assert!(pair[1].z >= pair[0].z, "not moving forward: {pair:?}");
             assert!(pair[1].y <= pair[0].y, "flat arc rose: {pair:?}");
         }
         let last = *points.last().expect("non-empty arc");
-        assert_close(last.y, 0.0, 1e-6);
+        // No magic y = 0 floor: the arc continues below sea level and finishes after 1 s.
+        assert_close(last.y, origin.y - 0.5 * 9.8, 1e-4);
         let horizontal = ((last.x - origin.x).powi(2) + (last.z - origin.z).powi(2)).sqrt();
-        assert!(horizontal > max * 0.25, "arc ended too early: {horizontal}");
-        assert!(
-            horizontal <= max + 1e-4,
-            "arc exceeded max_distance: {horizontal}"
-        );
+        assert_close(horizontal, max, 1e-3);
 
-        // Aiming upward keeps the arc alive to max_distance.
+        // Aiming upward gives a higher apex while still covering the whole horizontal range.
         let upward = Vec3::new(0.0, 0.5, 1.0);
         let up_points = teleport_arc(origin, upward, max, 9.8, 1.0 / 30.0);
-        assert!(up_points.iter().all(|p| p.y > 0.0), "{up_points:?}");
         let up_last = *up_points.last().expect("non-empty upward arc");
+        assert!(
+            up_points.iter().any(|p| p.y > origin.y),
+            "upward arc never rose: {up_points:?}"
+        );
+        let dir_y = upward.normalize().y;
+        assert_close(up_last.y, origin.y + dir_y * max - 0.5 * 9.8, 1e-3);
         let up_horizontal =
             ((up_last.x - origin.x).powi(2) + (up_last.z - origin.z).powi(2)).sqrt();
         assert_close(up_horizontal, max, 1e-3);
 
-        // Aiming down lands earlier but still never goes below the floor.
+        // Aiming down ends much lower; there is no floor clamp or early stop.
         let downward = Vec3::new(0.0, -0.5, 1.0);
         let down_points = teleport_arc(origin, downward, max, 9.8, 1.0 / 60.0);
-        assert!(down_points.iter().all(|p| p.y >= 0.0), "{down_points:?}");
         let down_last = *down_points.last().expect("non-empty downward arc");
-        assert_close(down_last.y, 0.0, 1e-6);
-        let down_horizontal =
-            ((down_last.x - origin.x).powi(2) + (down_last.z - origin.z).powi(2)).sqrt();
-        assert!(down_horizontal < horizontal);
+        assert!(down_last.y < last.y);
+        assert_close(
+            down_last.y,
+            origin.y + downward.normalize().y * max - 0.5 * 9.8,
+            1e-3,
+        );
         // Invalid inputs collapse to the start instead of panicking or hanging.
         assert_eq!(
             teleport_arc(origin, Vec3::ZERO, max, 9.8, 0.1),
@@ -731,8 +733,9 @@ mod tests {
         assert!(points.iter().all(|point| point.is_finite()));
         assert_eq!(points[0], origin);
         let last = *points.last().expect("non-empty arc");
-        assert_close(last.y, 0.0, 1e-6);
-        // Consecutive samples stay close together; no giant jump to `end_time`.
+        assert_close(last.y, origin.y - 0.5 * 9.8, 1e-4);
+        assert_close(last.z, max, 1e-4);
+        // Consecutive samples stay close together; no giant jump to the end.
         let mut max_step = 0.0f32;
         for pair in points.windows(2) {
             assert!(pair[1].z >= pair[0].z, "not monotonic: {pair:?}");
@@ -794,7 +797,12 @@ mod tests {
                 assert!(point.is_finite(), "non-finite sample {point:?}");
                 assert_close(point.x, origin.x, 1e-5);
                 assert_close(point.z, origin.z, 1e-5);
-                assert!(point.y >= 0.0, "crossed floor: {point:?}");
+            }
+            let last = *points.last().expect("non-empty vertical arc");
+            if direction == Vec3::Y {
+                assert!(last.y > origin.y, "upward arc did not rise: {last:?}");
+            } else {
+                assert!(last.y < origin.y, "downward arc did not fall: {last:?}");
             }
         }
 
@@ -809,14 +817,52 @@ mod tests {
             "small direction did not move: {last:?}"
         );
         assert_close(last.z, origin.z, 1e-5);
-        assert!(last.y >= 0.0);
 
-        // An origin below the floor returns exactly the origin, not a point clamped to y = 0.
+        // An underground origin is valid and stays underground instead of collapsing to
+        // a fabricated y = 0 plane.
         let underground = Vec3::new(1.0, -2.0, 4.0);
-        assert_eq!(
-            teleport_arc(underground, Vec3::Z, max, 9.8, 0.1),
-            vec![underground]
+        let deep = teleport_arc(underground, Vec3::Z, max, 9.8, 0.1);
+        assert!(deep.len() > 2, "underground arc collapsed: {deep:?}");
+        assert_eq!(deep[0], underground);
+        assert!(deep.iter().all(|point| point.is_finite()));
+        let last = *deep.last().expect("non-empty underground arc");
+        assert!(
+            last.y < underground.y,
+            "underground arc was clamped: {last:?}"
         );
+        assert_close(last.y, underground.y - 0.5 * 9.8, 1e-4);
+    }
+
+    #[test]
+    fn auto_calibration_averages_the_last_half_second_at_one_point_five_two() {
+        assert_eq!(SEATED_EYE_HEIGHT, AUTO_CALIBRATION_DEFAULT_HEIGHT);
+        assert_eq!(AUTO_CALIBRATION_DEFAULT_HEIGHT, 1.52);
+        assert_eq!(AUTO_CALIBRATION_WINDOW_S, 0.5);
+        let samples = [
+            (0.0, 1.70),
+            (0.4, 1.54),
+            (0.5, 1.50),
+            (0.9, 1.48),
+            (1.0, 1.60),
+        ];
+        // Only samples within 0.5 s of now (0.5, 0.9, 1.0) are averaged.
+        let avg = average_height_in_window(&samples, 1.0, AUTO_CALIBRATION_WINDOW_S)
+            .expect("samples inside window");
+        assert_close(avg, (1.50 + 1.48 + 1.60) / 3.0, 1e-5);
+        // A sample exactly at the window boundary is included; older/ future are not.
+        let boundary = average_height_in_window(&[(0.5, 1.0)], 1.0, 0.5).expect("boundary");
+        assert_close(boundary, 1.0, 1e-6);
+        assert_eq!(average_height_in_window(&[(0.0, 1.0)], 1.0, 0.5), None);
+        assert_eq!(average_height_in_window(&[(1.1, 1.0)], 1.0, 0.5), None);
+        assert_eq!(average_height_in_window(&[(f32::NAN, 1.6)], 1.0, 0.5), None);
+        assert_eq!(average_height_in_window(&samples, f32::NAN, 0.5), None);
+        assert_eq!(average_height_in_window(&samples, 1.0, -0.5), None);
+
+        // AutoCalibration.getPlayerHeight: seated always 1.52; standing uses manual height.
+        assert_eq!(calibrated_player_height(true, Some(1.8)), 1.52);
+        assert_eq!(calibrated_player_height(false, None), 1.52);
+        assert_close(calibrated_player_height(false, Some(1.71)), 1.71, 1e-6);
+        assert_eq!(calibrated_player_height(false, Some(f32::NAN)), 1.52);
     }
 
     #[test]

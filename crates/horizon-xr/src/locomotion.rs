@@ -4,10 +4,12 @@
 //! `docs/vr/VIVECRAFT-REFERENCE.md`; it uses only pure math and callbacks so the game layer
 //! can query blocks and reroute movement through its existing routes.
 
+use std::collections::VecDeque;
+
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
-use crate::comfort::teleport_arc_world;
+use crate::input::axis_to_digital_movement;
 
 /// Default walking speed in blocks per second (vanilla walking speed).
 pub const DEFAULT_WALK_SPEED: f32 = 4.317;
@@ -17,17 +19,81 @@ pub const DEFAULT_SPRINT_SPEED: f32 = 5.612;
 pub const DEFAULT_ACCELERATION: f32 = 16.0;
 /// Default smoothing deceleration in blocks per second squared.
 pub const DEFAULT_DECELERATION: f32 = 24.0;
-/// Default forward stick deflection that triggers auto-sprint.
+/// Default forward stick deflection that triggers auto-sprint (`VRSettings.autoSprintThreshold`).
 pub const DEFAULT_SPRINT_THRESHOLD: f32 = 0.9;
 
 /// Maximum teleport energy reserve.
 pub const TELEPORT_ENERGY_MAX: f32 = 100.0;
-/// Energy spent per block crossed by a teleport.
+/// Energy spent per block crossed by a teleport (`distance * 4`).
 pub const TELEPORT_ENERGY_COST_PER_BLOCK: f32 = 4.0;
-/// Energy regenerated per second while not teleporting.
-pub const TELEPORT_ENERGY_RECHARGE_PER_S: f32 = 20.0;
+/// Energy regenerated per tick (`TeleportTracker.doProcess`: `++teleportEnergy` at 20 Hz).
+pub const TELEPORT_ENERGY_RECHARGE_PER_TICK: f32 = 1.0;
+/// Tick rate used by Vivecraft's teleport arc and energy recharge.
+pub const TELEPORT_ENERGY_TICK_HZ: f32 = 20.0;
+/// Energy regenerated per second (`20` at 20 Hz, i.e. `1/tick`).
+pub const TELEPORT_ENERGY_RECHARGE_PER_S: f32 =
+    TELEPORT_ENERGY_RECHARGE_PER_TICK * TELEPORT_ENERGY_TICK_HZ;
 /// Exhaustion gained per block crossed by a teleport (`distance / 16 * 1.2`).
 pub const TELEPORT_EXHAUSTION_PER_BLOCK: f32 = 1.2 / 16.0;
+
+/// Vivecraft `TeleportTracker` arc length limit: the arc holds at most 50 points
+/// (origin at index 0 plus up to 49 simulated steps in the `for (j = 1; j < 50; ...)` loop).
+pub const TELEPORT_ARC_MAX_STEPS: usize = 50;
+/// Arc simulation tick rate (`TeleportTracker` updates once per 20 Hz tick).
+pub const TELEPORT_ARC_TICK_HZ: f32 = 20.0;
+/// Seconds represented by one arc step (`1 / 20 s`).
+pub const TELEPORT_ARC_STEP_SECONDS: f32 = 1.0 / TELEPORT_ARC_TICK_HZ;
+/// Launch speed per arc step (`vec33 = direction * 0.5F`).
+pub const TELEPORT_ARC_SPEED_PER_STEP: f32 = 0.5;
+/// Gravity acceleration per arc step² (`float f = 0.098F`).
+pub const TELEPORT_ARC_GRAVITY_PER_STEP: f32 = 0.098;
+/// Teleport energy required before step index `j` is simulated (`j * 4 > teleportEnergy`).
+pub const TELEPORT_ARC_ENERGY_PER_STEP: f32 = 4.0;
+
+/// Default survival teleport up limit (`VRSettings.vrTeleportUpLimit`, `1`; `0` = off).
+pub const TELEPORT_LIMIT_UP_DEFAULT: i32 = 1;
+/// Default survival teleport down limit (`VRSettings.vrTeleportDownLimit`, `4`; `0` = off).
+pub const TELEPORT_LIMIT_DOWN_DEFAULT: i32 = 4;
+/// Default survival teleport horizontal limit (`VRSettings.vrTeleportHorizLimit`, `16`; `0` = off).
+pub const TELEPORT_LIMIT_HORIZ_DEFAULT: i32 = 16;
+
+/// Vivecraft's free-move modes (`VRSettings.FreeMove`, default `CONTROLLER`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FreeMoveMode {
+    /// Move relative to the secondary controller's aim (Vivecraft default).
+    #[default]
+    Controller,
+    /// Move relative to the HMD gaze.
+    Hmd,
+    /// Run in place from controller swing history (`RunTracker`).
+    RunInPlace,
+    /// Physical roomscale movement only.
+    Room,
+}
+
+impl FreeMoveMode {
+    /// Parses a mode name case-insensitively, accepting snake_case and habitually used aliases.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "controller" | "joypad" => Some(Self::Controller),
+            "hmd" => Some(Self::Hmd),
+            "run_in_place" | "run-in-place" | "runinplace" => Some(Self::RunInPlace),
+            "room" => Some(Self::Room),
+            _ => None,
+        }
+    }
+
+    /// Canonical snake_case name, matching the serde representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Controller => "controller",
+            Self::Hmd => "hmd",
+            Self::RunInPlace => "run_in_place",
+            Self::Room => "room",
+        }
+    }
+}
 
 /// Movement tuning for gaze-relative VR locomotion.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -41,10 +107,15 @@ pub struct LocomotionConfig {
     pub acceleration: f32,
     /// Deceleration in blocks/s² while slowing down or stopping.
     pub deceleration: f32,
-    /// Trigger sprint automatically when the stick is pushed fully forward.
+    /// Trigger sprint automatically when the raw forward axis reaches `sprint_threshold`.
     pub auto_sprint: bool,
-    /// Forward stick deflection at which auto-sprint engages.
+    /// Raw forward axis deflection at which auto-sprint engages (`VRSettings` default `0.9`).
     pub sprint_threshold: f32,
+    /// Vivecraft free-move mode (`VRSettings.vrFreeMoveMode`, default `Controller`).
+    pub free_move_mode: FreeMoveMode,
+    /// Analog stick movement (`VRSettings.analogMovement`, default `true`). When off, axes are
+    /// quantized by `axisToDigitalMovement` (`>0.5` / `<-0.5`).
+    pub analog_movement: bool,
 }
 
 impl Default for LocomotionConfig {
@@ -56,6 +127,8 @@ impl Default for LocomotionConfig {
             deceleration: DEFAULT_DECELERATION,
             auto_sprint: true,
             sprint_threshold: DEFAULT_SPRINT_THRESHOLD,
+            free_move_mode: FreeMoveMode::Controller,
+            analog_movement: true,
         }
     }
 }
@@ -83,6 +156,11 @@ impl LocomotionConfig {
         } else {
             config.walk_speed
         }
+    }
+
+    /// Whether Vivecraft's `RunTracker` (run-in-place) is active for the given mode state.
+    pub fn run_in_place_active(&self, free_move: bool, seated: bool) -> bool {
+        free_move && !seated && self.free_move_mode == FreeMoveMode::RunInPlace
     }
 }
 
@@ -142,6 +220,17 @@ fn sanitize_stick(input: [f32; 2]) -> [f32; 2] {
     }
 }
 
+/// Clamps each axis component independently without radial normalization.
+///
+/// Vivecraft's auto-sprint threshold compares the raw forward axis (`vector2.getY()`)
+/// directly, independent of the strafe component.
+fn clamp_axes(input: [f32; 2]) -> [f32; 2] {
+    if !input[0].is_finite() || !input[1].is_finite() {
+        return [0.0, 0.0];
+    }
+    [input[0].clamp(-1.0, 1.0), input[1].clamp(-1.0, 1.0)]
+}
+
 /// Horizontal movement direction in world space for a stick reading and head gaze.
 ///
 /// `input` is `[x strafe right, y forward]` with magnitude at most one. The gaze is
@@ -166,11 +255,12 @@ pub fn planar_move_direction(input: [f32; 2], gaze: Vec3) -> Vec3 {
 ///
 /// Sprinting only applies while moving forward (`input[1] > 0`). Holding the sprint binding
 /// (`sprint_held`) always requests sprint; auto-sprint requests it when `auto_sprint` is on
-/// and the forward deflection reaches `sprint_threshold`.
+/// and the raw forward axis reaches `sprint_threshold`. The forward axis is compared without
+/// deadzone rescaling or radial normalization, matching `VivecraftMovementInput.java:176`.
 pub fn wants_sprint(input: [f32; 2], sprint_held: bool, config: &LocomotionConfig) -> bool {
     let mut config = *config;
     config.sanitize();
-    let forward = sanitize_stick(input)[1];
+    let forward = clamp_axes(input)[1];
     forward > 0.0 && (sprint_held || (config.auto_sprint && forward >= config.sprint_threshold))
 }
 
@@ -239,8 +329,15 @@ impl LocomotionState {
 
     /// Advances locomotion by `dt` seconds and returns this frame's velocity/displacement.
     ///
-    /// `input` is the deadzoned stick reading `[strafe right, forward]`. Its direction is
-    /// rotated into the horizontal gaze frame and its magnitude scales the target speed.
+    /// `input` is the raw analog stick reading `[strafe right, forward]` (for example from
+    /// [`crate::input::raw_movement_axes`]). Its direction is rotated into the horizontal gaze
+    /// frame and its magnitude scales the target speed. Auto-sprint compares the raw forward
+    /// axis against `config.sprint_threshold`; at or above the threshold the forward impulse
+    /// becomes `1.0` (full sprint speed), while below it and with `analog_movement` on the
+    /// forward impulse is divided by the threshold (`VivecraftMovementInput.java:176-184`).
+    /// With `analog_movement` off each axis is quantized with `axis_to_digital_movement`
+    /// (`abs > 0.5`).
+    ///
     /// Velocity moves linearly toward the target at `config.acceleration` when speeding up and
     /// `config.deceleration` when slowing down, stopping or turning back, and the displacement
     /// is integrated exactly for that constant acceleration.
@@ -267,13 +364,32 @@ impl LocomotionState {
         }
         let mut config = *config;
         config.sanitize();
-        let input = sanitize_stick(input);
-        let forward = self.heading;
-        let right = forward.cross(Vec3::Y);
-        let wish = forward * input[1] + right * input[0];
+        let raw = clamp_axes(input);
+        let raw_forward = raw[1];
+        let (mut strafe, mut forward) = if config.analog_movement {
+            (raw[0], raw[1])
+        } else {
+            (
+                axis_to_digital_movement(raw[0]),
+                axis_to_digital_movement(raw[1]),
+            )
+        };
+        let sprinting = raw_forward > 0.0
+            && (sprint_held || (config.auto_sprint && raw_forward >= config.sprint_threshold));
+        if sprinting {
+            forward = 1.0;
+        } else if config.auto_sprint && config.analog_movement && forward > 0.0 {
+            forward = (forward / config.sprint_threshold).min(1.0);
+        }
+        let axes = sanitize_stick([strafe, forward]);
+        strafe = axes[0];
+        forward = axes[1];
+        let forward_dir = self.heading;
+        let right = forward_dir.cross(Vec3::Y);
+        let wish = forward_dir * forward + right * strafe;
         let wish = if wish.is_finite() { wish } else { Vec3::ZERO };
         let moving = wish.length_squared() > 0.0;
-        let sprinting = moving && wants_sprint(input, sprint_held, &config);
+        let sprinting = moving && sprinting;
         let target_speed = if sprinting {
             config.sprint_speed
         } else {
@@ -331,6 +447,25 @@ impl LocomotionState {
             displacement,
             sprinting,
         }
+    }
+
+    /// Convenience form of [`LocomotionState::step`] that reads raw movement axes through
+    /// [`crate::input::InputConfig::raw_movement_axes`].
+    ///
+    /// The deadzone still applies to [`crate::input::InputConfig::movement_axes`] for action
+    /// detection and look vectors, but locomotion and the auto-sprint threshold use the raw
+    /// forward axis exactly like `VivecraftMovementInput.java:176`.
+    pub fn step_from_input(
+        &mut self,
+        input_config: &crate::input::InputConfig,
+        frame: &crate::input::VrInputFrame,
+        gaze_forward: Vec3,
+        sprint_held: bool,
+        config: &LocomotionConfig,
+        dt: f32,
+    ) -> LocomotionStep {
+        let axes = input_config.raw_movement_axes(frame);
+        self.step(axes, gaze_forward, sprint_held, config, dt)
     }
 }
 
@@ -487,25 +622,78 @@ fn resolve_teleport_hit(hit: TeleportHit) -> Result<Vec3, TeleportError> {
     Ok(Vec3::new(hit.point.x, surface_y, hit.point.z))
 }
 
-/// Traces a teleport arc and returns a validated destination at the reported surface.
+/// Traces the Vivecraft 1.17 teleport arc in world space.
 ///
-/// The arc is sampled in world space with [`crate::comfort::teleport_arc_world`] (no implicit
-/// `y = 0` floor, so origins below sea level including negative Y are valid) and the `collide`
-/// callback is called for each segment `(previous, next)` in order; the first `Some(hit)` ends
-/// the arc. The hit's real surface height is preserved without re-snapping: callbacks report
-/// partial-block tops through `point.y` or [`TeleportHit::surface_y`]. A hit with a non-finite
-/// point or surface returns [`TeleportError::InvalidInput`]; a hit that is not landable or
-/// whose destination AABB is not free returns [`TeleportError::NotLandable`].
+/// Mirrors `TeleportTracker.updateTeleportArc` (`TeleportTracker.java:278-356`):
+///
+/// * at most 50 arc points (`origin` at index 0 plus up to 49 simulated steps),
+/// * one step per 20 Hz tick (one step represents 0.05 s),
+/// * launch velocity `direction * 0.5` per step,
+/// * gravity `0.098` blocks per step² added after every step,
+/// * step `j` is simulated only while `j * 4 <= teleport_energy`, so the arc is cut short
+///   when energy is insufficient (with zero energy the result is just `[origin]`).
+///
+/// No implicit floor is applied: the arc is traced in full world space including negative Y.
+/// Invalid or zero direction returns `[origin]`; a non-finite origin returns an empty vector.
+pub fn teleport_arc_vivecraft(origin: Vec3, direction: Vec3, teleport_energy: f32) -> Vec<Vec3> {
+    if !origin.is_finite() {
+        return Vec::new();
+    }
+    if !direction.is_finite() || direction.length_squared() <= f32::MIN_POSITIVE {
+        return vec![origin];
+    }
+    let length = direction.length();
+    let dir = direction / length;
+    if !dir.is_finite() {
+        return vec![origin];
+    }
+    let energy = if teleport_energy.is_finite() {
+        teleport_energy
+    } else {
+        0.0
+    };
+    let mut points = Vec::with_capacity(TELEPORT_ARC_MAX_STEPS);
+    points.push(origin);
+    let mut position = origin;
+    let mut velocity = dir * TELEPORT_ARC_SPEED_PER_STEP;
+    let gravity = Vec3::new(0.0, -TELEPORT_ARC_GRAVITY_PER_STEP, 0.0);
+    for step in 1..TELEPORT_ARC_MAX_STEPS {
+        if step as f32 * TELEPORT_ARC_ENERGY_PER_STEP > energy {
+            break;
+        }
+        position += velocity;
+        if !position.is_finite() {
+            break;
+        }
+        points.push(position);
+        velocity += gravity;
+    }
+    points
+}
+
+/// Traces the Vivecraft teleport arc and returns a validated destination at the reported surface.
+///
+/// The arc is [`teleport_arc_vivecraft`] (fixed 20 Hz step model, 0.5 blocks/step launch
+/// velocity, 0.098 blocks/step² gravity, cut by `teleport_energy`). It is always ballistic
+/// and collision-driven: `collide` is called for each segment `(previous, next)` in order and
+/// the first `Some(hit)` ends the arc. The hit's real surface height is preserved without
+/// re-snapping: callbacks report partial-block tops through `point.y` or
+/// [`TeleportHit::surface_y`]. A hit with a non-finite point or surface returns
+/// [`TeleportError::InvalidInput`]; a hit that is not landable or whose destination AABB is
+/// not free returns [`TeleportError::NotLandable`].
 ///
 /// The collision callback is authoritative: if it never reports a hit (void, End, open air)
-/// the plan returns [`TeleportError::NoSurface`]. The final destination is checked against
-/// `max_distance` with [`validate_teleport_destination`] without snapping.
+/// or the energy is too low for even one step, the plan returns [`TeleportError::NoSurface`].
+/// The final destination is checked against `max_distance` with
+/// [`validate_teleport_destination`] without snapping.
+///
+/// Vivecraft's `simulateFalling` option does not affect this function: it only controls
+/// roomscale movement and roomscale trackers.
 pub fn plan_teleport<F>(
     origin: Vec3,
     direction: Vec3,
     max_distance: f32,
-    gravity: f32,
-    dt: f32,
+    teleport_energy: f32,
     mut collide: F,
 ) -> Result<TeleportDestination, TeleportError>
 where
@@ -519,14 +707,9 @@ where
     {
         return Err(TeleportError::InvalidInput);
     }
-    let gravity = if gravity.is_finite() && gravity > 0.0 {
-        gravity
-    } else {
-        9.8
-    };
-    let samples = teleport_arc_world(origin, direction, max_distance, gravity, dt);
+    let samples = teleport_arc_vivecraft(origin, direction, teleport_energy);
     if samples.len() < 2 {
-        return Err(TeleportError::InvalidInput);
+        return Err(TeleportError::NoSurface);
     }
     let mut landing = None;
     for pair in samples.windows(2) {
@@ -537,51 +720,6 @@ where
     }
     let raw_destination = landing.ok_or(TeleportError::NoSurface)?;
     validate_teleport_destination(origin, raw_destination, max_distance, false)
-}
-
-/// Traces a horizontal teleport ray with no gravity or floor requirement.
-///
-/// Used by [`crate::config::ComfortConfig::teleport_plan`] when `simulate_falling` is off:
-/// `direction` is projected onto the horizontal plane, the ray runs at `origin.y` for
-/// `max_distance`, and the callback is called for each segment. When the callback reports a
-/// hit its validation rules match [`plan_teleport`] (the flat destination still keeps
-/// `origin.y`); when it reports none, the endpoint at `max_distance` is validated. A vertical
-/// direction has no horizontal projection and returns [`TeleportError::InvalidInput`].
-pub(crate) fn plan_flat_teleport<F>(
-    origin: Vec3,
-    direction: Vec3,
-    max_distance: f32,
-    dt: f32,
-    mut collide: F,
-) -> Result<TeleportDestination, TeleportError>
-where
-    F: FnMut(Vec3, Vec3) -> Option<TeleportHit>,
-{
-    if !origin.is_finite() || !max_distance.is_finite() || max_distance <= 0.0 {
-        return Err(TeleportError::InvalidInput);
-    }
-    let Some(flat) = horizontal_gaze_direction(direction) else {
-        return Err(TeleportError::InvalidInput);
-    };
-    let samples = teleport_arc_world(origin, flat, max_distance, 0.0, dt);
-    if samples.len() < 2 {
-        return Err(TeleportError::InvalidInput);
-    }
-    let mut landing = None;
-    for pair in samples.windows(2) {
-        if let Some(hit) = collide(pair[0], pair[1]) {
-            let resolved = resolve_teleport_hit(hit)?;
-            landing = Some(Vec3::new(resolved.x, origin.y, resolved.z));
-            break;
-        }
-    }
-    let destination = if let Some(position) = landing {
-        position
-    } else {
-        let last = *samples.last().expect("checked at least two samples");
-        Vec3::new(last.x, origin.y, last.z)
-    };
-    validate_teleport_destination(origin, destination, max_distance, false)
 }
 
 /// Energy cost of a teleport of `distance` blocks (`distance * 4`).
@@ -602,7 +740,11 @@ pub fn teleport_exhaustion(distance: f32) -> f32 {
     }
 }
 
-/// Rechargeable teleport energy meter (`0..=100`).
+/// Rechargeable teleport energy meter.
+///
+/// Starts empty (`0`, matching `TeleportTracker.teleportEnergy`'s default) and recharges one
+/// point per 20 Hz tick up to `100`. Vivecraft deducts `distance * 4` after a teleport without
+/// clamping, so an over-budget landing can leave the meter negative until it recharges.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TeleportEnergy {
     energy: f32,
@@ -610,10 +752,17 @@ pub struct TeleportEnergy {
 
 impl Default for TeleportEnergy {
     fn default() -> Self {
-        Self {
-            energy: TELEPORT_ENERGY_MAX,
-        }
+        Self { energy: 0.0 }
     }
+}
+
+/// Costs charged by Vivecraft's `TeleportTracker.doTeleportCallback`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TeleportCost {
+    /// Teleport energy deducted (`distance * 4`) or `0` when not charged.
+    pub energy_spent: f32,
+    /// Food exhaustion added (`distance / 16 * 1.2`) or `0` when limited survival is off.
+    pub exhaustion: f32,
 }
 
 impl TeleportEnergy {
@@ -632,9 +781,9 @@ impl TeleportEnergy {
         self.energy
     }
 
-    /// Remaining energy as a fraction `0..=1`.
+    /// Remaining energy as a fraction clamped to `0..=1`.
     pub fn fraction(&self) -> f32 {
-        self.energy / TELEPORT_ENERGY_MAX
+        (self.energy / TELEPORT_ENERGY_MAX).clamp(0.0, 1.0)
     }
 
     /// Whether the meter can pay for a teleport of `distance` blocks.
@@ -654,11 +803,19 @@ impl TeleportEnergy {
         true
     }
 
-    /// Adds `amount` energy, clamped to `0..=100`.
+    /// Adds `amount` energy, capped at `100`.
+    ///
+    /// Negative energy left by an over-budget conservative teleport recharges toward `0..=100`
+    /// rather than being clamped from below, matching Vivecraft's `if (energy < 100) ++energy`.
     pub fn recharge(&mut self, amount: f32) {
         if amount.is_finite() && amount > 0.0 {
-            self.energy = (self.energy + amount).clamp(0.0, TELEPORT_ENERGY_MAX);
+            self.energy = (self.energy + amount).min(TELEPORT_ENERGY_MAX);
         }
+    }
+
+    /// Regenerates the 20 Hz tick recharge (`1` point) for one tick.
+    pub fn recharge_tick(&mut self) {
+        self.recharge(TELEPORT_ENERGY_RECHARGE_PER_TICK);
     }
 
     /// Regenerates energy for `dt` seconds at [`TELEPORT_ENERGY_RECHARGE_PER_S`].
@@ -669,8 +826,265 @@ impl TeleportEnergy {
         }
     }
 
+    /// Applies the post-teleport costs from `TeleportTracker.doTeleportCallback`:
+    /// limited-survival mode adds food exhaustion `distance / 16 * 1.2`, and energy
+    /// `distance * 4` is spent only when limited survival is on, the game mode has miss time
+    /// (survival/adventure) and the Arc style is aiming. Returns the amounts actually applied.
+    pub fn apply_teleport_cost(
+        &mut self,
+        distance: f32,
+        limited_survival: bool,
+        has_miss_time: bool,
+        arc_aiming: bool,
+    ) -> TeleportCost {
+        if !limited_survival || !distance.is_finite() || distance <= 0.0 {
+            return TeleportCost::default();
+        }
+        let exhaustion = teleport_exhaustion(distance);
+        if has_miss_time && arc_aiming {
+            let spent = teleport_energy_cost(distance);
+            self.energy -= spent;
+            TeleportCost {
+                energy_spent: spent,
+                exhaustion,
+            }
+        } else {
+            TeleportCost {
+                energy_spent: 0.0,
+                exhaustion,
+            }
+        }
+    }
+
     pub fn reset(&mut self) {
-        self.energy = TELEPORT_ENERGY_MAX;
+        self.energy = 0.0;
+    }
+}
+
+/// Timestamped position history matching Vivecraft's `Vec3History` (`capacity = 450`).
+///
+/// Used by [`RunInPlaceTracker`] to compute `averageSpeed(0.33)` the same way
+/// `RunTracker.doProcess` reads `MCVR.controllerHistory`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MotionHistory {
+    samples: VecDeque<(f64, Vec3)>,
+}
+
+impl MotionHistory {
+    /// Maximum number of retained samples (`Vec3History._capacity`).
+    pub const CAPACITY: usize = 450;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a position at `time_s` seconds; non-finite samples are ignored.
+    pub fn push(&mut self, time_s: f64, position: Vec3) {
+        if !time_s.is_finite() || !position.is_finite() {
+            return;
+        }
+        self.samples.push_back((time_s, position));
+        if self.samples.len() > Self::CAPACITY {
+            self.samples.pop_front();
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    /// Latest sample position, if any.
+    pub fn latest(&self) -> Option<Vec3> {
+        self.samples.back().map(|&(_, position)| position)
+    }
+
+    /// Average speed over the samples within `window_s` seconds of `now_s`.
+    ///
+    /// Mirrors `Vec3History.averageSpeed`: walking backwards from the newest sample, stops at
+    /// the first sample older than the window, then averages `distance / dt` over each
+    /// consecutive pair inside the window. With fewer than two samples inside the window the
+    /// result is `0`.
+    pub fn average_speed(&self, now_s: f64, window_s: f32) -> f32 {
+        if !now_s.is_finite() || !window_s.is_finite() || window_s < 0.0 {
+            return 0.0;
+        }
+        let window = f64::from(window_s);
+        let mut previous: Option<(f64, Vec3)> = None;
+        let mut total = 0.0f64;
+        let mut pairs = 0usize;
+        for &(timestamp, position) in self.samples.iter().rev() {
+            let age = now_s - timestamp;
+            if age > window {
+                break;
+            }
+            if age < 0.0 {
+                continue;
+            }
+            if let Some((prev_time, prev_position)) = previous {
+                let dt = prev_time - timestamp;
+                if dt > 0.0 {
+                    total += f64::from((prev_position - position).length()) / dt;
+                    pairs += 1;
+                }
+            }
+            previous = Some((timestamp, position));
+        }
+        if pairs == 0 {
+            0.0
+        } else {
+            (total / pairs as f64) as f32
+        }
+    }
+}
+
+/// Output of one [`RunInPlaceTracker`] update.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RunInPlaceOutput {
+    /// Whether the run-in-place movement tracker is active and fed this update.
+    pub active: bool,
+    /// Normalized forward speed (`0` stopped, up to `1.0` full run-in-place speed).
+    pub speed: f32,
+    /// Movement yaw in degrees (`atan2(-direction.x, direction.z)` of the averaged hands).
+    pub yaw_deg: f32,
+}
+
+/// Vivecraft `RunTracker` equivalent: run-in-place from controller swing history.
+///
+/// `RunTracker.doProcess` takes `controllerHistory[i].averageSpeed(0.33)` for both hands:
+///
+/// * when currently running, it stops if both hands average under `0.1`;
+/// * when stopped, it starts only when both hands average at least `0.6`;
+/// * it stops if the two hands differ by more than `0.5`;
+/// * otherwise the direction is the yaw of the average of both controller directions and
+///   the speed is `((d0 + d1) / 2) * 1.3`, clamped to `1.0` when above `0.1` (the Java
+///   source contains a following `if (speed > 1.0) speed = 1.3` that is unreachable after
+///   that clamp; this port preserves the observed `1.0` maximum).
+///
+/// Call [`Self::push`] with controller aim positions (timestamped, typically per 20 Hz tick)
+/// and then [`Self::update`] with the current controller directions and active state.
+/// The height-based [`crate::comfort::WalkInPlaceDetector`] remains as a Quest fallback.
+///
+/// Pending outside this pure crate: wiring `Horizon`'s game runtime to feed controller
+/// position histories and select `free_move_mode` / teleport state per tick.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunInPlaceTracker {
+    histories: [MotionHistory; 2],
+    speed: f64,
+    yaw_deg: f64,
+}
+
+impl RunInPlaceTracker {
+    /// History window used by `RunTracker` for controller swing speed (`0.33 s`).
+    pub const WINDOW_S: f32 = 0.33;
+    /// Stop threshold when currently running (`both < 0.1`).
+    pub const STOP_BELOW_SPEED: f64 = 0.1;
+    /// Start threshold when stopped (`both < 0.6` stays stopped).
+    pub const START_SPEED: f64 = 0.6;
+    /// Maximum allowed hand-speed difference (`> 0.5` stops).
+    pub const MAX_HAND_DIFFERENCE: f64 = 0.5;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends controller aim positions (left/first and right/second) at `time_s` seconds.
+    pub fn push(&mut self, time_s: f64, left_position: Vec3, right_position: Vec3) {
+        self.histories[0].push(time_s, left_position);
+        self.histories[1].push(time_s, right_position);
+    }
+
+    /// Access the two controller position histories (index 0 left/first, 1 right/second).
+    pub fn histories(&self) -> &[MotionHistory; 2] {
+        &self.histories
+    }
+
+    /// Clears stored swing histories and speed to the initial stopped state.
+    pub fn clear(&mut self) {
+        self.histories[0].clear();
+        self.histories[1].clear();
+        self.speed = 0.0;
+        self.yaw_deg = 0.0;
+    }
+
+    /// Resets run speed like `RunTracker.reset` (direction is preserved).
+    pub fn reset(&mut self) {
+        self.speed = 0.0;
+    }
+
+    /// Current normalized run-in-place speed (`0` stopped).
+    pub fn speed(&self) -> f32 {
+        self.speed as f32
+    }
+
+    /// Current movement yaw in degrees.
+    pub fn yaw_deg(&self) -> f32 {
+        self.yaw_deg as f32
+    }
+
+    /// Processes controller swing history and directions at `now_s`.
+    ///
+    /// `active` mirrors `RunTracker.isActive` (free move enabled, not seated,
+    /// `vrFreeMoveMode == RUN_IN_PLACE`, alive, on ground and not climbing/aiming a bow).
+    /// When inactive the speed is cleared and the tracker reports stopped.
+    pub fn update(
+        &mut self,
+        now_s: f64,
+        left_direction: Vec3,
+        right_direction: Vec3,
+        active: bool,
+    ) -> RunInPlaceOutput {
+        if !active {
+            self.speed = 0.0;
+            return self.output(false);
+        }
+        let d0 = f64::from(self.histories[0].average_speed(now_s, Self::WINDOW_S));
+        let d1 = f64::from(self.histories[1].average_speed(now_s, Self::WINDOW_S));
+        if self.speed > 0.0 {
+            if d0 < Self::STOP_BELOW_SPEED && d1 < Self::STOP_BELOW_SPEED {
+                self.speed = 0.0;
+                return self.output(true);
+            }
+        } else if d0 < Self::START_SPEED && d1 < Self::START_SPEED {
+            self.speed = 0.0;
+            return self.output(true);
+        }
+        if (d0 - d1).abs() > Self::MAX_HAND_DIFFERENCE {
+            self.speed = 0.0;
+        } else {
+            let average_direction = (left_direction + right_direction) * 0.5;
+            if average_direction.is_finite() {
+                self.yaw_deg = f64::from(
+                    (-average_direction.x)
+                        .atan2(average_direction.z)
+                        .to_degrees(),
+                );
+            }
+            let mut speed = (d0 + d1) / 2.0 * 1.3;
+            if speed > 0.1 {
+                speed = 1.0;
+            }
+            if speed > 1.0 {
+                speed = 1.3;
+            }
+            self.speed = speed;
+        }
+        self.output(true)
+    }
+
+    fn output(&self, active: bool) -> RunInPlaceOutput {
+        RunInPlaceOutput {
+            active,
+            speed: self.speed as f32,
+            yaw_deg: self.yaw_deg as f32,
+        }
     }
 }
 
@@ -723,6 +1137,8 @@ mod tests {
             deceleration: 10.0,
             auto_sprint: false,
             sprint_threshold: 0.9,
+            free_move_mode: FreeMoveMode::Controller,
+            analog_movement: true,
         };
         let mut state = LocomotionState::new();
         let dt = 0.1;
@@ -797,6 +1213,8 @@ mod tests {
             deceleration: 10.0,
             auto_sprint: false,
             sprint_threshold: 0.9,
+            free_move_mode: FreeMoveMode::Controller,
+            analog_movement: true,
         };
         let mut state = LocomotionState::new();
         let forward = state.step([0.0, 1.0], Vec3::Z, false, &config, 0.1);
@@ -816,10 +1234,14 @@ mod tests {
             deceleration: 100.0,
             auto_sprint: true,
             sprint_threshold: 0.9,
+            free_move_mode: FreeMoveMode::Controller,
+            analog_movement: true,
         };
         assert!(!wants_sprint([0.0, 0.5], false, &config));
         assert!(!wants_sprint([0.0, 0.89], false, &config));
         assert!(wants_sprint([0.0, 0.9], false, &config));
+        // Threshold is compared on the raw forward axis, independent of strafe magnitude.
+        assert!(wants_sprint([0.9, 0.9], false, &config));
         assert!(wants_sprint([0.0, 0.2], true, &config));
         // Sprint does not apply while moving backwards.
         assert!(!wants_sprint([0.0, -1.0], true, &config));
@@ -833,18 +1255,58 @@ mod tests {
             state.step([0.0, 1.0], Vec3::Z, false, &config, 0.05);
         }
         assert_close(state.speed(), 6.0, 1e-4);
-        // Below the threshold walks at walk speed.
+
+        // Auto-sprint at the threshold sets forwardImpulse=1.0 (full speed), not 0.9*6.
+        let mut threshold_sprint = LocomotionState::new();
+        for _ in 0..30 {
+            let step = threshold_sprint.step([0.0, 0.9], Vec3::Z, false, &config, 0.05);
+            assert!(step.sprinting);
+        }
+        assert_close(threshold_sprint.speed(), 6.0, 1e-4);
+
+        // Below the threshold the analog forward impulse is divided by 0.9
+        // (VivecraftMovementInput.java:184): 0.8 / 0.9 * walk_speed.
         let mut walk = LocomotionState::new();
         for _ in 0..30 {
             walk.step([0.0, 0.8], Vec3::Z, false, &config, 0.05);
         }
-        assert_close(walk.speed(), 3.2, 1e-4);
+        assert_close(walk.speed(), 4.0 * (0.8 / 0.9), 1e-4);
         // Sprint held gives the sprint cap even with the auto-sprint off.
         config.auto_sprint = false;
         let mut held = LocomotionState::new();
         let step = held.step([0.0, 1.0], Vec3::Z, true, &config, 0.1);
         assert!(step.sprinting);
         assert_close(step.speed(), 6.0, 1e-4);
+
+        // Digital movement mode quantizes axes by >0.5 / <-0.5 and keeps raw threshold.
+        config.auto_sprint = true;
+        let input_config = crate::input::InputConfig {
+            deadzone: 0.15,
+            ..crate::input::InputConfig::default()
+        };
+        let frame = crate::input::VrInputFrame {
+            left_stick: [0.0, 0.9],
+            ..Default::default()
+        };
+        let mut from_frame = LocomotionState::new();
+        for _ in 0..30 {
+            from_frame.step_from_input(&input_config, &frame, Vec3::Z, false, &config, 0.05);
+        }
+        // Deadzoned movement_axes would be ~0.882 (< 0.9), but raw axes keep the threshold
+        // and auto-sprint sets forwardImpulse=1.0 for full sprint speed.
+        assert_close(from_frame.speed(), 6.0, 1e-4);
+
+        config.analog_movement = false;
+        let mut digital = LocomotionState::new();
+        for _ in 0..30 {
+            digital.step([0.0, 0.6], Vec3::Z, false, &config, 0.05);
+        }
+        assert_close(digital.speed(), 4.0, 1e-4);
+        let mut digital_zero = LocomotionState::new();
+        for _ in 0..30 {
+            digital_zero.step([0.0, 0.5], Vec3::Z, false, &config, 0.05);
+        }
+        assert_eq!(digital_zero.speed(), 0.0);
 
         let mut sanitized = LocomotionConfig {
             walk_speed: 100.0,
@@ -853,6 +1315,8 @@ mod tests {
             deceleration: 0.0,
             auto_sprint: true,
             sprint_threshold: 9.0,
+            free_move_mode: FreeMoveMode::RunInPlace,
+            analog_movement: false,
         };
         sanitized.sanitize();
         assert_eq!(sanitized.walk_speed, 10.0);
@@ -862,6 +1326,44 @@ mod tests {
         assert_eq!(sanitized.sprint_threshold, 1.0);
         assert_eq!(sanitized.max_speed(false), 10.0);
         assert_eq!(sanitized.max_speed(true), 10.0);
+        assert_eq!(sanitized.free_move_mode, FreeMoveMode::RunInPlace);
+        assert!(!sanitized.analog_movement);
+    }
+
+    #[test]
+    fn free_move_mode_and_run_in_place_activation_match_vivecraft() {
+        let config = LocomotionConfig::default();
+        assert_eq!(config.free_move_mode, FreeMoveMode::Controller);
+        assert!(config.analog_movement);
+        assert_eq!(FreeMoveMode::default(), FreeMoveMode::Controller);
+        for (raw, expected) in [
+            ("controller", FreeMoveMode::Controller),
+            (" CONTROLLER ", FreeMoveMode::Controller),
+            ("hmd", FreeMoveMode::Hmd),
+            ("run_in_place", FreeMoveMode::RunInPlace),
+            ("room", FreeMoveMode::Room),
+        ] {
+            assert_eq!(FreeMoveMode::from_name(raw), Some(expected));
+        }
+        assert_eq!(FreeMoveMode::from_name("unknown"), None);
+        assert_eq!(FreeMoveMode::RunInPlace.as_str(), "run_in_place");
+        // Only RUN_IN_PLACE with free move enabled and not seated activates RunTracker.
+        assert!(!config.run_in_place_active(true, false));
+        let mut run = LocomotionConfig {
+            free_move_mode: FreeMoveMode::RunInPlace,
+            ..LocomotionConfig::default()
+        };
+        assert!(run.run_in_place_active(true, false));
+        assert!(!run.run_in_place_active(false, false));
+        assert!(!run.run_in_place_active(true, true));
+        run.free_move_mode = FreeMoveMode::Hmd;
+        assert!(!run.run_in_place_active(true, false));
+        // Serde accepts snake_case names.
+        let parsed: LocomotionConfig =
+            serde_json::from_str(r#"{"free_move_mode":"run_in_place","analog_movement":false}"#)
+                .expect("valid free move config");
+        assert_eq!(parsed.free_move_mode, FreeMoveMode::RunInPlace);
+        assert!(!parsed.analog_movement);
     }
 
     #[test]
@@ -959,37 +1461,74 @@ mod tests {
     }
 
     #[test]
+    fn teleport_arc_vivecraft_matches_step_constants() {
+        let origin = Vec3::new(1.0, 2.0, 3.0);
+        let direction = Vec3::Z;
+        // Full energy (100) allows j=1..=25 because j*4 <= 100; 26 arc points including origin.
+        let full = teleport_arc_vivecraft(origin, direction, TELEPORT_ENERGY_MAX);
+        assert_eq!(full.len(), 26);
+        assert_eq!(full[0], origin);
+        for (index, point) in full.iter().enumerate() {
+            let step = index as f32;
+            assert_close(point.z, origin.z + step * TELEPORT_ARC_SPEED_PER_STEP, 1e-4);
+            let expected_y = origin.y - TELEPORT_ARC_GRAVITY_PER_STEP * step * (step - 1.0) / 2.0;
+            assert_close(point.y, expected_y, 1e-4);
+        }
+        // Gravity is applied after each step; horizontal speed stays 0.5/step.
+        assert_close(full[1].y, origin.y, 1e-6);
+        assert_close(full[2].y, origin.y - TELEPORT_ARC_GRAVITY_PER_STEP, 1e-5);
+        assert_close(full[2].z, origin.z + 1.0, 1e-5);
+
+        // Energy gates each step before it is simulated: 4/step cutoff (j * 4 > energy).
+        assert_eq!(teleport_arc_vivecraft(origin, direction, 0.0).len(), 1);
+        assert_eq!(teleport_arc_vivecraft(origin, direction, 3.9).len(), 1);
+        assert_eq!(teleport_arc_vivecraft(origin, direction, 4.0).len(), 2);
+        assert_eq!(teleport_arc_vivecraft(origin, direction, 7.9).len(), 2);
+        assert_eq!(teleport_arc_vivecraft(origin, direction, 8.0).len(), 3);
+        // With plenty of energy the arc is capped at 50 points (origin + 49 steps).
+        let capped = teleport_arc_vivecraft(origin, direction, 10_000.0);
+        assert_eq!(capped.len(), TELEPORT_ARC_MAX_STEPS);
+        let last = *capped.last().expect("capped arc");
+        assert_close(last.z, origin.z + 49.0 * TELEPORT_ARC_SPEED_PER_STEP, 1e-4);
+
+        // Vertical and invalid inputs are safe.
+        let up = teleport_arc_vivecraft(origin, Vec3::Y, 100.0);
+        assert!(up[1].y > origin.y);
+        assert_eq!(
+            teleport_arc_vivecraft(origin, Vec3::ZERO, 100.0),
+            vec![origin]
+        );
+        assert!(teleport_arc_vivecraft(Vec3::NAN, direction, 100.0).is_empty());
+        assert_eq!(
+            teleport_arc_vivecraft(origin, direction, f32::NAN),
+            vec![origin]
+        );
+    }
+
+    #[test]
     fn teleport_plan_handles_impact_floor_and_rejection() {
         let origin = Vec3::new(0.0, 2.0, 0.0);
         let direction = Vec3::Z;
         let max_distance = 10.0;
-        let gravity = 9.8;
-        let dt = 1.0 / 60.0;
+        let energy = TELEPORT_ENERGY_MAX;
 
         // A landable surface hit in the first segment at/after z = 4 keeps its real height.
-        let plan = plan_teleport(
-            origin,
-            direction,
-            max_distance,
-            gravity,
-            dt,
-            |_prev, next| {
-                (next.z >= 4.0).then_some(TeleportHit::new(Vec3::new(next.x, 0.4, next.z), true))
-            },
-        )
+        let plan = plan_teleport(origin, direction, max_distance, energy, |_prev, next| {
+            (next.z >= 4.0).then_some(TeleportHit::new(Vec3::new(next.x, 0.4, next.z), true))
+        })
         .expect("landable surface");
         assert_eq!(plan.position.y, 0.4);
         assert!(plan.position.z >= 4.0);
         assert!(plan.distance <= max_distance);
 
         // A non-landable hit (lava, cactus, ...) is rejected.
-        let rejected = plan_teleport(origin, direction, max_distance, gravity, dt, |_, next| {
+        let rejected = plan_teleport(origin, direction, max_distance, energy, |_, next| {
             (next.z >= 2.0).then_some(TeleportHit::new(next, false))
         });
         assert_eq!(rejected, Err(TeleportError::NotLandable));
 
         // No callback hit means there is no surface; there is no implicit y = 0 floor.
-        let void = plan_teleport(origin, direction, max_distance, gravity, dt, |_, _| None);
+        let void = plan_teleport(origin, direction, max_distance, energy, |_, _| None);
         assert_eq!(void, Err(TeleportError::NoSurface));
 
         // Aiming upward into empty space never reaches a surface.
@@ -997,15 +1536,14 @@ mod tests {
             origin,
             Vec3::new(0.0, 1.0, 1.0),
             max_distance,
-            gravity,
-            dt,
+            energy,
             |_, _| None,
         );
         assert_eq!(sky, Err(TeleportError::NoSurface));
 
         // Invalid inputs are rejected without panicking.
         assert_eq!(
-            plan_teleport(origin, Vec3::ZERO, max_distance, gravity, dt, |_, _| None),
+            plan_teleport(origin, Vec3::ZERO, max_distance, energy, |_, _| None),
             Err(TeleportError::InvalidInput)
         );
         assert_eq!(
@@ -1013,14 +1551,13 @@ mod tests {
                 Vec3::new(f32::NAN, 0.0, 0.0),
                 direction,
                 max_distance,
-                gravity,
-                dt,
+                energy,
                 |_, _| None
             ),
             Err(TeleportError::InvalidInput)
         );
         assert_eq!(
-            plan_teleport(origin, direction, 0.0, gravity, dt, |_, _| None),
+            plan_teleport(origin, direction, 0.0, energy, |_, _| None),
             Err(TeleportError::InvalidInput)
         );
     }
@@ -1028,20 +1565,19 @@ mod tests {
     #[test]
     fn teleport_plan_accepts_negative_y_and_void_returns_no_surface() {
         let origin = Vec3::new(0.0, -20.0, 0.0);
-        let plan = plan_teleport(origin, Vec3::Z, 10.0, 9.8, 1.0 / 60.0, |_prev, next| {
+        let energy = TELEPORT_ENERGY_MAX;
+        let plan = plan_teleport(origin, Vec3::Z, 10.0, energy, |_prev, next| {
             (next.z >= 3.0).then_some(TeleportHit::new(Vec3::new(next.x, -18.5, next.z), true))
         })
         .expect("negative origin landing");
         assert_close(plan.position.y, -18.5, 1e-5);
-        assert!(plan.position.z >= 3.0);
 
         // Origin exactly on y = 0 and at the world bottom are both valid.
         let zero = plan_teleport(
             Vec3::new(0.0, 0.0, 0.0),
             Vec3::Z,
             5.0,
-            9.8,
-            1.0 / 60.0,
+            energy,
             |_prev, next| {
                 (next.z >= 1.0).then_some(TeleportHit::new(Vec3::new(next.x, 0.0, next.z), true))
             },
@@ -1052,8 +1588,7 @@ mod tests {
             Vec3::new(0.0, -63.0, 0.0),
             Vec3::Z,
             5.0,
-            9.8,
-            1.0 / 60.0,
+            energy,
             |_prev, next| {
                 (next.z >= 1.0).then_some(TeleportHit::new(Vec3::new(next.x, -63.0, next.z), true))
             },
@@ -1063,7 +1598,7 @@ mod tests {
 
         // Void and End columns never fall back to a magic floor.
         assert_eq!(
-            plan_teleport(origin, Vec3::Z, 10.0, 9.8, 1.0 / 60.0, |_, _| None),
+            plan_teleport(origin, Vec3::Z, 10.0, energy, |_, _| None),
             Err(TeleportError::NoSurface)
         );
         assert_eq!(
@@ -1071,8 +1606,7 @@ mod tests {
                 Vec3::new(0.0, 5.0, 0.0),
                 Vec3::NEG_Y,
                 20.0,
-                9.8,
-                1.0 / 60.0,
+                energy,
                 |_, _| None
             ),
             Err(TeleportError::NoSurface)
@@ -1084,8 +1618,7 @@ mod tests {
         let origin = Vec3::new(0.0, 2.0, 0.0);
         let direction = Vec3::Z;
         let max_distance = 80.0;
-        let gravity = 9.8;
-        let dt = 1.0 / 60.0;
+        let energy = TELEPORT_ENERGY_MAX;
         let cases = [
             (
                 "slab",
@@ -1119,14 +1652,9 @@ mod tests {
             ),
         ];
         for (label, hit, expected_y) in cases {
-            let plan = plan_teleport(
-                origin,
-                direction,
-                max_distance,
-                gravity,
-                dt,
-                |_prev, next| (next.z >= 4.0).then_some(hit),
-            )
+            let plan = plan_teleport(origin, direction, max_distance, energy, |_prev, next| {
+                (next.z >= 4.0).then_some(hit)
+            })
             .unwrap_or_else(|error| panic!("{label}: {error:?}"));
             assert_close(plan.position.y, expected_y, 1e-5);
         }
@@ -1136,94 +1664,79 @@ mod tests {
             Vec3::new(f32::NAN, 0.0, 4.0),
             Vec3::new(0.0, f32::INFINITY, 4.0),
         ] {
-            let result = plan_teleport(
-                origin,
-                direction,
-                max_distance,
-                gravity,
-                dt,
-                |_prev, next| (next.z >= 4.0).then_some(TeleportHit::new(point, false)),
-            );
+            let result = plan_teleport(origin, direction, max_distance, energy, |_prev, next| {
+                (next.z >= 4.0).then_some(TeleportHit::new(point, false))
+            });
             assert_eq!(result, Err(TeleportError::InvalidInput));
         }
         // A non-finite explicit surface is also invalid input.
-        let bad_surface = plan_teleport(
-            origin,
-            direction,
-            max_distance,
-            gravity,
-            dt,
-            |_prev, next| {
-                (next.z >= 4.0).then_some(TeleportHit::new(next, true).with_surface_y(f32::NAN))
-            },
-        );
+        let bad_surface = plan_teleport(origin, direction, max_distance, energy, |_prev, next| {
+            (next.z >= 4.0).then_some(TeleportHit::new(next, true).with_surface_y(f32::NAN))
+        });
         assert_eq!(bad_surface, Err(TeleportError::InvalidInput));
         // Blocked destination AABB is rejected instead of teleporting inside blocks.
-        let blocked = plan_teleport(
-            origin,
-            direction,
-            max_distance,
-            gravity,
-            dt,
-            |_prev, next| {
-                (next.z >= 4.0).then_some(TeleportHit::new(next, true).with_aabb_free(false))
-            },
-        );
+        let blocked = plan_teleport(origin, direction, max_distance, energy, |_prev, next| {
+            (next.z >= 4.0).then_some(TeleportHit::new(next, true).with_aabb_free(false))
+        });
         assert_eq!(blocked, Err(TeleportError::NotLandable));
     }
 
     #[test]
-    fn teleport_plan_with_tiny_dt_does_not_skip_arc_collisions() {
+    fn teleport_plan_collides_through_steps_and_stops_at_first_hit() {
         let origin = Vec3::new(0.0, 2.0, 0.0);
-        let plan = plan_teleport(origin, Vec3::Z, 12.0, 9.8, 1e-7, |_prev, next| {
-            (next.z >= 4.0 && next.z <= 4.1)
-                .then_some(TeleportHit::new(Vec3::new(next.x, 1.0, next.z), true))
+        let mut segments = 0usize;
+        let plan = plan_teleport(origin, Vec3::Z, 20.0, TELEPORT_ENERGY_MAX, |_prev, next| {
+            segments += 1;
+            (next.z >= 1.5).then_some(TeleportHit::new(Vec3::new(next.x, 1.0, next.z), true))
         })
-        .expect("tiny-dt arc finds the intermediate surface");
-        assert!(plan.position.z >= 4.0 - 1e-4);
-        assert!(plan.position.z <= 4.1 + 1e-2);
-        assert_eq!(plan.position.y, 1.0);
+        .expect("third arc step hits the surface");
+        assert_eq!(segments, 3, "collision must stop after the first hit");
+        assert_close(plan.position.z, 1.5, 1e-5);
+        assert_close(plan.position.y, 1.0, 1e-5);
     }
 
     #[test]
-    fn teleport_plan_keeps_tiny_and_millimeter_scale_segments() {
+    fn teleport_plan_cuts_arc_when_energy_is_insufficient_and_requires_collision() {
         let origin = Vec3::new(0.0, 2.0, 0.0);
-        // With a 1 mm arc and tiny dt, adjacent segments are ~1e-7 blocks; the intermediate
-        // collision must still be visited instead of being deduplicated away.
-        let plan = plan_teleport(origin, Vec3::Z, 1e-3, 9.8, 1e-9, |_prev, next| {
-            (next.z >= 1.05e-7 && next.z <= 3.0e-7)
-                .then_some(TeleportHit::new(Vec3::new(next.x, origin.y, next.z), true))
+        // No energy: not even one step is simulated, so no collision is queried.
+        let mut segments = 0usize;
+        let empty = plan_teleport(origin, Vec3::Z, 10.0, 0.0, |_prev, _next| {
+            segments += 1;
+            Some(TeleportHit::new(origin, true))
+        });
+        assert_eq!(empty, Err(TeleportError::NoSurface));
+        assert_eq!(segments, 0);
+        // Energy 8 allows steps j=1 and j=2 (j*4 <= 8); no hit is NoSurface.
+        let mut segments = 0usize;
+        let short = plan_teleport(origin, Vec3::Z, 10.0, 8.0, |_prev, _next| {
+            segments += 1;
+            None
+        });
+        assert_eq!(short, Err(TeleportError::NoSurface));
+        assert_eq!(segments, 2);
+        // Energy 16 allows step j=4, reaching z = 2.0 where the callback lands.
+        let landed = plan_teleport(origin, Vec3::Z, 10.0, 16.0, |_prev, next| {
+            (next.z >= 2.0).then_some(TeleportHit::new(Vec3::new(next.x, origin.y, next.z), true))
         })
-        .expect("dense millimeter-scale arc finds the intermediate collision");
-        assert!(plan.position.z >= 1.05e-7 && plan.position.z <= 3.0e-7);
-
-        // A tiny max distance still produces a multi-sample arc: no hit is NoSurface and a
-        // hit lands instead of returning InvalidInput.
-        let missing = plan_teleport(
-            Vec3::new(0.0, 1.6, 0.0),
-            Vec3::Z,
-            1e-9,
-            9.8,
-            1.0 / 60.0,
-            |_, _| None,
-        );
-        assert_eq!(missing, Err(TeleportError::NoSurface));
-        let hit = plan_teleport(origin, Vec3::Z, 1e-9, 9.8, 1.0 / 60.0, |_prev, next| {
-            (next.z > 0.0).then_some(TeleportHit::new(Vec3::new(next.x, origin.y, next.z), true))
-        })
-        .expect("tiny max distance landing");
-        assert!(hit.position.z > 0.0 && hit.position.z <= 1e-9);
+        .expect("energy reaches the surface");
+        assert!(landed.position.z >= 2.0 - 1e-5);
     }
 
     #[test]
     fn teleport_plan_enforces_max_distance_after_surface_resolution() {
         let origin = Vec3::new(0.0, 1.6, 0.0);
-        // Aim upward so the arc reaches its horizontal range limit before falling.
+        // Aim upward and forward; hit near the end at a high block top, pushing 3D distance
+        // past the limit.
         let direction = Vec3::new(0.0, 1.0, 1.0);
-        // Hit near the end at a high block top, pushing 3D distance past the limit.
-        let result = plan_teleport(origin, direction, 5.0, 9.8, 1.0 / 60.0, |_prev, next| {
-            (next.z >= 3.5).then_some(TeleportHit::new(Vec3::new(next.x, 8.4, next.z), true))
-        });
+        let result = plan_teleport(
+            origin,
+            direction,
+            5.0,
+            TELEPORT_ENERGY_MAX,
+            |_prev, next| {
+                (next.z >= 3.5).then_some(TeleportHit::new(Vec3::new(next.x, 8.4, next.z), true))
+            },
+        );
         assert!(
             matches!(result, Err(TeleportError::TooFar { .. })),
             "{result:?}"
@@ -1231,34 +1744,193 @@ mod tests {
     }
 
     #[test]
-    fn teleport_energy_and_exhaustion() {
+    fn teleport_energy_starts_empty_recharges_per_tick_and_spends_by_rules() {
         assert_close(teleport_energy_cost(5.0), 20.0, 1e-6);
         assert_eq!(teleport_energy_cost(-1.0), 0.0);
         assert_eq!(teleport_energy_cost(f32::NAN), 0.0);
         assert_close(teleport_exhaustion(16.0), 1.2, 1e-6);
         assert_eq!(teleport_exhaustion(-1.0), 0.0);
+        assert_eq!(TELEPORT_ENERGY_RECHARGE_PER_TICK, 1.0);
+        assert_eq!(TELEPORT_ENERGY_RECHARGE_PER_S, 20.0);
 
         let mut energy = TeleportEnergy::default();
-        assert_eq!(energy.energy(), TELEPORT_ENERGY_MAX);
-        assert_eq!(energy.fraction(), 1.0);
-        assert!(energy.can_afford(25.0));
-        assert!(!energy.can_afford(25.1));
-        assert!(!energy.can_afford(f32::NAN));
-        assert!(energy.spend(10.0));
-        assert_close(energy.energy(), 60.0, 1e-4);
-        assert!(!energy.spend(20.0));
-        assert_close(energy.energy(), 60.0, 1e-4);
+        assert_eq!(energy.energy(), 0.0);
+        assert_eq!(energy.fraction(), 0.0);
+        assert!(!energy.can_afford(0.1));
+        energy.recharge_tick();
+        assert_close(energy.energy(), 1.0, 1e-6);
+        // 20 ticks of recharge (1 second) restore 20 energy.
+        for _ in 0..19 {
+            energy.recharge_tick();
+        }
+        assert_close(energy.energy(), 20.0, 1e-4);
         energy.recharge_for(1.0);
-        assert_close(energy.energy(), 80.0, 1e-4);
+        assert_close(energy.energy(), 40.0, 1e-4);
+
+        let mut full = TeleportEnergy::new(100.0);
+        assert_eq!(full.energy(), TELEPORT_ENERGY_MAX);
+        assert_eq!(full.fraction(), 1.0);
+        assert!(full.can_afford(25.0));
+        assert!(!full.can_afford(25.1));
+        assert!(!full.can_afford(f32::NAN));
+        assert!(full.spend(10.0));
+        assert_close(full.energy(), 60.0, 1e-4);
+        assert!(!full.spend(20.0));
+        assert_close(full.energy(), 60.0, 1e-4);
+        full.recharge_for(1.0);
+        assert_close(full.energy(), 80.0, 1e-4);
         // A huge dt clamps the recharge amount before it can overflow to infinity.
         let mut drained = TeleportEnergy::new(10.0);
         drained.recharge_for(f32::MAX);
         assert_eq!(drained.energy(), TELEPORT_ENERGY_MAX);
-        energy.recharge(1000.0);
-        assert_eq!(energy.energy(), TELEPORT_ENERGY_MAX);
+        full.recharge(1000.0);
+        assert_eq!(full.energy(), TELEPORT_ENERGY_MAX);
         assert_eq!(TeleportEnergy::new(f32::NAN).energy(), 0.0);
         assert_eq!(TeleportEnergy::new(200.0).energy(), TELEPORT_ENERGY_MAX);
-        energy.reset();
-        assert_eq!(energy.energy(), TELEPORT_ENERGY_MAX);
+        full.reset();
+        assert_eq!(full.energy(), 0.0);
+
+        // doTeleportCallback rules: exhaustion only under limited survival; energy cost
+        // only when limited survival && hasMissTime && arcAiming.
+        let mut meter = TeleportEnergy::new(100.0);
+        let cost = meter.apply_teleport_cost(5.0, true, true, true);
+        assert_close(cost.energy_spent, 20.0, 1e-6);
+        assert_close(cost.exhaustion, 5.0 / 16.0 * 1.2, 1e-6);
+        assert_close(meter.energy(), 80.0, 1e-4);
+        // Creative (no miss time) adds exhaustion but spends no energy.
+        let cost = meter.apply_teleport_cost(5.0, true, false, true);
+        assert_eq!(cost.energy_spent, 0.0);
+        assert!(cost.exhaustion > 0.0);
+        assert_close(meter.energy(), 80.0, 1e-4);
+        // Non-arc style spends no energy (exhaustion still applies).
+        let cost = meter.apply_teleport_cost(5.0, true, true, false);
+        assert_eq!(cost.energy_spent, 0.0);
+        assert!(cost.exhaustion > 0.0);
+        // Limited survival off: neither cost applies.
+        let cost = meter.apply_teleport_cost(5.0, false, true, true);
+        assert_eq!(cost, TeleportCost::default());
+        assert_close(meter.energy(), 80.0, 1e-4);
+        // Invalid distances charge nothing.
+        assert_eq!(
+            meter.apply_teleport_cost(f32::NAN, true, true, true),
+            TeleportCost::default()
+        );
+        assert_eq!(
+            meter.apply_teleport_cost(-1.0, true, true, true),
+            TeleportCost::default()
+        );
+        // Over-budget landings can leave Vivecraft's meter negative until recharged.
+        let mut negative = TeleportEnergy::new(10.0);
+        let cost = negative.apply_teleport_cost(10.0, true, true, true);
+        assert_close(cost.energy_spent, 40.0, 1e-6);
+        assert_close(negative.energy(), -30.0, 1e-4);
+        assert_eq!(negative.fraction(), 0.0);
+        negative.recharge_tick();
+        assert_close(negative.energy(), -29.0, 1e-4);
+        negative.recharge_for(10.0);
+        assert_close(negative.energy(), 71.0, 1e-4);
+        negative.recharge_for(10.0);
+        assert_eq!(negative.energy(), TELEPORT_ENERGY_MAX);
+    }
+
+    #[test]
+    fn motion_history_and_run_in_place_tracker_match_run_tracker() {
+        // MotionHistory mirrors Vec3History.averageSpeed over a time window.
+        let mut history = MotionHistory::new();
+        assert_eq!(history.average_speed(1.0, 0.33), 0.0);
+        assert!(history.is_empty());
+        history.push(0.0, Vec3::new(0.0, 0.0, 0.0));
+        history.push(0.1, Vec3::new(0.1, 0.0, 0.0));
+        history.push(0.2, Vec3::new(0.2, 0.0, 0.0));
+        assert_close(history.average_speed(0.2, 0.33), 1.0, 1e-5);
+        assert_eq!(history.latest(), Some(Vec3::new(0.2, 0.0, 0.0)));
+        // At t=0.6 the previous sample (0.2) is outside the 0.33 s window -> <2 samples.
+        history.push(0.6, Vec3::new(0.6, 0.0, 0.0));
+        assert_eq!(history.average_speed(0.6, 0.33), 0.0);
+        // At now=0.3 the samples 0.0/0.1/0.2 are all inside the window.
+        history.push(1.0, Vec3::new(1.0, 0.0, 0.0));
+        assert_close(history.average_speed(0.3, 0.33), 1.0, 1e-5);
+        // Future samples (t=1.0) are ignored in the same calculation.
+        assert_close(history.average_speed(0.2, 0.33), 1.0, 1e-5);
+        history.push(f64::NAN, Vec3::ZERO);
+        history.push(1.1, Vec3::NAN);
+        assert_eq!(history.len(), 5);
+        for index in 0..500 {
+            history.push(2.0 + f64::from(index) * 0.01, Vec3::ZERO);
+        }
+        assert_eq!(history.len(), MotionHistory::CAPACITY);
+        history.clear();
+        assert!(history.is_empty());
+
+        let direction = Vec3::new(-1.0, 0.0, 0.0);
+        let mut tracker = RunInPlaceTracker::new();
+        let feed =
+            |tracker: &mut RunInPlaceTracker, start: f64, left_speed: f32, right_speed: f32| {
+                tracker.push(start, Vec3::ZERO, Vec3::ZERO);
+                tracker.push(
+                    start + 0.1,
+                    Vec3::new(left_speed * 0.1, 0.0, 0.0),
+                    Vec3::new(right_speed * 0.1, 0.0, 0.0),
+                );
+            };
+
+        // Below 0.6 from rest stays stopped.
+        feed(&mut tracker, 0.0, 0.3, 0.3);
+        let out = tracker.update(0.1, direction, direction, true);
+        assert!(out.active);
+        assert_eq!(out.speed, 0.0);
+
+        // Both hands above 0.6 start at the clamped full speed (1.0, not 1.3).
+        tracker.clear();
+        feed(&mut tracker, 0.0, 0.7, 0.7);
+        let out = tracker.update(0.1, direction, direction, true);
+        assert_close(out.speed, 1.0, 1e-6);
+        assert_close(out.yaw_deg, 90.0, 1e-4);
+
+        // While running, speeds between 0.1 and 0.6 keep running (no new 0.6 start gate);
+        // both below 0.1 stops.
+        tracker.clear();
+        feed(&mut tracker, 0.0, 0.7, 0.7);
+        assert_close(
+            tracker.update(0.1, direction, direction, true).speed,
+            1.0,
+            1e-6,
+        );
+        tracker.push(1.0, Vec3::ZERO, Vec3::ZERO);
+        tracker.push(1.1, Vec3::new(0.03, 0.0, 0.0), Vec3::new(0.03, 0.0, 0.0));
+        assert_close(
+            tracker.update(1.1, direction, direction, true).speed,
+            1.0,
+            1e-6,
+        );
+        tracker.push(2.0, Vec3::ZERO, Vec3::ZERO);
+        tracker.push(2.1, Vec3::new(0.005, 0.0, 0.0), Vec3::new(0.005, 0.0, 0.0));
+        assert_eq!(tracker.update(2.1, direction, direction, true).speed, 0.0);
+
+        // A hand-speed difference above 0.5 stops; equal directions give yaw.
+        tracker.clear();
+        feed(&mut tracker, 0.0, 1.0, 0.2);
+        let out = tracker.update(0.1, Vec3::Z, Vec3::Z, true);
+        assert_eq!(out.speed, 0.0);
+        // Inactive clears speed and reports inactive.
+        tracker.clear();
+        feed(&mut tracker, 0.0, 0.7, 0.7);
+        let out = tracker.update(0.1, Vec3::Z, Vec3::Z, false);
+        assert!(!out.active);
+        assert_eq!(out.speed, 0.0);
+        // Yaw from averaged controller directions: two opposite x directions cancel to +Z.
+        tracker.clear();
+        feed(&mut tracker, 0.0, 0.7, 0.7);
+        let out = tracker.update(
+            0.1,
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            true,
+        );
+        assert_close(out.yaw_deg, 0.0, 1e-4);
+        // reset() preserves yaw but stops speed; clear() resets histories and yaw.
+        tracker.reset();
+        assert_eq!(tracker.speed(), 0.0);
+        assert_close(tracker.yaw_deg(), 0.0, 1e-4);
     }
 }

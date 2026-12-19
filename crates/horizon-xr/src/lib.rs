@@ -18,25 +18,35 @@ pub mod locomotion;
 pub mod math;
 
 pub use comfort::{
-    ComfortMode, FOV_REDUCTION_FULL_SPEED, FOV_REDUCTION_MIN_SCALE, FOV_REDUCTION_STRENGTH,
-    SEATED_EYE_HEIGHT, SnapTurnState, WalkInPlaceConfig, WalkInPlaceDetector, calibrate_floor,
-    calibrated_eye_height, fov_reduction, fov_reduction_amount, fov_reduction_with,
+    AUTO_CALIBRATION_DEFAULT_HEIGHT, AUTO_CALIBRATION_WINDOW_S, ComfortMode,
+    FOV_REDUCTION_FULL_SPEED, FOV_REDUCTION_MIN_SCALE, FOV_REDUCTION_OFFSET_DEFAULT,
+    FOV_REDUCTION_STRENGTH, SEATED_EYE_HEIGHT, SnapTurnState, WalkInPlaceConfig,
+    WalkInPlaceDetector, average_height_in_window, calibrate_floor, calibrated_eye_height,
+    calibrated_player_height, fov_reduction, fov_reduction_amount, fov_reduction_with,
     snap_turn_direction, teleport_arc, vignette_intensity,
 };
-pub use config::{ComfortConfig, ConfigError, VrConfig};
+pub use config::{
+    ComfortConfig, ConfigError, SMOOTH_TURN_DEGREES_PER_SECOND, SMOOTH_TURN_DEGREES_PER_TICK,
+    SNAP_TURN_DEGREES_DEFAULT, SNAP_TURN_THRESHOLD_DEFAULT, TURN_INCREMENT_OPTIONS, VrConfig,
+};
 pub use input::{
-    ActionBindings, Edges, GameAction, InputConfig, ParseGameActionError, ResolvedInput, VrButton,
-    VrHand, VrInputFrame, action_bits, apply_radial_deadzone, look_axes, look_delta, move_vector,
-    movement_axes, resolve_input, snap_requested,
+    ActionBindings, DEFAULT_DEADZONE, DIGITAL_AXIS_THRESHOLD, Edges, GameAction, InputConfig,
+    ParseGameActionError, ResolvedInput, VrButton, VrHand, VrInputFrame, action_bits,
+    apply_axis_deadzone, apply_radial_deadzone, axis_to_digital_movement, look_axes, look_delta,
+    move_vector, movement_axes, raw_movement_axes, resolve_input, snap_requested,
 };
 pub use locomotion::{
     DEFAULT_ACCELERATION, DEFAULT_DECELERATION, DEFAULT_SPRINT_SPEED, DEFAULT_SPRINT_THRESHOLD,
-    DEFAULT_WALK_SPEED, LocomotionConfig, LocomotionState, LocomotionStep,
-    TELEPORT_ENERGY_COST_PER_BLOCK, TELEPORT_ENERGY_MAX, TELEPORT_ENERGY_RECHARGE_PER_S,
-    TELEPORT_EXHAUSTION_PER_BLOCK, TeleportDestination, TeleportEnergy, TeleportError, TeleportHit,
-    horizontal_gaze_direction, plan_teleport, planar_move_direction, snap_to_block_center,
-    snap_to_block_surface, teleport_energy_cost, teleport_exhaustion,
-    validate_teleport_destination, wants_sprint,
+    DEFAULT_WALK_SPEED, FreeMoveMode, LocomotionConfig, LocomotionState, LocomotionStep,
+    MotionHistory, RunInPlaceOutput, RunInPlaceTracker, TELEPORT_ARC_ENERGY_PER_STEP,
+    TELEPORT_ARC_GRAVITY_PER_STEP, TELEPORT_ARC_MAX_STEPS, TELEPORT_ARC_SPEED_PER_STEP,
+    TELEPORT_ARC_STEP_SECONDS, TELEPORT_ARC_TICK_HZ, TELEPORT_ENERGY_COST_PER_BLOCK,
+    TELEPORT_ENERGY_MAX, TELEPORT_ENERGY_RECHARGE_PER_S, TELEPORT_ENERGY_RECHARGE_PER_TICK,
+    TELEPORT_ENERGY_TICK_HZ, TELEPORT_EXHAUSTION_PER_BLOCK, TELEPORT_LIMIT_DOWN_DEFAULT,
+    TELEPORT_LIMIT_HORIZ_DEFAULT, TELEPORT_LIMIT_UP_DEFAULT, TeleportCost, TeleportDestination,
+    TeleportEnergy, TeleportError, TeleportHit, horizontal_gaze_direction, plan_teleport,
+    planar_move_direction, snap_to_block_center, snap_to_block_surface, teleport_arc_vivecraft,
+    teleport_energy_cost, teleport_exhaustion, validate_teleport_destination, wants_sprint,
 };
 pub use math::{
     EYE_HEIGHT, Fov, Pose, SnapTurnAccumulator, StageWorld, asymmetric_projection,
