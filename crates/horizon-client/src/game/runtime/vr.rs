@@ -147,6 +147,8 @@ struct VrFrameSlot {
     /// movement by this delta, keeping the roomscale offset untouched. `None` on the first
     /// frame (explicit anchor at the game camera).
     last_camera: Option<glam::DVec3>,
+    /// World-space endpoints of the active controller's laser beam for this frame, if any.
+    laser: Option<([f64; 3], [f64; 3])>,
     /// Conservative symmetric vertical FOV (degrees) covering every eye's asymmetric FOV.
     culling_fov_degrees: f32,
     /// Whether `consume_vr_frame` drew this XR frame. An unconsumed frame must be
@@ -217,6 +219,9 @@ thread_local! {
         })
     };
     static VR_UI_SNAPSHOT: RefCell<Option<UiFrameSnapshot>> = const { RefCell::new(None) };
+    /// Pointer cursor in source GUI coordinates: `[x, y, pressed]` while the laser hovers
+    /// the UI panel, drawn into the UI quad texture by `draw_ui`.
+    static VR_UI_CURSOR: Cell<Option<[f32; 3]>> = const { Cell::new(None) };
 }
 
 /// RAII guard for one XR frame: dropping it (normal return, error or panic) takes the
@@ -293,6 +298,7 @@ fn begin_vr_frame(
     rig: VrRig,
     head_stage: XrPose,
     last_camera: Option<glam::DVec3>,
+    laser: Option<([f64; 3], [f64; 3])>,
 ) -> VrFrameGuard {
     clear_ui_snapshot();
     let culling_fov_degrees = culling_fov_from_eyes(eyes, targets);
@@ -319,6 +325,7 @@ fn begin_vr_frame(
             rig,
             head_stage,
             last_camera,
+            laser,
             culling_fov_degrees,
             consumed: false,
         });
@@ -375,6 +382,15 @@ pub(super) fn consume_vr_frame(renderer: &mut Renderer, frame: &Frame<'_>) -> Op
         } else {
             slot.last_camera
         };
+        let laser = slot.laser.map(|(start, end)| {
+            let start = glam::DVec3::from_array(start) - frame.camera;
+            let end = glam::DVec3::from_array(end) - frame.camera;
+            (
+                [start.x as f32, start.y as f32, start.z as f32],
+                [end.x as f32, end.y as f32, end.z as f32],
+            )
+        });
+        renderer.set_vr_laser_line(laser);
         let mut result: Result<bool> = Ok(true);
         for (eye, target) in slot.eyes.iter().zip(slot.targets.iter()) {
             let eye_view =
@@ -1236,7 +1252,7 @@ fn run_vr_inner(
         settings.file.int("textureFiltering"),
         settings.file.int("maxAnisotropyBit"),
     );
-    let renderer = match super::loading_window::build_vr_renderer(
+    let mut renderer = match super::loading_window::build_vr_renderer(
         &loaded.pack,
         &gui,
         prepared_loaded,
@@ -1390,6 +1406,9 @@ fn run_vr_inner(
         drop(game);
         return Ok(VrOutcome::Stopped);
     }
+    // The HUD and screens are drawn only into the OpenXR UI quad layer for gameplay/title
+    // frames; per-eye draws keep the world alone (boot/loading/error renderers keep the HUD).
+    renderer.set_vr_hud_in_eye(false);
     game.renderer = Some(renderer);
     game.window = None;
     game.windowless_vr = true;
@@ -1570,6 +1589,7 @@ fn run_game_loop(
                 let now = Instant::now();
                 let mut dt = now.duration_since(last_frame).as_secs_f32().clamp(0.0, 0.1);
                 let head = head_pose_from_eyes(eyes);
+                let mut laser_line = None;
                 if focused {
                     // Reset on entering FOCUSED too (not only on leaving it): the sample the
                     // hook just recorded stays pending so the suppression check can see whether
@@ -1625,6 +1645,44 @@ fn run_game_loop(
                         &poses,
                         input_state.frame(),
                     );
+                    let cursor = if !playing {
+                        ui_input.laser.hover().map(|hover| {
+                            [
+                                hover.screen.x,
+                                hover.screen.y,
+                                if ui_input.laser.is_trigger_down() { 1.0 } else { 0.0 },
+                            ]
+                        })
+                    } else {
+                        None
+                    };
+                    VR_UI_CURSOR.with(|slot| slot.set(cursor));
+                    // The active controller's aim ray as a visible 3D beam: to the UI panel
+                    // when hovering, else a fixed 3m guide (or 4.5m reach in gameplay).
+                    laser_line = [horizon_xr::VrHand::Right, horizon_xr::VrHand::Left]
+                        .into_iter()
+                        .find_map(|hand| {
+                            let pose = poses.aim(hand);
+                            pose.valid.then_some(pose)
+                        })
+                        .and_then(|pose| {
+                            let origin = rig.world_position(pose.position.as_dvec3());
+                            let dir = rig.world_direction(pose.forward()).as_dvec3();
+                            let distance = if !playing {
+                                ui_input
+                                    .laser
+                                    .hover()
+                                    .map_or(3.0, |hover| f64::from(hover.distance_m))
+                            } else {
+                                4.5
+                            };
+                            let end = origin + dir * distance;
+                            (origin.is_finite()
+                                && end.is_finite()
+                                && dir.is_finite()
+                                && dir.length_squared() > 1e-9)
+                                .then(|| (origin.to_array(), end.to_array()))
+                        });
                     game_input.apply(game, &ctl, &input_state, &config, ui_pointer_engaged);
                 } else {
                     // VISIBLE (session unfocused): freeze the game. Reset/suppress held input
@@ -1648,9 +1706,11 @@ fn run_game_loop(
                     input_state.reset();
                     rig.reset_turn_latch();
                     ui_input.cancel_and_dispatch(game, &ctl);
+                    VR_UI_CURSOR.with(|cursor| cursor.set(None));
                     game.set_vr_aim(None);
                 }
-                let frame_guard = begin_vr_frame(eyes, targets, rig, head, last_camera);
+                let frame_guard =
+                    begin_vr_frame(eyes, targets, rig, head, last_camera, laser_line);
                 if focused {
                     game.idle(&ctl);
                 } else {
@@ -1707,13 +1767,55 @@ fn run_game_loop(
                     }
                     let mut game_guard = game_cell.borrow_mut();
                     let game = &mut **game_guard;
+                    let mut hud = snapshot.hud;
+                    if let Some([cx, cy, pressed]) = VR_UI_CURSOR.with(|slot| slot.get()) {
+                        let layout = snapshot.layout;
+                        let scale = hud.scale;
+                        if scale.is_finite()
+                            && scale > 0.0
+                            && cx.is_finite()
+                            && cy.is_finite()
+                        {
+                            let px = layout.content_offset_px[0]
+                                + cx * layout.source_scale * layout.zoom;
+                            let py = layout.content_offset_px[1]
+                                + cy * layout.source_scale * layout.zoom;
+                            let (gx, gy) = (px / scale, py / scale);
+                            let atlas = &game.gui.atlas;
+                            let outer = 10.0 / scale;
+                            let inner = 6.0 / scale;
+                            let dot = 2.0 / scale;
+                            hud.fill(
+                                atlas,
+                                gx - outer,
+                                gy - outer,
+                                outer * 2.0,
+                                outer * 2.0,
+                                horizon_client::hud::rgba(0, 0, 0, 235),
+                            );
+                            let ink = if pressed > 0.5 {
+                                horizon_client::hud::rgba(255, 178, 40, 255)
+                            } else {
+                                horizon_client::hud::rgba(255, 255, 255, 255)
+                            };
+                            hud.fill(atlas, gx - inner, gy - inner, inner * 2.0, inner * 2.0, ink);
+                            hud.fill(
+                                atlas,
+                                gx - dot,
+                                gy - dot,
+                                dot * 2.0,
+                                dot * 2.0,
+                                horizon_client::hud::rgba(0, 0, 0, 235),
+                            );
+                        }
+                    }
                     let renderer = game
                         .renderer
                         .as_mut()
                         .ok_or_else(|| "VR UI renderer is not ready".to_string())?;
                     let [width, height] = [ui.size.0, ui.size.1];
                     renderer
-                        .render_hud_to_view(&snapshot.hud, ui.view, [width, height], snapshot.ticks)
+                        .render_hud_to_view(&hud, ui.view, [width, height], snapshot.ticks)
                         .map_err(|error| format!("VR UI render: {error}"))
                 };
             frame_driver.run_frame_multi_ui(hook, draw, draw_ui)
@@ -1781,6 +1883,7 @@ fn run_game_loop(
         }
     }
     ui_input.cancel_and_dispatch(game, &ctl);
+    VR_UI_CURSOR.with(|cursor| cursor.set(None));
     game.set_vr_aim(None);
     clear_ui_snapshot();
     game_input.release_all(game, &ctl);
@@ -1863,6 +1966,7 @@ fn reset_vr_input_with(
     input_state.reset();
     rig.reset_turn_latch();
     ui_input.cancel_and_dispatch(game, event_loop);
+    VR_UI_CURSOR.with(|cursor| cursor.set(None));
     game.set_vr_aim(None);
     game_input.release_all(game, event_loop);
     game_input.suppress_until_neutral();

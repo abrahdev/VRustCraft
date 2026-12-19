@@ -1256,6 +1256,13 @@ pub struct Renderer {
     vr: bool,
     /// The eye `render_eye` is drawing right now (`views` uses it instead of the screen view).
     vr_eye: Option<View>,
+    /// Whether per-eye draws include the HUD/screen overlay (`Frame::hud`). Boot/loading
+    /// renderers keep it; the VR game renderer disables it because the HUD/menus are drawn
+    /// into the OpenXR UI quad layer instead (otherwise the UI would show twice).
+    vr_hud_in_eye: bool,
+    /// Optional camera-relative VR controller laser line (`[x0,y0,z0,x1,y1,z1,argb,width]`),
+    /// appended to the on-top gizmo lines of each VR eye draw.
+    vr_laser: Option<[f32; 8]>,
     /// The single-eye view `render_eye_to_view` draws into; `None` lets `draw_frame` make a
     /// default view of the offscreen texture.
     vr_eye_view: Option<wgpu::TextureView>,
@@ -5675,6 +5682,8 @@ impl Renderer {
             offscreen,
             vr: vr_mode,
             vr_eye: None,
+            vr_hud_in_eye: true,
+            vr_laser: None,
             vr_eye_view: None,
             vr_depth: None,
             ui_hud_depth: None,
@@ -6324,6 +6333,29 @@ impl Renderer {
     /// `config.height`), or `None` on the flat path. `render_eye` updates it to the target's
     /// size when the swapchain changes size; a runtime that knows the new eye size before the
     /// next frame can call [`Self::set_eye_size`] ahead of building that frame.
+    /// Whether per-eye `render_eye*` draws include the HUD/screen overlay (`Frame::hud`).
+    /// Defaults to true for boot/loading frames; set false for the VR game renderer when the
+    /// HUD and screens are drawn only into the OpenXR UI quad layer (`render_hud_to_view`).
+    pub fn set_vr_hud_in_eye(&mut self, on: bool) {
+        self.vr_hud_in_eye = on;
+    }
+
+    /// Sets the camera-relative VR laser ray (world points minus `Frame::camera`) drawn over
+    /// the world in each eye, or clears it with `None`. The line uses the debug-gizmo
+    /// pipeline (depth test off, width in target pixels) and is drawn in addition to
+    /// `Frame::debug_lines_on_top`.
+    pub fn set_vr_laser_line(&mut self, line: Option<([f32; 3], [f32; 3])>) {
+        self.vr_laser = line.map(|(start, end)| {
+            let mut out = [0.0f32; 8];
+            out[..3].copy_from_slice(&start);
+            out[3..6].copy_from_slice(&end);
+            // ARGB: bright warm orange, opaque so it stays visible on light and dark UI.
+            out[6] = f32::from_bits(0xffff_8a_2b);
+            out[7] = 4.0;
+            out
+        });
+    }
+
     pub fn eye_size(&self) -> Option<[u32; 2]> {
         self.vr.then_some([self.config.width, self.config.height])
     }
@@ -10620,7 +10652,8 @@ impl Renderer {
             .iter()
             .filter(|l| debug_line_opaque(l))
             .count() as u32;
-        let debug_top = frame.debug_lines_on_top.len() as u32;
+        let vr_laser = self.vr_laser;
+        let debug_top = frame.debug_lines_on_top.len() as u32 + u32::from(vr_laser.is_some());
         let crosshair = frame.debug_crosshair.len() as u32;
         if debug_depth + debug_top + crosshair > 0 {
             let needed = u64::from(debug_depth + debug_top + crosshair);
@@ -10638,6 +10671,7 @@ impl Renderer {
             lines.extend(
                 debug_lines_opaque_first(frame.debug_lines)
                     .chain(frame.debug_lines_on_top)
+                    .chain(vr_laser.iter())
                     .chain(frame.debug_crosshair)
                     .copied(),
             );
@@ -11222,13 +11256,15 @@ impl Renderer {
                 bytemuck::cast_slice(vertices),
             );
         }
-        self.hud.prepare(
-            &self.device,
-            &mut self.uploads,
-            &mut encoder,
-            frame.hud,
-            [self.config.width, self.config.height],
-        );
+        if self.vr_hud_in_eye {
+            self.hud.prepare(
+                &self.device,
+                &mut self.uploads,
+                &mut encoder,
+                frame.hud,
+                [self.config.width, self.config.height],
+            );
+        }
         if culling && let Some(cull) = &mut self.cull {
             cull.upload(
                 &self.device,
@@ -13632,13 +13668,15 @@ impl Renderer {
         started: Instant,
     ) -> Result<bool> {
         let size = [self.config.width, self.config.height];
-        self.hud.prepare(
-            &self.device,
-            &mut self.uploads,
-            &mut encoder,
-            frame.hud,
-            size,
-        );
+        if self.vr_hud_in_eye {
+            self.hud.prepare(
+                &self.device,
+                &mut self.uploads,
+                &mut encoder,
+                frame.hud,
+                size,
+            );
+        }
         // `has_menu_blur_cache` holds only where the HUD draws in the frame's own format.
         let view_target = Self::target_view_for(
             self.vr_eye_view.as_ref(),
@@ -13648,16 +13686,18 @@ impl Renderer {
         if let Some(blur) = &self.menu_blur {
             blur.draw_kept(&self.device, &self.queue, &mut encoder, &view_target);
         }
-        self.hud.draw_range(
-            &mut encoder,
-            &view_target,
-            None,
-            &self.depth,
-            frame.hud,
-            size,
-            frame.hud.blur_at..frame.hud.vertices.len() as u32,
-            None,
-        );
+        if self.vr_hud_in_eye {
+            self.hud.draw_range(
+                &mut encoder,
+                &view_target,
+                None,
+                &self.depth,
+                frame.hud,
+                size,
+                frame.hud.blur_at..frame.hud.vertices.len() as u32,
+                None,
+            );
+        }
         self.uploads.finish(&encoder);
         if has_section_copies {
             self.section_copy_bytes = 0;
@@ -14020,16 +14060,18 @@ impl Renderer {
             .menu_blur
             .filter(|_| !self.vr && self.config.usage.contains(wgpu::TextureUsages::COPY_SRC));
         let blur_at = menu_blur.map_or(0, |_| frame.hud.blur_at);
-        self.hud.draw_range(
-            encoder,
-            hud_target,
-            coverage.as_ref(),
-            &self.depth,
-            frame.hud,
-            [self.config.width, self.config.height],
-            0..blur_at,
-            timing.as_mut(),
-        );
+        if self.vr_hud_in_eye {
+            self.hud.draw_range(
+                encoder,
+                hud_target,
+                coverage.as_ref(),
+                &self.depth,
+                frame.hud,
+                [self.config.width, self.config.height],
+                0..blur_at,
+                timing.as_mut(),
+            );
+        }
         if let Some(radius) = menu_blur {
             let format = self.output.frame.overlay_format;
             let device = &self.device;
@@ -14078,16 +14120,18 @@ impl Renderer {
         } else if let Some(blur) = &mut self.menu_blur {
             blur.release();
         }
-        self.hud.draw_range(
-            encoder,
-            hud_target,
-            coverage.as_ref(),
-            &self.depth,
-            frame.hud,
-            [self.config.width, self.config.height],
-            blur_at..frame.hud.vertices.len() as u32,
-            timing.as_mut(),
-        );
+        if self.vr_hud_in_eye {
+            self.hud.draw_range(
+                encoder,
+                hud_target,
+                coverage.as_ref(),
+                &self.depth,
+                frame.hud,
+                [self.config.width, self.config.height],
+                blur_at..frame.hud.vertices.len() as u32,
+                timing.as_mut(),
+            );
+        }
         if overlay.real {
             self.own_timing = timing;
         }
