@@ -561,9 +561,13 @@ impl AutoCalibration {
 }
 
 /// Parse `keyboardtheme.txt` entries (`id=r,g,b`, `#` comments ignored) into
-/// key id -> RGB colors, matching `PhysicalKeyboard`'s CUSTOM-theme reader.
-/// Malformed lines are skipped like Java's per-line catch; channels are
-/// clamped to the crate's `u8` color range.
+/// key id -> RGB colors, following `PhysicalKeyboard`'s CUSTOM-theme reader.
+/// Malformed lines are skipped like Java's per-line catch.
+///
+/// Deliberate hardening: Java's `RGBAColor(int, int, int, int)` stores
+/// unbounded floats (`r / 255.0`, so out-of-range/negative channels are
+/// accepted as float colors); this crate's bounded `RgbColor` (`u8`) clamps
+/// channels to `0..=255` instead.
 pub fn parse_keyboard_theme(text: &str) -> BTreeMap<i32, RgbColor> {
     let mut theme = BTreeMap::new();
     for line in text.lines() {
@@ -689,7 +693,7 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_theme_parser_matches_custom_file_rules() {
+    fn keyboard_theme_parser_skips_bad_lines_and_clamps_channels() {
         let theme = parse_keyboard_theme(
             "# comment\n\n0=255,0,128\n500=0,255,0\n700=300,-5,10,9\nbad line\nx=1,2,3\n701=1,2\n702=1,2,z\n",
         );

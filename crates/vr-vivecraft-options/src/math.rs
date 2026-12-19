@@ -272,7 +272,7 @@ pub fn format_float(value: f32) -> String {
             "0.0".to_owned()
         }
     } else {
-        format_java_scientific(&format!("{:e}", value.abs()), value.is_sign_negative())
+        format_java_scientific(&java_scientific_f32(value.abs()), value.is_sign_negative())
     }
 }
 
@@ -292,8 +292,65 @@ pub fn format_double(value: f64) -> String {
             "0.0".to_owned()
         }
     } else {
-        format_java_scientific(&format!("{:e}", value.abs()), value.is_sign_negative())
+        format_java_scientific(&java_scientific_f64(value.abs()), value.is_sign_negative())
     }
+}
+
+fn java_scientific_f32(abs: f32) -> String {
+    let shortest = format!("{abs:e}");
+    if abs < f32::MIN_POSITIVE
+        && !shortest.contains('.')
+        && let Some(candidate) = two_significant_digits(&format!("{abs:.40e}"))
+        && candidate.parse::<f32>().ok() == Some(abs)
+    {
+        return candidate;
+    }
+    shortest
+}
+
+fn java_scientific_f64(abs: f64) -> String {
+    let shortest = format!("{abs:e}");
+    if abs < f64::MIN_POSITIVE
+        && !shortest.contains('.')
+        && let Some(candidate) = two_significant_digits(&format!("{abs:.60e}"))
+        && candidate.parse::<f64>().ok() == Some(abs)
+    {
+        return candidate;
+    }
+    shortest
+}
+
+/// Java's subnormal `Float.toString`/`Double.toString` output keeps two
+/// significant digits when the shortest round-trip form collapses to one
+/// (e.g. `1.4E-45` for `f32::from_bits(1)` and `4.9E-324` for
+/// `f64::from_bits(1)`). Round a high-precision exponential decimal to two
+/// significant digits (half-up) and return a Rust-parseable scientific form.
+fn two_significant_digits(exact_scientific: &str) -> Option<String> {
+    let (mantissa, exponent) = exact_scientific.split_once('e')?;
+    let exponent = exponent.parse::<i32>().ok()?;
+    let digits: Vec<u8> = mantissa
+        .bytes()
+        .filter(|byte| byte.is_ascii_digit())
+        .map(|byte| byte - b'0')
+        .collect();
+    if digits.len() < 2 {
+        return None;
+    }
+    let mut first = digits[0];
+    let mut second = digits[1];
+    if digits.get(2).is_some_and(|digit| *digit >= 5) {
+        second += 1;
+        if second == 10 {
+            second = 0;
+            first += 1;
+        }
+    }
+    let mut exponent = exponent;
+    if first == 10 {
+        first = 1;
+        exponent += 1;
+    }
+    Some(format!("{first}.{second}e{exponent}"))
 }
 
 fn format_java_scientific(scientific: &str, negative: bool) -> String {
@@ -437,6 +494,38 @@ mod tests {
             format_double(0.10_f32 as f64).parse::<f64>().unwrap(),
             0.10_f32 as f64
         );
+    }
+
+    #[test]
+    fn float_formatting_matches_java_for_subnormals_and_negatives() {
+        assert_eq!(format_float(f32::from_bits(1)), "1.4E-45");
+        assert_eq!(format_float(f32::from_bits(2)), "2.8E-45");
+        assert_eq!(format_float(f32::from_bits(3)), "4.2E-45");
+        assert_eq!(format_float(f32::from_bits(5)), "7.0E-45");
+        assert_eq!(format_float(-f32::from_bits(1)), "-1.4E-45");
+        assert_eq!(format_double(f64::from_bits(1)), "4.9E-324");
+        assert_eq!(format_double(f64::from_bits(2)), "9.9E-324");
+        assert_eq!(format_double(-f64::from_bits(1)), "-4.9E-324");
+        assert_eq!(format_float(f32::MAX), "3.4028235E38");
+        assert_eq!(format_double(f64::MAX), "1.7976931348623157E308");
+
+        for value in [
+            f32::from_bits(1),
+            f32::from_bits(2),
+            f32::from_bits(5),
+            -f32::from_bits(1),
+            f32::MAX,
+        ] {
+            assert_eq!(format_float(value).parse::<f32>().unwrap(), value);
+        }
+        for value in [
+            f64::from_bits(1),
+            f64::from_bits(2),
+            -f64::from_bits(1),
+            f64::MAX,
+        ] {
+            assert_eq!(format_double(value).parse::<f64>().unwrap(), value);
+        }
     }
 
     #[test]

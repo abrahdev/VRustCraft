@@ -754,7 +754,8 @@ impl VrOption {
     /// `VrOptions.getDisplayString`. `prefix` is prepended verbatim (usually
     /// the translated label plus `": "`); tokens that Java translates with
     /// `Lang.get` are returned as language keys because this crate has no
-    /// language resources.
+    /// language resources. The teleport-limit template combines its language
+    /// key and formatted argument (`vivecraft.options.teleportlimit: N Blocks`).
     pub fn display_string(self, settings: &VrSettings, prefix: &str) -> String {
         let Some(value) = self.value_in(settings) else {
             return self.label_lang_key();
@@ -763,30 +764,44 @@ impl VrOption {
             (Self::HudOpacity, OptionValue::Float(v)) if v > 0.99 => {
                 format!("{prefix}vivecraft.options.opaque")
             }
-            (Self::HudDistance, OptionValue::Float(v)) => format!("{prefix}{v:.2}m"),
-            (Self::WorldScale, OptionValue::Float(v)) => format!("{prefix}{v:.2}x"),
-            (Self::WorldRotation, OptionValue::Float(v)) => format!("{prefix}{v:.0}°"),
+            (Self::HudDistance, OptionValue::Float(v)) => {
+                format!("{prefix}{}m", format_fixed_half_up(v, 2))
+            }
+            (Self::WorldScale, OptionValue::Float(v)) => {
+                format!("{prefix}{}x", format_fixed_half_up(v, 2))
+            }
+            (Self::WorldRotation, OptionValue::Float(v)) => {
+                format!("{prefix}{}°", format_fixed_half_up(v, 0))
+            }
             (Self::WorldRotationIncrement, OptionValue::Float(v)) => {
                 if v == 0.0 {
                     format!("{prefix}vivecraft.options.smooth")
                 } else {
-                    format!("{prefix}{v:.0}°")
+                    format!("{prefix}{}°", format_fixed_half_up(v, 0))
                 }
             }
             (Self::MixedRealityFov, OptionValue::Float(v))
             | (Self::HandheldCameraFov, OptionValue::Float(v))
             | (Self::Keyhole, OptionValue::Float(v))
-            | (Self::MonoFov, OptionValue::Float(v)) => format!("{prefix}{v:.0}°"),
+            | (Self::MonoFov, OptionValue::Float(v)) => {
+                format!("{prefix}{}°", format_fixed_half_up(v, 0))
+            }
+            (Self::RenderScalefactor, OptionValue::Float(v)) => format!(
+                "{prefix}{}% ({}x{})",
+                java_math_round(v * 100.0),
+                (1920.0 * f64::from(v).sqrt()).ceil() as i64,
+                (1080.0 * f64::from(v).sqrt()).ceil() as i64
+            ),
             (Self::HandheldCameraRenderScale, OptionValue::Float(v)) => format!(
                 "{prefix}{}x{}",
-                (1920.0 * v).round() as i64,
-                (1080.0 * v).round() as i64
+                java_math_round(1920.0 * v),
+                java_math_round(1080.0 * v)
             ),
             (Self::TeleportDownLimit, OptionValue::Int(v))
             | (Self::TeleportUpLimit, OptionValue::Int(v))
             | (Self::TeleportHorizLimit, OptionValue::Int(v)) => {
                 if v > 0 {
-                    format!("{prefix}{v}")
+                    format!("{prefix}vivecraft.options.teleportlimit: {v} Blocks")
                 } else {
                     format!("{prefix}options.off")
                 }
@@ -794,7 +809,9 @@ impl VrOption {
             (Self::HrtfSelection, OptionValue::Int(v)) => match v {
                 -1 => format!("{prefix}options.off"),
                 0 => format!("{prefix}vivecraft.options.default"),
-                _ => format!("{prefix}{v}"),
+                // Java resolves Library.hrtfList.get(i - 1); the HRTF table is
+                // runtime/OpenVR data, so use a stable prefixed fallback.
+                _ => format!("{prefix}HRTF {v}"),
             },
             (Self::MixedRealityKeyColor, OptionValue::Color(color)) => {
                 match KEY_COLOR_PRESETS
@@ -827,10 +844,9 @@ impl VrOption {
             (_, OptionValue::Float(v)) => {
                 let places = self.decimal_places();
                 if places < 0 {
-                    format!("{prefix}{}%", (v * 100.0).round() as i64)
+                    format!("{prefix}{}%", java_math_round(v * 100.0))
                 } else {
-                    let places = places as usize;
-                    format!("{prefix}{v:.places$}")
+                    format!("{prefix}{}", format_fixed_half_up(v, places as usize))
                 }
             }
             (_, OptionValue::Int(v)) => format!("{prefix}{v}"),
@@ -971,6 +987,103 @@ pub enum OptionValue {
     Color(RgbColor),
     /// Name of an [`crate::enums::ViveEnum`] variant.
     Enum(String),
+}
+
+/// Java `Math.round(float)` (`floor(x + 0.5)`, unlike Rust's half-away-from-zero).
+fn java_math_round(value: f32) -> i64 {
+    (f64::from(value) + 0.5).floor() as i64
+}
+
+/// Java `String.format("%.<places>f", (float)value)` half-up rounding on the
+/// shortest decimal representation of the promoted double.
+fn format_fixed_half_up(value: f32, places: usize) -> String {
+    let value = f64::from(value);
+    if value.is_nan() {
+        return "NaN".to_owned();
+    }
+    if value == f64::INFINITY {
+        return "Infinity".to_owned();
+    }
+    if value == f64::NEG_INFINITY {
+        return "-Infinity".to_owned();
+    }
+    let negative = value.is_sign_negative();
+    let repr = format!("{:?}", value.abs());
+    let (mantissa, exponent) = match repr.split_once('e') {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().unwrap_or(0)),
+        None => (repr.as_str(), 0),
+    };
+    let mut digits = Vec::new();
+    let mut frac_digits = 0i32;
+    let mut after_point = false;
+    for ch in mantissa.chars() {
+        match ch {
+            '.' => after_point = true,
+            '0'..='9' => {
+                digits.push(ch as u8 - b'0');
+                if after_point {
+                    frac_digits += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    let shift = exponent - frac_digits + places as i32;
+    let mut scaled = 0u128;
+    let mut ok = true;
+    for digit in &digits {
+        match scaled
+            .checked_mul(10)
+            .and_then(|n| n.checked_add(u128::from(*digit)))
+        {
+            Some(n) => scaled = n,
+            None => {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if ok && shift >= 0 {
+        for _ in 0..shift {
+            match scaled.checked_mul(10) {
+                Some(n) => scaled = n,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    } else if ok {
+        let drops = (-shift) as u32;
+        if drops > 38 {
+            scaled = 0;
+        } else {
+            let divisor = 10u128.pow(drops);
+            let quotient = scaled / divisor;
+            let remainder = scaled % divisor;
+            scaled = if remainder * 2 >= divisor {
+                quotient + 1
+            } else {
+                quotient
+            };
+        }
+    }
+    let scale = if ok {
+        10u128.checked_pow(places as u32)
+    } else {
+        None
+    };
+    let Some(scale) = scale else {
+        return format!("{value:.places$}");
+    };
+    let integer = scaled / scale;
+    let fraction = scaled % scale;
+    let sign = if negative { "-" } else { "" };
+    if places == 0 {
+        format!("{sign}{integer}")
+    } else {
+        format!("{sign}{integer}.{fraction:0width$}", width = places)
+    }
 }
 
 /// Preset colors cycled by `MIXED_REALITY_KEY_COLOR`.
@@ -1279,7 +1392,7 @@ mod tests {
         );
         assert_eq!(
             VrOption::TeleportUpLimit.display_string(&settings, "Up: "),
-            "Up: 1"
+            "Up: vivecraft.options.teleportlimit: 1 Blocks"
         );
         settings.vr_teleport_up_limit = 0;
         assert_eq!(
@@ -1290,5 +1403,181 @@ mod tests {
             VrOption::ReloadExternalCamera.display_string(&settings, ""),
             "vivecraft.options.RELOAD_EXTERNAL_CAMERA"
         );
+    }
+
+    #[test]
+    fn display_string_handles_special_cases_and_half_up_rounding() {
+        let mut settings = VrSettings::default();
+
+        settings.world_rotation = 22.5;
+        assert_eq!(
+            VrOption::WorldRotation.display_string(&settings, "Rot: "),
+            "Rot: 23°"
+        );
+        settings.world_rotation = -22.5;
+        assert_eq!(
+            VrOption::WorldRotation.display_string(&settings, "Rot: "),
+            "Rot: -23°"
+        );
+
+        settings.hud_distance = 1.005;
+        assert_eq!(
+            VrOption::HudDistance.display_string(&settings, "Dist: "),
+            "Dist: 1.00m"
+        );
+        settings.hud_distance = 2.675;
+        assert_eq!(
+            VrOption::HudDistance.display_string(&settings, "Dist: "),
+            "Dist: 2.67m"
+        );
+        settings.movement_speed_multiplier = 1.005;
+        assert_eq!(
+            VrOption::MovementMultiplier.display_string(&settings, "Move: "),
+            "Move: 1.00"
+        );
+        settings.movement_speed_multiplier = 1.25;
+        assert_eq!(
+            VrOption::MovementMultiplier.display_string(&settings, "Move: "),
+            "Move: 1.25"
+        );
+        settings.hud_scale = 0.505;
+        assert_eq!(
+            VrOption::HudScale.display_string(&settings, "HUD: "),
+            "HUD: 51%"
+        );
+
+        assert_eq!(
+            VrOption::RenderScalefactor.display_string(&settings, "Res: "),
+            "Res: 100% (1920x1080)"
+        );
+        settings.render_scale_factor = 2.25;
+        assert_eq!(
+            VrOption::RenderScalefactor.display_string(&settings, "Res: "),
+            "Res: 225% (2880x1620)"
+        );
+        settings.render_scale_factor = 1.005;
+        assert!(
+            VrOption::RenderScalefactor
+                .display_string(&settings, "Res: ")
+                .starts_with("Res: 101% (")
+        );
+        assert_eq!(
+            VrOption::HandheldCameraRenderScale.display_string(&settings, "Cam: "),
+            "Cam: 1920x1080"
+        );
+
+        settings.hrtf_selection = 1;
+        assert_eq!(
+            VrOption::HrtfSelection.display_string(&settings, "HRTF: "),
+            "HRTF: HRTF 1"
+        );
+        settings.hrtf_selection = -1;
+        assert_eq!(
+            VrOption::HrtfSelection.display_string(&settings, "HRTF: "),
+            "HRTF: options.off"
+        );
+        settings.hrtf_selection = 0;
+        assert_eq!(
+            VrOption::HrtfSelection.display_string(&settings, "HRTF: "),
+            "HRTF: vivecraft.options.default"
+        );
+    }
+
+    #[test]
+    fn all_options_cover_mutation_and_display_paths() {
+        for &option in VrOption::ALL {
+            let mut settings = VrSettings::default();
+            let before = option.value_in(&settings);
+            let text = option.display_string(&settings, "P: ");
+            assert!(!text.is_empty(), "{option:?} display empty");
+            if before.is_some() {
+                assert!(
+                    text.starts_with("P: "),
+                    "{option:?} display missing prefix: {text}"
+                );
+            }
+            match before {
+                None => {
+                    assert!(!option.set_option_value(&mut settings), "{option:?}");
+                    assert!(
+                        !option.set_option_float_value(&mut settings, 3.0),
+                        "{option:?}"
+                    );
+                }
+                Some(OptionValue::Bool(_)) => {
+                    assert!(
+                        option.set_option_value(&mut settings),
+                        "{option:?} bool toggle failed"
+                    );
+                    assert_ne!(
+                        option.value_in(&settings),
+                        before,
+                        "{option:?} did not change"
+                    );
+                    assert!(
+                        !option.set_option_float_value(&mut settings, 3.0),
+                        "{option:?}"
+                    );
+                }
+                Some(OptionValue::Enum(_)) => {
+                    assert!(
+                        option.set_option_value(&mut settings),
+                        "{option:?} enum cycle failed"
+                    );
+                    assert_ne!(
+                        option.value_in(&settings),
+                        before,
+                        "{option:?} did not change"
+                    );
+                    assert!(
+                        !option.set_option_float_value(&mut settings, 3.0),
+                        "{option:?}"
+                    );
+                }
+                Some(OptionValue::Float(_)) => {
+                    assert!(
+                        !option.set_option_value(&mut settings),
+                        "{option:?} float toggled"
+                    );
+                    assert!(
+                        option.set_option_float_value(&mut settings, 3.0),
+                        "{option:?} float set failed"
+                    );
+                    assert_ne!(
+                        option.value_in(&settings),
+                        before,
+                        "{option:?} did not change"
+                    );
+                }
+                Some(OptionValue::Int(_)) if option.is_float() => {
+                    assert!(!option.set_option_value(&mut settings), "{option:?}");
+                    assert!(
+                        option.set_option_float_value(&mut settings, 3.0),
+                        "{option:?} int-backed float set failed"
+                    );
+                    assert_ne!(
+                        option.value_in(&settings),
+                        before,
+                        "{option:?} did not change"
+                    );
+                }
+                Some(OptionValue::Int(_)) => {
+                    assert_eq!(option, VrOption::HrtfSelection);
+                    assert!(!option.set_option_value(&mut settings));
+                    assert!(!option.set_option_float_value(&mut settings, 3.0));
+                }
+                Some(OptionValue::String(_)) => {
+                    assert_eq!(option, VrOption::ChatNotificationSound);
+                    assert!(!option.set_option_value(&mut settings));
+                    assert!(!option.set_option_float_value(&mut settings, 3.0));
+                }
+                Some(OptionValue::Color(_)) => {
+                    assert_eq!(option, VrOption::MixedRealityKeyColor);
+                    assert!(option.set_option_value(&mut settings));
+                    assert_ne!(option.value_in(&settings), before);
+                    assert!(!option.set_option_float_value(&mut settings, 3.0));
+                }
+            }
+        }
     }
 }
