@@ -1187,6 +1187,10 @@ struct Game<'a> {
     screen: Screen,
     screen_state: screen_build::ScreenState,
     window: Option<Arc<Window>>,
+    /// Windowless VR-first runtime: synthetic events use `WindowId::dummy()` and `idle`
+    /// dispatches `RedrawRequested` without a winit window.
+    #[cfg(target_os = "android")]
+    windowless_vr: bool,
     /// What `window_resize` last reported: the physical size and the GUI settings behind the scaled size.
     resize_state: Option<ResizeState>,
     renderer: Option<Renderer>,
@@ -8258,7 +8262,7 @@ impl Game<'_> {
                     );
                     pr.lap("pr_loading");
                     drop(prepare);
-                    return renderer.render(&loading_frame(&hud));
+                    return render_loading_frame(renderer, &loading_frame(&hud));
                 }
                 return Ok(false);
             }
@@ -8302,7 +8306,7 @@ impl Game<'_> {
                 );
                 pr.lap("pr_loading");
                 drop(prepare);
-                return renderer.render(&loading_frame(&hud));
+                return render_loading_frame(renderer, &loading_frame(&hud));
             }
             return Ok(false);
         }
@@ -8323,7 +8327,7 @@ impl Game<'_> {
                 );
                 pr.lap("pr_loading");
                 drop(prepare);
-                return renderer.render(&loading_frame(&hud));
+                return render_loading_frame(renderer, &loading_frame(&hud));
             }
             return Ok(false);
         }
@@ -8344,7 +8348,7 @@ impl Game<'_> {
                 );
                 pr.lap("pr_loading");
                 drop(prepare);
-                return renderer.render(&loading_frame(&hud));
+                return render_loading_frame(renderer, &loading_frame(&hud));
             }
             return Ok(false);
         }
@@ -8356,6 +8360,7 @@ impl Game<'_> {
             return Ok(false);
         };
         pr.lap("pr_setup");
+        let vr_active = vr_frame_active();
         let alpha = self.frame_world_partial_tick();
         // Camera.getCameraEntityPartialTicks: the view, the hand and the
         // player's own model stay smooth while the level is frozen.
@@ -8682,7 +8687,16 @@ impl Game<'_> {
         } else {
             self.fov_degrees(camera_alpha as f32, camera.to_array())
         };
-        let camera_effects = fov::camera_effects_enabled(title, self.studio.flying());
+        // VR culls and builds particles with a symmetric FOV covering both eyes' asymmetric
+        // OpenXR FOVs (the eye draws themselves use their exact per-eye projections). Keep it
+        // separate from `fov_degrees`: native camera/Polytone/locator projections and
+        // `Frame::fov_degrees` still receive the real camera FOV.
+        let culling_fov_degrees = crate::vr::camera::effective_culling_fov_degrees(
+            fov_degrees,
+            title,
+            vr_culling_fov(size[0] as f32 / size[1].max(1) as f32),
+        );
+        let camera_effects = !vr_active && fov::camera_effects_enabled(title, self.studio.flying());
         let bob = if !camera_effects {
             glam::Mat4::IDENTITY
         } else {
@@ -8766,11 +8780,15 @@ impl Game<'_> {
             }
             _ => None,
         };
-        self.view_frustum =
-            self.world_view_frustum(camera, [fov_degrees, yaw, pitch], bob * spin, depth_far);
-        let billboard_frustum = if self.settings.horizon.taa {
+        self.view_frustum = self.world_view_frustum(
+            camera,
+            [culling_fov_degrees, yaw, pitch],
+            bob * spin,
+            depth_far,
+        );
+        let billboard_frustum = if self.settings.horizon.taa && !vr_active {
             self.renderer.as_ref().map(|r| {
-                r.camera_frustum_with_jitter(fov_degrees, yaw, pitch, bob * spin, depth_far)
+                r.camera_frustum_with_jitter(culling_fov_degrees, yaw, pitch, bob * spin, depth_far)
             })
         } else {
             self.view_frustum
@@ -8901,7 +8919,7 @@ impl Game<'_> {
         // boundary, not while constructing Frame after geometry has been extracted.
         let fog = self.frame_fog(camera, &sky, biome, water_fog);
         if !title {
-            self.client_particle_geometry(camera, alpha, fov_degrees, &mut entities);
+            self.client_particle_geometry(camera, alpha, culling_fov_degrees, &mut entities);
         }
         let mut world_geometry = self.world_geometry.take().expect("view storage");
         self.fill_world_geometry(
@@ -9107,7 +9125,17 @@ impl Game<'_> {
                     horizon_client::debug_overlay::GPU_TIMING_GAP
                 });
                 renderer.stage_prepared_draws(&prepared_draws);
-                consume(renderer, &frame)
+                #[cfg(target_os = "android")]
+                {
+                    match vr::consume_vr_frame(renderer, &frame) {
+                        Some(result) => result,
+                        None => consume(renderer, &frame),
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    consume(renderer, &frame)
+                }
             }
             None => Err("renderer".into()),
         };
@@ -9140,6 +9168,37 @@ impl Game<'_> {
         result
     }
 }
+/// Draw a loading-screen frame: in the windowless VR runtime each eye of the current XR frame
+/// is drawn from that one frame, else the flat renderer call is used.
+fn render_loading_frame(renderer: &mut Renderer, frame: &Frame<'_>) -> Result<bool> {
+    #[cfg(target_os = "android")]
+    if let Some(result) = vr::consume_vr_frame(renderer, frame) {
+        return result;
+    }
+    renderer.render(frame)
+}
+
+/// Whether the current thread is inside a windowless VR frame (`Game::render_with`).
+#[cfg(target_os = "android")]
+fn vr_frame_active() -> bool {
+    vr::frame_active()
+}
+#[cfg(not(target_os = "android"))]
+fn vr_frame_active() -> bool {
+    false
+}
+
+/// Conservative culling FOV (degrees) covering both XR eyes' asymmetric FOVs, if a VR frame is
+/// active; the flat path keeps its own FOV.
+#[cfg(target_os = "android")]
+fn vr_culling_fov(aspect: f32) -> Option<f32> {
+    vr::frame_culling_fov_degrees(aspect)
+}
+#[cfg(not(target_os = "android"))]
+fn vr_culling_fov(_aspect: f32) -> Option<f32> {
+    None
+}
+
 /// `computeNextAutosaveInterval`'s arithmetic: `Math.max(100, (int)(rate * 300.0F))`.
 fn autosave_interval(rate: f32) -> i64 {
     i64::from((rate * 300.0) as i32).max(100)
@@ -10938,6 +10997,8 @@ impl<'a> Game<'a> {
             screen: Screen::Playing,
             screen_state: screen_build::ScreenState::default(),
             window: None,
+            #[cfg(target_os = "android")]
+            windowless_vr: false,
             resize_state: None,
             renderer: None,
             last_device_recovery: None,
@@ -11702,6 +11763,52 @@ pub(crate) fn run_with(
     // Snapshots of derived tables live in the game folder (or its private
     // half), never beside the shared resources.
     Behaviours::set_cache_dir(horizon_client::logging::cache_dir());
+    // The VR-first activity runs its own OpenXR loading/Game loop without winit; the flat
+    // Android and desktop paths below are untouched. `vr.json`'s `display_mode` can select the
+    // flat path, and an OpenXR start failure falls back to it with the original options.
+    #[cfg(target_os = "android")]
+    if crate::vr::is_active() {
+        let config = {
+            let home = std::env::current_dir().unwrap_or_default();
+            let mut config = crate::vr::load_config(&home);
+            config.sanitize();
+            config
+        };
+        if crate::vr::lifecycle::display_route(&config.display_mode)
+            == crate::vr::lifecycle::DisplayRoute::Vr
+        {
+            match vr::run_vr(
+                options.clone(),
+                early_settings.clone(),
+                vanilla_root.clone(),
+                started,
+                config,
+            ) {
+                Ok(vr::VrOutcome::Completed(result)) => return result,
+                Ok(vr::VrOutcome::Stopped) => return Ok(()),
+                Ok(vr::VrOutcome::FlatFallback(error)) => {
+                    log::error!("VR: falling back to the flat display path: {error}");
+                    // Return to the flat path cleanly: it must not see the VR scope active,
+                    // and its winit EventLoop needs the Android lifecycle queue untouched.
+                    // `activity_is_finishing` checks the Java activity without draining the
+                    // looper (which would discard InitWindow/Resume/Start/Pause).
+                    crate::vr::set_active(false);
+                    crate::vr::clear_platform_info();
+                    if crate::android::activity_is_finishing() {
+                        return Ok(());
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            log::info!(
+                "VR: display_mode={} selected in vr.json; running the flat display path",
+                config.display_mode
+            );
+            crate::vr::set_active(false);
+            crate::vr::clear_platform_info();
+        }
+    }
     // Android's windowed harnesses need the same early adapter discovery as a
     // normal launch: packing before the window opens cannot know the GPU limit.
     let android_windowed = cfg!(target_os = "android")

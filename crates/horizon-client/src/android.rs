@@ -14,7 +14,7 @@
 use crate::logging;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use winit::platform::android::activity::AndroidApp;
+use winit::platform::android::activity::{AndroidApp, MainEvent, PollEvent};
 
 static APP: OnceLock<AndroidApp> = OnceLock::new();
 static ARGS: OnceLock<Vec<String>> = OnceLock::new();
@@ -1267,7 +1267,7 @@ pub fn warn(message: &str) {
 }
 
 /// The game's console lines in logcat, under the tag `starling`.
-fn logcat(level: log::Level, message: &str) {
+pub(crate) fn logcat(level: log::Level, message: &str) {
     use std::ffi::CString;
     let priority = match level {
         log::Level::Error => 6,
@@ -1521,16 +1521,21 @@ pub fn frame_hint(cpu: std::time::Duration, fps_limit: i32) {
 /// (see [`main`]).
 static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The process's start-up, from the cdylib's `android_main`: the game folder, the environment
-/// (`HORIZON_HOME`, `HORIZON_PRIVATE`, `horizon-args.txt`'s), the platform hooks, then the game as
-/// the desktop binary starts it (`entry::start`), and the activity's end.
-/// `platform` installs what the engine needs from the platform before it starts, and `start` starts
-/// it with the code mods the phone loads (android_lib.rs).
-pub fn main(
-    app: AndroidApp,
-    platform: fn() -> Result<(), String>,
-    start: fn(crate::entry::Startup),
-) {
+/// Process-wide start-up state shared by the flat game and the VR-first activity.
+pub(crate) struct StartContext {
+    pub(crate) private: PathBuf,
+    pub(crate) folder: PathBuf,
+    pub(crate) home: PathBuf,
+    pub(crate) args: Vec<String>,
+    pub(crate) env: Vec<(String, String)>,
+    pub(crate) notes: Vec<String>,
+    pub(crate) in_game: bool,
+}
+
+/// The process preamble: the game folder, the environment (`HORIZON_HOME`, `HORIZON_PRIVATE`,
+/// `horizon-args.txt`'s), the platform hooks and `APP`/`ARGS`. `force_game` starts the game in
+/// the game folder directly (the VR-first activity never routes through the 2D launcher).
+pub(crate) fn process_preamble(app: AndroidApp, force_game: bool) -> StartContext {
     // winit's event loop is made once a process. Android can start a new activity in a process
     // the game is ending (a restart into a world with other mods did: "EventLoop can't be
     // recreated", reported as a crash): end it at once, and the activity's next start is fresh.
@@ -1551,12 +1556,17 @@ pub fn main(
     let mut notes = Vec::new();
     let folder = game_folder(&private, &mut notes);
     // Horizon Android's launcher, or the game in the instance it chose: one of them a process.
-    let chosen = crate::ha_launcher::start(&private, &folder);
-    let home = match &chosen {
-        crate::ha_launcher::Start::Game(instance) => instance.clone(),
-        crate::ha_launcher::Start::Launcher => folder.clone(),
+    // The VR activity always starts the game itself in the game folder.
+    let (home, in_game) = if force_game {
+        (folder.clone(), true)
+    } else {
+        let chosen = crate::ha_launcher::start(&private, &folder);
+        let home = match &chosen {
+            crate::ha_launcher::Start::Game(instance) => instance.clone(),
+            crate::ha_launcher::Start::Launcher => folder.clone(),
+        };
+        (home, matches!(chosen, crate::ha_launcher::Start::Game(_)))
     };
-    let in_game = matches!(chosen, crate::ha_launcher::Start::Game(_));
     IN_GAME.store(in_game, std::sync::atomic::Ordering::Relaxed);
     // A profile made since `game_folder` looked (the launcher makes its folder): its own folders
     // stay out of the gallery from this start.
@@ -1613,31 +1623,37 @@ pub fn main(
     horizon_protocol::set_name_servers(dns_servers);
     let _ = ARGS.set(args.clone());
     let _ = APP.set(app);
-    if !in_game {
-        // The launcher's log is its own, so the game's last one stays for the diagnostics.
-        logging::init(&private.join("launcher"), "Launcher");
-        log::info!(
-            "Starling's launcher: game folder {}, private files {}",
-            folder.display(),
-            private.display()
-        );
-        for note in notes {
-            log::info!("{note}");
-        }
-        winit::platform::android::set_input_hook(input::hook);
-        crate::ha_launcher::run(android_app(), folder);
-        finish_and_exit()
+    StartContext {
+        private,
+        folder,
+        home,
+        args,
+        env,
+        notes,
+        in_game,
     }
-    crate::ha_launcher::game_started(&folder, &home);
-    if let Err(error) =
-        crate::diagnostics::initialize(&private, serde_json::json!({"abi":std::env::consts::ARCH}))
-    {
+}
+
+/// The game side of the Android preamble, shared by the flat game and the VR-first activity:
+/// diagnostics, the chosen GPU driver, the after-log hooks (`put_shader_pack`, `accounts::resume`),
+/// the platform install and the wasm std removal.
+pub(crate) fn game_preamble(ctx: &StartContext, platform: fn() -> Result<(), String>) {
+    crate::ha_launcher::game_started(&ctx.folder, &ctx.home);
+    if let Err(error) = crate::diagnostics::initialize(
+        &ctx.private,
+        serde_json::json!({"abi":std::env::consts::ARCH}),
+    ) {
         log::warn!("Could not initialize diagnostics: {error}");
     }
-    crate::diagnostics::collect_exits(&private);
+    crate::diagnostics::collect_exits(&ctx.private);
     // A chosen custom GPU driver replaces the system's libvulkan before anything loads Vulkan
     // (#470). Its report waits for the log: none runs yet.
     let _ = GPU_DRIVER_NOTES.set(load_custom_driver());
+    let args = ctx.args.clone();
+    let env = ctx.env.clone();
+    let notes = ctx.notes.clone();
+    let home = ctx.home.clone();
+    let private = ctx.private.clone();
     crate::entry::set_after_log(move || {
         if let Some(driver_notes) = GPU_DRIVER_NOTES.get() {
             for (level, message) in driver_notes {
@@ -1663,16 +1679,135 @@ pub fn main(
         panic!("Horizon: {error}");
     }
     crate::preparer::remove_wasm_std();
+}
+
+/// The process's start-up, from the cdylib's `android_main`: the game folder, the environment
+/// (`HORIZON_HOME`, `HORIZON_PRIVATE`, `horizon-args.txt`'s), the platform hooks, then the game as
+/// the desktop binary starts it (`entry::start`), and the activity's end.
+/// `platform` installs what the engine needs from the platform before it starts, and `start` starts
+/// it with the code mods the phone loads (android_lib.rs).
+pub fn main(
+    app: AndroidApp,
+    platform: fn() -> Result<(), String>,
+    start: fn(crate::entry::Startup),
+) {
+    let ctx = process_preamble(app, false);
+    if !ctx.in_game {
+        // The launcher's log is its own, so the game's last one stays for the diagnostics.
+        logging::init(&ctx.private.join("launcher"), "Launcher");
+        log::info!(
+            "Starling's launcher: game folder {}, private files {}",
+            ctx.folder.display(),
+            ctx.private.display()
+        );
+        for note in &ctx.notes {
+            log::info!("{note}");
+        }
+        winit::platform::android::set_input_hook(input::hook);
+        crate::ha_launcher::run(android_app(), ctx.folder.clone());
+        finish_and_exit()
+    }
+    game_preamble(&ctx, platform);
     start(crate::entry::prepare());
     finish_and_exit()
 }
 
-/// The end of the game's run, normal or not. Quit leaves the activity alive, and Android starts
-/// again an app whose process ends under its top activity, as after a crash: finish it, and its
-/// onDestroy ends the process.
-pub fn finish_and_exit() -> ! {
+use crate::vr::lifecycle::{ActivityEvents, ActivityLifecycle, ActivityState};
+
+static ACTIVITY_LIFECYCLE: std::sync::Mutex<ActivityLifecycle> =
+    std::sync::Mutex::new(ActivityLifecycle::new());
+
+/// Drain every lifecycle event currently queued on the activity's looper. `ALooper_pollOnce`
+/// returns one event per call, so a single zero-timeout poll could leave `Destroy` behind a
+/// `Pause`/`Stop`; poll until the queue reports Timeout (bounded so an endless wake source
+/// cannot spin here). Events are applied in order to both the current state and the pending
+/// transition summary so `Resume` followed by `Pause` is not inverted.
+fn drain_android_activity() {
+    let Some(app) = APP.get() else {
+        return;
+    };
+    let mut state = ACTIVITY_LIFECYCLE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    for _ in 0..256 {
+        let mut timed_out = false;
+        app.poll_events(Some(std::time::Duration::ZERO), |event| match event {
+            PollEvent::Timeout => timed_out = true,
+            PollEvent::Wake => {}
+            PollEvent::Main(main) => match main {
+                MainEvent::Destroy => state.destroy(),
+                MainEvent::Pause => state.pause(),
+                MainEvent::Stop => state.stop(),
+                MainEvent::Resume { .. } => state.resume(),
+                _ => {}
+            },
+            _ => {}
+        });
+        if timed_out {
+            break;
+        }
+    }
+}
+
+/// Poll the Android activity and take the lifecycle events since the last call. The VR runtime
+/// calls this every frame so Pause/Stop can save and pause, Resume can restore, and Destroy is
+/// seen even when it follows other events in the same queue.
+pub(crate) fn take_activity_events() -> ActivityEvents {
+    drain_android_activity();
+    let mut state = ACTIVITY_LIFECYCLE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    state.take_events()
+}
+
+/// Current lifecycle state after draining newly queued events (the pending transition summary
+/// is kept for [`take_activity_events`]). Used at the loading-to-Game handoff to apply a
+/// Pause/Stop that arrived while resources were loading.
+pub(crate) fn activity_state() -> ActivityState {
+    drain_android_activity();
+    ACTIVITY_LIFECYCLE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .state()
+}
+
+/// Whether the activity was destroyed (draining queued events first, keeping them pending for
+/// [`take_activity_events`]).
+pub(crate) fn activity_destroyed() -> bool {
+    drain_android_activity();
+    ACTIVITY_LIFECYCLE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .state()
+        .destroyed
+}
+
+/// Whether Android reports the activity as destroyed or finishing, without polling its looper
+/// queue. Used before the flat winit fallback, whose EventLoop needs the queued lifecycle
+/// events (InitWindow, Resume, Start, Pause, ...) intact.
+pub(crate) fn activity_is_finishing() -> bool {
+    with_activity(|env, activity| {
+        if env.call_method(activity, "isDestroyed", "()Z", &[])?.z()? {
+            return Ok(true);
+        }
+        env.call_method(activity, "isFinishing", "()Z", &[])?.z()
+    })
+    .unwrap_or(false)
+}
+
+/// Process-level end of the game run (performance recording, diagnostics). Always runs for
+/// the VR activity, including when the activity is being destroyed and `activity.finish()` JNI
+/// must not be called.
+pub fn finish_process() {
     crate::performance::stop();
     crate::diagnostics::finish();
+}
+
+/// Ends the activity without sleeping or ending the process: used by the VR activity on a
+/// normal exit/error, whose `android_main` returns instead so `android-activity` and
+/// `onDestroy` can run normally. Calls [`finish_process`] first.
+pub fn finish_activity() {
+    finish_process();
     // The Launcher button: the app starts again into the launcher once this process is gone.
     if crate::ha_launcher::launcher_next() {
         let _ = call_restart(&horizon_client::lang::get_or(
@@ -1682,6 +1817,22 @@ pub fn finish_and_exit() -> ! {
     } else {
         with_activity(|env, activity| env.call_method(activity, "finish", "()V", &[]).map(drop));
     }
+}
+
+/// End the process without calling `finish()` on the activity: used when the flat winit path
+/// ran inside the VR activity and the activity was already destroyed. `_exit`, not `exit`, so
+/// the C library's exit handlers do not tear down mutexes the app's Java threads still use.
+pub(crate) fn end_process() -> ! {
+    crate::logging::flush();
+    // SAFETY: ends the process at once; the activity is already gone.
+    unsafe { _exit(0) }
+}
+
+/// The end of the game's run, normal or not. Quit leaves the activity alive, and Android starts
+/// again an app whose process ends under its top activity, as after a crash: finish it, and its
+/// onDestroy ends the process.
+pub fn finish_and_exit() -> ! {
+    finish_activity();
     std::thread::sleep(std::time::Duration::from_secs(3));
     // Else, or once the activity is gone: Android may keep the process and start a new activity
     // in it, but winit's event loop cannot be made twice in one process, so end it and the next

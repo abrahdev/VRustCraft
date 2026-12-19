@@ -1332,8 +1332,19 @@ impl Game<'_> {
         let PhysicalKey::Code(key) = event.physical_key else {
             return;
         };
-        let ctrl = self.has_control_down_with_quirk();
         let shortcut = self.edit_shortcut(event);
+        let text = event.text.as_deref();
+        self.world_options_key_code(key, shortcut, text);
+    }
+
+    /// Key-code form shared by the real window path and synthetic VR keys.
+    pub(super) fn world_options_key_code(
+        &mut self,
+        key: winit::keyboard::KeyCode,
+        shortcut: Option<horizon_client::clipboard::EditShortcut>,
+        text: Option<&str>,
+    ) {
+        let ctrl = self.has_control_down_with_quirk();
         let types_text = self.types_text();
         let shift = self.has_shift_down();
         let (w, h) = self.gui_size();
@@ -1354,7 +1365,7 @@ impl Game<'_> {
                     // control socket's `\b`, not a key's.
                     if !handled
                         && types_text
-                        && let Some(text) = event.text.as_deref()
+                        && let Some(text) = text
                     {
                         self.world_options_text(Some(text));
                     }
@@ -1466,7 +1477,7 @@ impl Game<'_> {
             // `world_options_text`, the control socket's `\b`).
             if !o.port.key(key, ctrl, false)
                 && types_text
-                && let Some(text) = event.text.as_deref()
+                && let Some(text) = text
             {
                 self.world_options_text(Some(text));
             }

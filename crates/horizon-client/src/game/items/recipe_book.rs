@@ -277,6 +277,18 @@ impl Game<'_> {
         }
     }
     /// A key press while the search box has focus.
+    /// The recipe book's search box key without text or clipboard shortcuts (synthetic VR
+    /// arrows/Enter/Backspace/Escape handling).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(super) fn recipe_key_code(&mut self, key: winit::keyboard::KeyCode) {
+        let ctrl = self.has_control_down();
+        let shift = self.has_shift_down();
+        let Some(search) = self.recipe_ui.search.as_mut() else {
+            return;
+        };
+        search.key(key, ctrl, shift);
+        search.reset_blink();
+    }
     pub(super) fn recipe_key(&mut self, event: &winit::event::KeyEvent) {
         use winit::keyboard::PhysicalKey;
         if let Some(shortcut) = self.edit_shortcut(event) {

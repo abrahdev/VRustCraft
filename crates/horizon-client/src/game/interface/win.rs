@@ -97,7 +97,10 @@ impl Game<'_> {
         let PhysicalKey::Code(code) = event.physical_key else {
             return Ok(());
         };
-        let pressed = event.state == ElementState::Pressed;
+        self.win_key_code(code, event.state == ElementState::Pressed)
+    }
+    /// Key-code form shared by the real window path and synthetic VR keys.
+    pub(super) fn win_key_code(&mut self, code: KeyCode, pressed: bool) -> Result<()> {
         if code == KeyCode::Escape && pressed {
             return self.close_win_screen();
         }

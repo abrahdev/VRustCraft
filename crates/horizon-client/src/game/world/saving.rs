@@ -378,7 +378,7 @@ impl Game<'_> {
             "Saving world...",
             progress,
         );
-        renderer.render(&loading_frame(&hud))?;
+        super::render_loading_frame(renderer, &loading_frame(&hud))?;
         Ok(())
     }
 

@@ -2964,6 +2964,23 @@ enum FirstFrame {
 fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
+/// Whether GPU entity skinning (`Frame::skin`) may run for this renderer configuration.
+/// VR draws one frame into two eye targets but the GPU skin model store is registered once
+/// per frame, so a second eye would accumulate it twice; VR always keeps the CPU skin path.
+fn entity_skinning_allowed(
+    vr: bool,
+    skin_available: bool,
+    frame_gen_on: bool,
+    pack_post_skins: Option<bool>,
+    native_needs_entity_spans: bool,
+    native_present: bool,
+) -> bool {
+    !vr && skin_available
+        && !frame_gen_on
+        && pack_post_skins.is_none_or(|skins| skins && !native_needs_entity_spans)
+        && !native_present
+}
+
 impl Renderer {
     /// Whether this renderer's device was armed for hardware ray tracing (ray queries):
     /// the adapter offered `EXPERIMENTAL_RAY_QUERY` and Ray Tracing (experimental) was
@@ -7729,13 +7746,19 @@ impl Renderer {
     /// Standard packs need every bridge stage; native packs, frame generation and
     /// native observers of the CPU entity stream retain their existing fallback.
     pub fn skins_entities(&self) -> bool {
-        self.entity_skin.is_some()
-            && !self.frame_gen.on
-            && self.pack_post.as_ref().is_none_or(|(_, post)| {
-                post.as_ref().is_some_and(|post| post.skins_entities())
-                    && !native_render::needs().entity_spans
-            })
-            && self.native.is_none()
+        // VR draws one frame into two eye targets: the GPU skin model store is
+        // registered once per frame (`entity_skin.register`), so a second eye would
+        // accumulate it twice. Keep entity skinning on the CPU path in VR.
+        entity_skinning_allowed(
+            self.vr,
+            self.entity_skin.is_some(),
+            self.frame_gen.on,
+            self.pack_post
+                .as_ref()
+                .map(|(_, post)| post.as_ref().is_some_and(|post| post.skins_entities())),
+            native_render::needs().entity_spans,
+            self.native.is_some(),
+        )
     }
 
     /// Whether the layers tagged `OIT_ENTITY` (the eyes render type's, horse
@@ -16788,6 +16811,9 @@ mod vr_eye_tests {
             },
         ))
         .expect("VR renderer");
+        // One frame is drawn into two eye targets, so the GPU skin model store (registered
+        // once per frame) must be bypassed in VR and entities stay on the CPU skin path.
+        assert!(!renderer.skins_entities());
 
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("VR eye test target"),
@@ -16991,5 +17017,74 @@ mod vr_eye_tests {
         let image = screenshot.image_mut();
         assert_eq!([image.width, image.height], [width, height]);
         assert_eq!(image.rgba, expected);
+    }
+}
+
+#[cfg(test)]
+mod entity_skin_policy_tests {
+    use super::entity_skinning_allowed;
+
+    #[test]
+    fn vr_always_disables_gpu_entity_skinning() {
+        // All other conditions satisfied, but VR must stay on the CPU entity path.
+        assert!(!entity_skinning_allowed(
+            true,
+            true,
+            false,
+            Some(true),
+            false,
+            false
+        ));
+        assert!(entity_skinning_allowed(
+            false,
+            true,
+            false,
+            Some(true),
+            false,
+            false
+        ));
+        assert!(entity_skinning_allowed(
+            false, true, false, None, false, false
+        ));
+        assert!(!entity_skinning_allowed(
+            false,
+            false,
+            false,
+            Some(true),
+            false,
+            false
+        ));
+        assert!(!entity_skinning_allowed(
+            false,
+            true,
+            true,
+            Some(true),
+            false,
+            false
+        ));
+        assert!(!entity_skinning_allowed(
+            false,
+            true,
+            false,
+            Some(false),
+            false,
+            false
+        ));
+        assert!(!entity_skinning_allowed(
+            false,
+            true,
+            false,
+            Some(true),
+            true,
+            false
+        ));
+        assert!(!entity_skinning_allowed(
+            false,
+            true,
+            false,
+            Some(true),
+            false,
+            true
+        ));
     }
 }

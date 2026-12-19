@@ -3,6 +3,43 @@
 use super::*;
 
 impl Game<'_> {
+    /// Notify mods of one physical key, shared by real window keys and synthetic VR keys: mod
+    /// key mappings, the typed input hook and the old compatibility hook. Modifier bits use
+    /// the screen hooks' GLFW encoding; the clipboard is readable while the hook runs.
+    pub(super) fn dispatch_key_notifications(
+        &mut self,
+        key: Option<KeyCode>,
+        layout_key: Option<&str>,
+        raw_code: u32,
+        action: mod_api::KeyAction,
+        modifiers: u32,
+    ) {
+        self.with_user_input(true, |game| {
+            let name = key.and_then(horizon_client::keybinds::key_name);
+            game.key_input(name, layout_key, raw_code, action, modifiers);
+            // Starling: the old hook, which had the window's key event (native_compat.rs).
+            game.native_input_key_old(
+                key,
+                action != mod_api::KeyAction::Release,
+                action == mod_api::KeyAction::Repeat,
+                modifiers,
+            );
+        });
+    }
+
+    /// Whether this game runs the windowless VR-first loop (Android only): synthetic events use
+    /// `WindowId::dummy()` and idle dispatches `RedrawRequested` itself.
+    pub(super) fn windowless_vr_active(&self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            self.windowless_vr
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            false
+        }
+    }
+
     /// A run that a person's stray key, click or mouse move would spoil: a screenshot sequence, a
     /// `HORIZON_TICK_SCRIPT` scenario or a `record-replay`. While one runs, the keyboard, mouse
     /// and pad at this computer don't reach the game (`locks_out`, `poll_pads`), the window's
@@ -98,7 +135,7 @@ impl Game<'_> {
         // carry `WindowId::dummy()`.
         let ours = match &self.window {
             Some(w) => w.id() == id,
-            None => self.options.headless,
+            None => self.options.headless || self.windowless_vr_active(),
         };
         if !ours {
             return;
@@ -219,6 +256,21 @@ impl Game<'_> {
         }
     }
 
+    /// Ask for the next frame, or draw it now when there is no window (the windowless VR
+    /// closing-save frame goes into the current XR frame as stereo via the VR frame slot).
+    fn render_closing_save_frame(&mut self, event_loop: &dyn EventLoopCtl) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        } else if self.windowless_vr_active() {
+            self.handle_window_event(
+                event_loop,
+                WindowId::dummy(),
+                WindowEvent::RedrawRequested,
+                input_trace::InputOrigin::Game,
+            );
+        }
+    }
+
     /// winit's `about_to_wait`: what happens between frames (stop requests, the closing
     /// save, world entry, the control socket, pads), then the next frame.
     pub(super) fn idle(&mut self, event_loop: &dyn EventLoopCtl) {
@@ -238,9 +290,7 @@ impl Game<'_> {
             match self.poll_closing_save() {
                 Ok(true) => event_loop.exit(),
                 Ok(false) => {
-                    if let Some(window) = &self.window {
-                        window.request_redraw();
-                    }
+                    self.render_closing_save_frame(event_loop);
                     // Yield between polls even when disk I/O is slow.
                     event_loop.set_control_flow(ControlFlow::WaitUntil(
                         Instant::now() + Duration::from_millis(4),
@@ -278,6 +328,9 @@ impl Game<'_> {
         horizon_client::spans::time("server_packs", || self.tick_server_packs());
         horizon_client::spans::time("control", || self.poll_control(event_loop));
         if self.pending_save.is_some() {
+            // A control save may have started during poll_control: render its closing-save
+            // frame too instead of leaving the XR frame unconsumed.
+            self.render_closing_save_frame(event_loop);
             return;
         }
         // The mouse and the keyboard as Android's input hook saw them (game/input_mode.rs).
@@ -329,8 +382,8 @@ impl Game<'_> {
             } else {
                 w.request_redraw();
             }
-        } else if self.options.headless {
-            // The headless loop paces the frames itself (`run_headless`).
+        } else if self.options.headless || self.windowless_vr_active() {
+            // The headless loop and the VR-first runtime pace the frames themselves.
             self.handle_window_event(
                 event_loop,
                 WindowId::dummy(),
@@ -437,8 +490,8 @@ impl ApplicationHandler for Game<'_> {
         };
         self.handle_window_event(event_loop, id, event, input_trace::InputOrigin::User);
         if let Some((event, modifiers)) = key {
-            let name = match event.physical_key {
-                PhysicalKey::Code(code) => horizon_client::keybinds::key_name(code),
+            let key_code = match event.physical_key {
+                PhysicalKey::Code(code) => Some(code),
                 PhysicalKey::Unidentified(_) => None,
             };
             let layout_key = horizon_client::keybinds::layout_key_name(
@@ -452,11 +505,13 @@ impl ApplicationHandler for Game<'_> {
                 (_, true) => mod_api::KeyAction::Repeat,
             };
             // Still the key's handling: a mod's key hook may reach the clipboard.
-            self.with_user_input(true, |game| {
-                game.key_input(name, layout_key, raw_code, action, modifiers);
-                // Starling: the old hook, which had the window's event (native_compat.rs).
-                game.native_input_key_old(&event, modifiers);
-            });
+            self.dispatch_key_notifications(
+                key_code,
+                layout_key.as_deref(),
+                raw_code,
+                action,
+                modifiers,
+            );
         }
     }
     fn device_event(&mut self, event_loop: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
@@ -496,11 +551,15 @@ impl ApplicationHandler for Game<'_> {
             crate::diagnostics::heartbeat("suspended", || serde_json::json!({}));
             crate::diagnostics::request_flush();
         }
+        let windowless_vr = self.windowless_vr_active();
         if let Some(r) = &mut self.renderer {
             // Pipelines made since the start (a world's, a shader pack's) are kept too: Android
-            // may end the process in the background without another word.
+            // may end the process in the background without another word. A VR renderer has no
+            // window surface to lose: only save its pipeline cache and keep it live for OpenXR.
             r.save_pipeline_cache();
-            r.suspend();
+            if !windowless_vr {
+                r.suspend();
+            }
         }
         self.audio.suspend_output();
         self.touch_release_all();

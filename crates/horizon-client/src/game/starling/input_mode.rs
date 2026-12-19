@@ -80,7 +80,10 @@ impl Game<'_> {
             return;
         }
         self.input_used(InputMode::KeyboardMouse);
-        let Some(id) = self.window.as_ref().map(|w| w.id()) else {
+        let Some(id) = self.window.as_ref().map(|w| w.id()).or_else(|| {
+            self.windowless_vr_active()
+                .then(winit::window::WindowId::dummy)
+        }) else {
             return;
         };
         let device_id = DeviceId::dummy();

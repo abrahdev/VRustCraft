@@ -233,6 +233,18 @@ impl Game<'_> {
         // `social_view` clamps it to the list.
         let _ = self.social_view();
     }
+    /// The social screen key without text (synthetic VR keys).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(super) fn social_key_code(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Escape => self.close_social(),
+            _ => {
+                let (ctrl, shift) = (self.has_control_down(), self.has_shift_down());
+                self.social.search.key(key, ctrl, shift);
+                self.social.scroll = 0.0;
+            }
+        }
+    }
     /// The search box has the focus from the start (`setInitialFocus`): typing fills it.
     pub(super) fn social_key(&mut self, event: &KeyEvent) {
         if event.state != ElementState::Pressed {

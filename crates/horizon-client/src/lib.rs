@@ -26,3 +26,4 @@ pub mod game;
 pub mod diagnostics;
 pub mod orb_limits;
 pub mod performance;
+pub mod vr;

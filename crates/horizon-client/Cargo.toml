@@ -87,6 +87,9 @@ horizon-system = { path = "../horizon-system" }
 # Opt-in data collection: the game keeps, the launcher sends (docs/telemetry.md). The
 # anonymous "I'm playing" ping is the Horizon layer's (`horizon-heartbeat`, in the official executable).
 horizon-telemetry = { path = "../horizon-telemetry", default-features = false }
+# VR: pure pose/input/config rules and the OpenXR <-> wgpu bridge (crates/horizon-client/src/vr).
+# The bridge is only linked on Android; host builds/tests use `horizon-xr` alone.
+horizon-xr = { path = "../horizon-xr" }
 horizon-bench = { path = "../horizon-bench" }
 crc32fast = "1"
 zip = { version = "9.1.3", default-features = false, features = ["deflate"] }
@@ -112,6 +115,10 @@ rustix = { version = "1", default-features = false, features = ["std", "time", "
 # file manager, the file picker, the clipboard (cpal's version of jni).
 winit = { version = "0.30.13", features = ["android-native-activity"] }
 jni = "0.21.1"
+# OpenXR loader/platform info and action state for the VR-first entry point (vr/).
+openxr = "0.23.0"
+# OpenXR <-> wgpu bridge for the Android VR-first runtime (vr/runtime.rs).
+horizon-xr-gpu = { path = "../horizon-xr-gpu" }
 # The mods, resource packs and shader packs catalog (game/mod_catalog.rs).
 starling-catalog = { path = "../starling-catalog" }
 # Horizon Android's launcher (ha_launcher/): the accounts it lists and signs in, the links it

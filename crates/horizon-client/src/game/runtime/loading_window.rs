@@ -276,6 +276,66 @@ pub(super) fn finish_renderer(
     Ok(())
 }
 
+/// Build the real world renderer for the VR-first runtime without a window: the same assets,
+/// prepared textures and post-build setup as [`RendererParts::build`] + [`finish_renderer`], but
+/// through [`Renderer::new_vr`] and the external `VrGpuInit` from the OpenXR bridge.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(super) fn build_vr_renderer(
+    pack: &PackResources,
+    gui: &UiResources,
+    prepared: Option<horizon_client::gfx::PreparedTextures>,
+    settings: &horizon_client::settings::Settings,
+    shader_pack: shader_packs::PickedPack,
+    filtering: (i32, i32),
+    vr: horizon_client::gfx::VrGpuInit,
+) -> Result<Renderer> {
+    let assets = &pack.render;
+    let prepared = Some(prepared.unwrap_or_else(|| prepare_renderer_textures(pack)));
+    let atlas = &gui.atlas;
+    atlas.font.reset_cache();
+    let atlas_pixels = atlas.pixels();
+    #[cfg(target_os = "android")]
+    crate::diagnostics::checkpoint(
+        "renderer_init",
+        || serde_json::json!({"api": format!("{:?}", settings.horizon.api)}),
+    );
+    let mut renderer = pollster::block_on(Renderer::new_vr(
+        &assets.pixels.get(),
+        assets.sprite_size,
+        assets.sprite_minimum_size,
+        assets.texture_layers,
+        &assets.sprite_mips,
+        &assets.animations,
+        (&atlas_pixels, atlas.width, atlas.height),
+        (&atlas.glint.0, atlas.glint.1, atlas.glint.2),
+        (
+            &atlas.glint_armor.0,
+            atlas.glint_armor.1,
+            atlas.glint_armor.2,
+        ),
+        (&pack.forcefield.2, pack.forcefield.0),
+        gui.panorama.clone(),
+        prepared,
+        settings.horizon.api,
+        settings.horizon.translucent_batching,
+        shader_pack.draws_flat,
+        &settings.horizon,
+        Default::default(),
+        Default::default(),
+        vr,
+    ))?;
+    renderer.save_pipeline_cache();
+    finish_renderer(
+        &mut renderer,
+        pack,
+        gui,
+        filtering,
+        (settings.vsync, settings.horizon.present_mode),
+    )?;
+    Ok(renderer)
+}
+
 /// The loading screen's own renderer, in place of `loading_renderer` wherever there is a window
 /// to draw on: the same atlas and panorama, and none of the world's pipelines.
 pub(super) fn boot_renderer(

@@ -62,15 +62,17 @@ const OLD_BUTTON: &str = "starling.old-button.";
 
 /// The old hooks. Each does nothing in Starling.
 impl Game<'_> {
-    /// A real window key event after handling, including repeats and consumed shortcuts, as the
-    /// window gave it (Horizon's `input_key` names the key now). Modifier bits use the screen
-    /// hooks' GLFW encoding. Not cancellable.
+    /// A real window or synthetic VR key after handling, including repeats and consumed
+    /// shortcuts, as the window gave it (Horizon's `input_key` names the key now). Modifier
+    /// bits use the screen hooks' GLFW encoding. Not cancellable.
     pub(in crate::game) fn native_input_key_old(
         &mut self,
-        event: &winit::event::KeyEvent,
+        key: Option<KeyCode>,
+        pressed: bool,
+        repeat: bool,
         modifiers: u32,
     ) {
-        let _ = (event, modifiers);
+        let _ = (key, pressed, repeat, modifiers);
     }
     /// Once a tick, in every `Game`: the window's (in single player, on LAN
     /// and on servers), and the server's own (`native_window` is false

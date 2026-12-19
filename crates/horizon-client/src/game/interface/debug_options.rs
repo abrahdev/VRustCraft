@@ -460,6 +460,22 @@ impl Game<'_> {
             s.scroll.release();
         }
     }
+    /// A synthetic key on the debug options screen (no text or clipboard shortcuts).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(super) fn debug_options_key_code(&mut self, key: KeyCode) {
+        if key == KeyCode::Escape {
+            self.close_debug_options();
+            return;
+        }
+        let ctrl = self.has_control_down_with_quirk();
+        let shift = self.has_shift_down();
+        let Some(s) = &mut self.debug_options else {
+            return;
+        };
+        if s.search.focused {
+            s.search.key(key, ctrl, shift);
+        }
+    }
     /// A key the debug keys left: Escape closes, the rest edits the search.
     pub(super) fn debug_options_key(&mut self, event: &KeyEvent) {
         if event.state != ElementState::Pressed {

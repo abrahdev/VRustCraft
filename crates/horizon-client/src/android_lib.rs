@@ -23,9 +23,15 @@ pub unsafe extern "C" fn starling_on_create(
     unsafe { horizon_client::android::on_create(activity, saved, saved_size) }
 }
 
-/// android-activity's entry point calls it on the game's thread.
+/// android-activity's entry point calls it on the game's thread. A VR activity (categories
+/// `com.oculus.intent.category.VR` / `org.khronos.openxr.intent.category.IMMERSIVE_HMD`, or
+/// `HORIZON_VR=1`) takes the VR-first OpenXR loop instead of the flat game start.
 #[unsafe(no_mangle)]
 fn android_main(app: AndroidApp) {
+    if horizon_client::vr::requested(&app) {
+        horizon_client::vr::android_main(app, install_platform, start);
+        return;
+    }
     horizon_client::android::main(app, install_platform, start);
 }
 

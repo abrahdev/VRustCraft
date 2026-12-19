@@ -1006,6 +1006,11 @@ impl Game<'_> {
         if self.options.frames.is_some() || self.options.paced_by_split {
             return;
         }
+        // The OpenXR runtime paces VR frames (72/90 Hz); sleeping here would stall the
+        // XR frame callback and make the HUD/game miss its display deadline.
+        if self.windowless_vr_active() {
+            return;
+        }
         let limit = self.framerate_limit();
         match self.settings.horizon.pacing {
             horizon_client::graphics::Pacing::Precise => {

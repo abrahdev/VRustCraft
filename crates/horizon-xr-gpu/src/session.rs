@@ -77,8 +77,9 @@ impl XrRuntime {
     /// select its view configuration.
     ///
     /// Enables `XR_KHR_vulkan_enable2`, `XR_KHR_android_create_instance` on
-    /// Android, and optionally `XR_KHR_vulkan_swapchain_format_list` and
-    /// `XR_FB_display_refresh_rate` when the runtime advertises them.
+    /// Android, and optionally `XR_KHR_vulkan_swapchain_format_list`,
+    /// `XR_FB_display_refresh_rate` and `XR_META_touch_controller_plus` when
+    /// the runtime advertises them.
     ///
     /// # Safety
     ///
@@ -114,6 +115,10 @@ impl XrRuntime {
         enabled_extensions.khr_vulkan_swapchain_format_list =
             available_extensions.khr_vulkan_swapchain_format_list;
         enabled_extensions.fb_display_refresh_rate = available_extensions.fb_display_refresh_rate;
+        // Quest 3's Touch Plus controllers advertise their own interaction profile; enabling the
+        // extension lets the action set suggest it as well as the classic Oculus Touch profile.
+        enabled_extensions.meta_touch_controller_plus =
+            available_extensions.meta_touch_controller_plus;
 
         let instance = entry.create_instance(app_info, &enabled_extensions, &[], platform_info)?;
 

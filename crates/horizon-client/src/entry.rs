@@ -260,8 +260,12 @@ pub fn start<G>(
             let _ = std::io::stdin().read_line(&mut String::new());
         }
         // The activity ends first, and the process without the C library's exit handlers.
+        // The VR activity finishes itself from `vr::android::android_main` once the engine
+        // returns, so it does not sleep/_exit in `onDestroy`.
         #[cfg(target_os = "android")]
-        crate::android::finish_and_exit();
+        if !crate::vr::is_active() {
+            crate::android::finish_and_exit();
+        }
         #[cfg(not(target_os = "android"))]
         std::process::exit(if usage {
             game::exit_code::USAGE

@@ -1,0 +1,1691 @@
+// game-module-cfg: target_os = "android"
+// game-module-visibility: pub(crate)
+//! VR-first runtime inside `game`: winit-less resource loading with the boot/loading screen
+//! drawn in stereo, handoff to the real `Game` + VR `Renderer`, and the OpenXR frame loop
+//! driving `Game::idle` (the same `RedrawRequested` tick/render path as flat play, 20 TPS
+//! pacing included) with one camera-relative `Frame` drawn to both eyes per XR frame.
+//!
+//! Input: head pose drives `Game` yaw/pitch (Starling's pitch sign); the left stick presses
+//! the movement keys, the right stick turns the rig (snap/smooth from `vr.json`), RT
+//! attacks/mines, LT/right grip uses/places, A jumps, B/stick click sneaks, left grip sprints,
+//! Y opens the inventory, X drops and Menu/Back toggles the pause screen. UI is still the
+//! in-frame HUD/screens drawn per eye; the spatial quad-layer UI/laser (T3), full roomscale /
+//! hands interaction (T4) and setup/login are pending.
+//!
+//! Lifecycle: `Destroy`/`FrameOutcome::Exit`/errors leave the loop, save and shut the game
+//! down, drop the `Renderer`/`Game` before `VrPlatformState` (actions + swapchain/session before
+//! wgpu device/adapter/instance and the OpenXR runtime), and return so `android_main` drops its
+//! platform info without calling `finish_and_exit`.
+
+use super::*;
+use crate::vr::camera::{NEAR_PLANE, VrRig, conservative_fov_degrees};
+use crate::vr::input::{
+    KEY_BACK, KEY_FORWARD, KEY_JUMP, KEY_LEFT, KEY_RIGHT, KEY_SNEAK, KEY_SPRINT, MOUSE_ATTACK,
+    MOUSE_USE, RetainedInput, TAP_BACK, TAP_CONFIRM, TAP_DROP, TAP_INVENTORY, TAP_NAV_DOWN,
+    TAP_NAV_LEFT, TAP_NAV_RIGHT, TAP_NAV_UP, TAP_PAUSE, VrControlOutput, VrControlState,
+    VrInputState,
+};
+use crate::vr::runtime::{VrPlatformState, is_swapchain_state};
+use horizon_client::datapack::DataPack;
+use horizon_client::hud::GuiScale;
+use horizon_client::input_mode::InputMode;
+use horizon_xr::VrConfig;
+use horizon_xr::input::VrInputFrame;
+use horizon_xr::math::Pose as XrPose;
+use horizon_xr_gpu::{EyeFrame, EyeTarget, FrameOutcome};
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
+
+/// Key sent for each bit of [`VrControlOutput::keys`], in bit order.
+const KEY_CODES: [KeyCode; 7] = [
+    KeyCode::KeyW,
+    KeyCode::KeyS,
+    KeyCode::KeyA,
+    KeyCode::KeyD,
+    KeyCode::Space,
+    KeyCode::ShiftLeft,
+    KeyCode::ControlLeft,
+];
+const KEY_BITS: [u16; 7] = [
+    KEY_FORWARD,
+    KEY_BACK,
+    KEY_LEFT,
+    KEY_RIGHT,
+    KEY_JUMP,
+    KEY_SNEAK,
+    KEY_SPRINT,
+];
+const UNCONSUMED_FRAME_ERROR: &str = "VR frame was not consumed by the game";
+
+/// The loop's side of [`EventLoopCtl`] for the VR runtime (like `HeadlessLoop`).
+struct VrLoop {
+    exit: Cell<bool>,
+    flow: Cell<ControlFlow>,
+}
+
+impl EventLoopCtl for VrLoop {
+    fn exit(&self) {
+        self.exit.set(true);
+    }
+    fn set_control_flow(&self, flow: ControlFlow) {
+        self.flow.set(flow);
+    }
+}
+
+/// One eye target's owned wgpu handles cloned for the duration of the frame, so
+/// `Game::render_with` can build one `Frame` and draw both eyes from it.
+#[derive(Clone)]
+struct OwnedEyeTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+struct VrFrameSlot {
+    eyes: Vec<EyeFrame>,
+    targets: Vec<OwnedEyeTarget>,
+    rig: VrRig,
+    /// Head (`stage_from_head`) pose used to place the rig at the frame's camera.
+    head_stage: XrPose,
+    /// Conservative symmetric vertical FOV (degrees) covering every eye's asymmetric FOV.
+    culling_fov_degrees: f32,
+    /// Whether `consume_vr_frame` drew this XR frame. An unconsumed frame must be
+    /// aborted with empty layers instead of presenting an unrendered swapchain image.
+    consumed: bool,
+}
+
+#[derive(Default)]
+struct VrFrameBuffers {
+    eyes: Vec<EyeFrame>,
+    targets: Vec<OwnedEyeTarget>,
+}
+
+thread_local! {
+    static VR_FRAME: RefCell<Option<VrFrameSlot>> = const { RefCell::new(None) };
+    static VR_FRAME_BUFFERS: RefCell<VrFrameBuffers> = const {
+        RefCell::new(VrFrameBuffers {
+            eyes: Vec::new(),
+            targets: Vec::new(),
+        })
+    };
+}
+
+/// RAII guard for one XR frame: dropping it (normal return, error or panic) takes the
+/// slot out and releases the cloned swapchain texture/view handles before the frame ends.
+struct VrFrameGuard;
+
+impl Drop for VrFrameGuard {
+    fn drop(&mut self) {
+        clear_vr_frame();
+    }
+}
+
+fn clear_vr_frame() {
+    VR_FRAME.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(mut slot) = guard.take()
+        {
+            // Drop the cloned wgpu handles before recycling the vectors.
+            slot.targets.clear();
+            slot.eyes.clear();
+            VR_FRAME_BUFFERS.with(|pool| {
+                if let Ok(mut pool) = pool.try_borrow_mut() {
+                    if slot.eyes.capacity() > pool.eyes.capacity() {
+                        pool.eyes = slot.eyes;
+                    }
+                    if slot.targets.capacity() > pool.targets.capacity() {
+                        pool.targets = slot.targets;
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Head pose for the rig: eye 0's orientation at the midpoint of the views' positions so
+/// stereo eye offsets stay symmetric around the game camera.
+fn head_pose_from_eyes(eyes: &[EyeFrame]) -> XrPose {
+    let Some(first) = eyes.first() else {
+        return XrPose::IDENTITY;
+    };
+    let mut sum = first.pose.position;
+    for eye in &eyes[1..] {
+        sum += eye.pose.position;
+    }
+    let position = sum / eyes.len().max(1) as f32;
+    XrPose::new(position, first.pose.orientation)
+}
+
+/// Conservative culling FOV covering every XR eye's asymmetric extents on the eye image's
+/// aspect ratio. The per-eye draws keep their exact asymmetric projections; this is only for
+/// culling/particle setup in `Game::render_with`, which happens before `consume_vr_frame`.
+fn culling_fov_from_eyes(eyes: &[EyeFrame], targets: &[EyeTarget<'_>]) -> f32 {
+    let aspect = targets.first().map_or(1.0, |target| {
+        let width = target.texture.width() as f32;
+        let height = target.texture.height().max(1) as f32;
+        if width > 0.0 && height > 0.0 {
+            width / height
+        } else {
+            1.0
+        }
+    });
+    let mut half_tangent_h = 0.0f32;
+    let mut half_tangent_v = 0.0f32;
+    for eye in eyes {
+        for angle in [eye.fov.angle_left, eye.fov.angle_right] {
+            if angle.is_finite() {
+                half_tangent_h = half_tangent_h.max(angle.tan().abs());
+            }
+        }
+        for angle in [eye.fov.angle_up, eye.fov.angle_down] {
+            if angle.is_finite() {
+                half_tangent_v = half_tangent_v.max(angle.tan().abs());
+            }
+        }
+    }
+    conservative_fov_degrees(half_tangent_h.max(1.0), half_tangent_v.max(1.0), aspect)
+}
+
+fn begin_vr_frame(
+    eyes: &[EyeFrame],
+    targets: &[EyeTarget<'_>],
+    rig: VrRig,
+    head_stage: XrPose,
+) -> VrFrameGuard {
+    let culling_fov_degrees = culling_fov_from_eyes(eyes, targets);
+    let (mut eye_buffer, mut target_buffer) = VR_FRAME_BUFFERS.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        (
+            std::mem::take(&mut pool.eyes),
+            std::mem::take(&mut pool.targets),
+        )
+    });
+    eye_buffer.clear();
+    eye_buffer.extend_from_slice(eyes);
+    target_buffer.clear();
+    for target in targets {
+        target_buffer.push(OwnedEyeTarget {
+            texture: target.texture.clone(),
+            view: target.view.clone(),
+        });
+    }
+    VR_FRAME.with(|cell| {
+        *cell.borrow_mut() = Some(VrFrameSlot {
+            eyes: eye_buffer,
+            targets: target_buffer,
+            rig,
+            head_stage,
+            culling_fov_degrees,
+            consumed: false,
+        });
+    });
+    VrFrameGuard
+}
+
+/// Take the frame's final rig and whether the game consumed/drew it, then clean the slot.
+fn finish_vr_frame(guard: VrFrameGuard) -> Option<(VrRig, bool)> {
+    let result = VR_FRAME.with(|cell| cell.borrow().as_ref().map(|slot| (slot.rig, slot.consumed)));
+    drop(guard);
+    result
+}
+
+/// Whether the current thread is inside a windowless VR frame (`Game::render_with`).
+pub(super) fn frame_active() -> bool {
+    VR_FRAME.with(|cell| cell.borrow().is_some())
+}
+
+/// Conservative culling FOV for the active VR frame, if any.
+pub(super) fn frame_culling_fov_degrees(_aspect: f32) -> Option<f32> {
+    VR_FRAME.with(|cell| cell.borrow().as_ref().map(|slot| slot.culling_fov_degrees))
+}
+
+/// Consume the current XR frame once from `Game::render_with`: build no frame here, just draw
+/// the real `Frame` into each eye with its OpenXR view (precision-aware camera-relative
+/// `view = eye_from_stage * T(W^-1(frame.camera)) * R_world^-1`).
+pub(super) fn consume_vr_frame(renderer: &mut Renderer, frame: &Frame<'_>) -> Option<Result<bool>> {
+    VR_FRAME.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let slot = guard.as_mut()?;
+        if slot.consumed {
+            return Some(Ok(true));
+        }
+        let mut rig = slot.rig;
+        rig.place_head_at(slot.head_stage, frame.camera);
+        let mut result: Result<bool> = Ok(true);
+        for (eye, target) in slot.eyes.iter().zip(slot.targets.iter()) {
+            let eye_view =
+                rig.eye_view(eye.pose, eye.fov, NEAR_PLANE, frame.depth_far, frame.camera);
+            let view = crate::gfx::View {
+                view: eye_view.view,
+                projection: eye_view.projection,
+                aspect: eye_view.aspect,
+                tan_half_fov: eye_view.tan_half_fov,
+            };
+            match renderer.render_eye_to_view(frame, &target.texture, &target.view, view) {
+                Ok(true) => {}
+                Ok(false) => result = Ok(false),
+                Err(error) => {
+                    result = Err(format!("render_eye_to_view (eye {}): {error}", eye.index).into());
+                    break;
+                }
+            }
+        }
+        rig.update_head(slot.head_stage);
+        slot.rig = rig;
+        // Only a fully drawn frame is presentable; a partial/refused draw leaves the frame
+        // unconsumed so the XR driver aborts the swapchain image instead of showing it.
+        slot.consumed = matches!(result, Ok(true));
+        Some(result)
+    })
+}
+
+fn clear_hud_batch(batch: &mut HudBatch) {
+    batch.pictures.clear();
+    batch.vertices.clear();
+    batch.patches.clear();
+    batch.blends.clear();
+    batch.end_portal = Default::default();
+    batch.glint_alpha = 0.75;
+    batch.glint_colour = 0;
+    batch.game_time = 0.0;
+    batch.blur_at = 0;
+    batch.inline_profiles.clear();
+}
+
+enum BootStep {
+    Continue,
+    Exit,
+}
+
+/// One boot/loading stereo frame: draws the wordmark, logs, progress and any failure message
+/// with `draw_boot` on `HudAtlas::boot`, one `HudBatch` and one `loading_frame` rendered into
+/// both eye targets with `render_eye_to_view`.
+#[allow(clippy::too_many_arguments)]
+fn boot_frame(
+    platform: &mut VrPlatformState,
+    renderer: &mut Renderer,
+    atlas: &HudAtlas,
+    rig: &mut VrRig,
+    batch_slot: &mut Option<((u32, u32), HudBatch)>,
+    logs: &mut Vec<String>,
+    logs_at: &mut Instant,
+    status: &str,
+    failure: Option<&str>,
+) -> Result<BootStep> {
+    let outcome = {
+        let VrPlatformState { frame_driver, .. } = platform;
+        frame_driver.run_frame_multi(
+            |_session: &openxr::Session<openxr::Vulkan>,
+             _time: openxr::Time|
+             -> std::result::Result<(), horizon_xr_gpu::XrGpuError> { Ok(()) },
+            |eyes: &[EyeFrame], targets: &[EyeTarget<'_>]| -> std::result::Result<(), String> {
+                let (Some(first_eye), Some(first_target)) = (eyes.first(), targets.first()) else {
+                    return Err("no XR views".into());
+                };
+                let size = (first_target.texture.width(), first_target.texture.height());
+                if size.0 == 0 || size.1 == 0 {
+                    return Err(format!("eye target is empty ({}x{})", size.0, size.1));
+                }
+                if !matches!(batch_slot, Some((cached, _)) if *cached == size) {
+                    *batch_slot = Some((
+                        size,
+                        HudBatch::new(
+                            [size.0, size.1],
+                            GuiScale {
+                                requested: 0,
+                                unicode: false,
+                            },
+                        ),
+                    ));
+                }
+                let batch = &mut batch_slot.as_mut().expect("batch").1;
+                clear_hud_batch(batch);
+                if logs_at.elapsed() >= Duration::from_millis(200) {
+                    *logs_at = Instant::now();
+                    *logs = crate::logging::recent_lines();
+                }
+                let line_count = logs.len() + 1 + failure.map_or(0, |f| f.lines().count() + 1);
+                let mut display = Vec::with_capacity(line_count);
+                display.extend(logs.iter().cloned());
+                if failure.is_none() && !status.is_empty() {
+                    display.push(status.to_owned());
+                }
+                if let Some(failure) = failure {
+                    display.push("Starling VR could not start:".to_owned());
+                    for line in failure.lines() {
+                        display.push(line.to_owned());
+                    }
+                }
+                crate::ui_theme::draw_boot(atlas, batch, &display);
+                let mut frame = super::loading_window::loading_frame(batch);
+                let head = head_pose_from_eyes(eyes);
+                let camera = glam::DVec3::new(0.5, 100.0, 0.5);
+                rig.place_head_at(head, camera);
+                rig.update_head(head);
+                frame.camera = camera;
+                frame.eye = camera;
+                frame.yaw = rig.starling_yaw_degrees();
+                frame.pitch = rig.starling_pitch_degrees();
+                frame.eye_rotation = [frame.yaw, frame.pitch];
+                frame.fov_degrees = first_eye.fov.vertical().to_degrees();
+                for (eye, target) in eyes.iter().zip(targets.iter()) {
+                    let eye_view =
+                        rig.eye_view(eye.pose, eye.fov, NEAR_PLANE, frame.depth_far, camera);
+                    let view = crate::gfx::View {
+                        view: eye_view.view,
+                        projection: eye_view.projection,
+                        aspect: eye_view.aspect,
+                        tan_half_fov: eye_view.tan_half_fov,
+                    };
+                    let drawn = renderer
+                        .render_eye_to_view(&frame, target.texture, target.view, view)
+                        .map_err(|error| format!("render_eye_to_view: {error}"))?;
+                    if !drawn {
+                        return Err("render_eye_to_view did not draw the eye frame".into());
+                    }
+                }
+                Ok(())
+            },
+        )
+    };
+    match outcome {
+        Ok(FrameOutcome::Rendered) => Ok(BootStep::Continue),
+        Ok(FrameOutcome::Skipped) => {
+            rig.reset_turn_latch();
+            std::thread::sleep(Duration::from_millis(2));
+            Ok(BootStep::Continue)
+        }
+        Ok(FrameOutcome::Exit) => Ok(BootStep::Exit),
+        Err(error) if is_swapchain_state(&error) => {
+            log::warn!("VR: swapchain error while loading: {error}; recreating");
+            platform.recreate_swapchain()?;
+            Ok(BootStep::Continue)
+        }
+        Err(error) => Err(format!("XR frame: {error}").into()),
+    }
+}
+
+/// Keep showing the boot screen with a clear message until Destroy or `FrameOutcome::Exit`.
+fn run_error_screen(
+    platform: &mut VrPlatformState,
+    renderer: &mut Renderer,
+    atlas: &HudAtlas,
+    config: &VrConfig,
+    failure: &str,
+) -> Result<()> {
+    let mut rig = VrRig::from_config(config);
+    let mut batch_slot = None;
+    let mut logs = crate::logging::recent_lines();
+    let mut logs_at = Instant::now() - Duration::from_secs(1);
+    let mut background_paused = crate::android::activity_state().paused;
+    loop {
+        let events = crate::android::take_activity_events();
+        if events.destroyed {
+            break;
+        }
+        if events.paused || events.stopped {
+            background_paused = true;
+        }
+        if events.resumed {
+            background_paused = false;
+        }
+        if background_paused {
+            // Do not draw or present while the activity is paused/stopped; keep draining the
+            // lifecycle queue and OpenXR session events until Resume/Exit/Destroy.
+            let session_exit = platform
+                .frame_driver
+                .poll_session_events()
+                .map_err(|error| format!("XR session events: {error}"))?;
+            if matches!(session_exit, Some(FrameOutcome::Exit)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        match boot_frame(
+            platform,
+            renderer,
+            atlas,
+            &mut rig,
+            &mut batch_slot,
+            &mut logs,
+            &mut logs_at,
+            "",
+            Some(failure),
+        )? {
+            BootStep::Continue => {}
+            BootStep::Exit => break,
+        }
+    }
+    Ok(())
+}
+
+enum LoadEnd {
+    Exit,
+    Ready(Box<(Loaded, UiResources)>),
+}
+
+/// How the VR-first start ended: completed (normal or error), stopped because the activity was
+/// destroyed during initialisation, or OpenXR could not start (the flat display path runs).
+pub(super) enum VrOutcome {
+    Completed(Result<()>),
+    FlatFallback(String),
+    Stopped,
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
+/// Join a finished loader worker and recover a panic message instead of leaking it.
+fn join_loader(handle: &mut Option<std::thread::JoinHandle<()>>) -> Option<String> {
+    handle
+        .take()
+        .and_then(|worker| worker.join().err().map(panic_message))
+}
+
+/// Join a worker that already finished (recovering its panic); otherwise detach it and log.
+/// Used on destroy/error paths where an in-flight load cannot be cancelled safely.
+fn join_if_finished<T: Send + 'static>(
+    handle: &mut Option<std::thread::JoinHandle<T>>,
+    name: &str,
+) -> Option<T> {
+    let worker = handle.take()?;
+    if !worker.is_finished() {
+        log::warn!("VR: {name} still running at exit; detaching");
+        return None;
+    }
+    match worker.join() {
+        Ok(value) => Some(value),
+        Err(panic) => {
+            log::warn!("VR: {name} panicked: {}", panic_message(panic));
+            None
+        }
+    }
+}
+
+/// Entry from `game::run_with` when the VR activity is active: load the resources in the
+/// background while drawing the boot/loading screen in stereo, then build the real renderer
+/// and `Game` and run the OpenXR frame loop.
+pub(super) fn run_vr(
+    options: Options,
+    settings: Settings,
+    vanilla_root: PathBuf,
+    started: Instant,
+    config: VrConfig,
+) -> Result<VrOutcome> {
+    let outcome = crate::vr::with_platform_info(|platform_info| {
+        run_vr_inner(
+            platform_info,
+            options,
+            settings,
+            vanilla_root,
+            started,
+            config,
+        )
+    })
+    .unwrap_or_else(|| Err("VR: OpenXR platform info is not installed".into()));
+    match outcome {
+        // Keep the narrator running for the flat fallback path.
+        Ok(VrOutcome::FlatFallback(error)) => Ok(VrOutcome::FlatFallback(error)),
+        other => {
+            super::narrator::stop();
+            other
+        }
+    }
+}
+
+fn run_vr_inner(
+    platform_info: &openxr::AndroidPlatformInfo,
+    options: Options,
+    settings: Settings,
+    vanilla_root: PathBuf,
+    started: Instant,
+    config: VrConfig,
+) -> Result<VrOutcome> {
+    let mut platform = match VrPlatformState::open(platform_info, &config, &mut || {
+        // Do not poll the Android looper here: if OpenXR fails and the flat winit path runs,
+        // its EventLoop still needs the queued lifecycle events intact. The Java check is
+        // non-consuming, and a Destroy that arrives after a successful open is drained by the
+        // loading loop.
+        crate::android::activity_is_finishing()
+    }) {
+        Ok(Some(platform)) => platform,
+        Ok(None) => return Ok(VrOutcome::Stopped),
+        Err(error) => {
+            log::error!("VR: OpenXR could not start: {error}");
+            return Ok(VrOutcome::FlatFallback(error));
+        }
+    };
+    let (width, height) = platform.eye_size();
+    log::info!(
+        "VR: platform ready: eye {width}x{height}, format {:?}, config {:?}",
+        platform.format(),
+        config.display_mode
+    );
+
+    // Read the sound events on a worker from the start, as the flat loading screen does, and
+    // open the device with the pre-read registry instead of blocking the handoff on
+    // `Audio::with_device`'s own `SoundRegistry::load`.
+    let mut sound_registry = if options.execution_role.is_client() {
+        let root = vanilla_root.clone();
+        match std::thread::Builder::new()
+            .name("vr-sound-registry".into())
+            .spawn(move || {
+                // Starling: a phone's setup before 0.1.6 left the sounds out.
+                horizon_client::preparer::complete_sounds(&root);
+                horizon_client::sound_events::SoundRegistry::load(
+                    &horizon_assets::resource_source::ResourceSource::directory(root),
+                )
+            }) {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                log::warn!("VR: could not start the sound registry worker: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let boot_atlas = HudAtlas::boot();
+    let mut boot_renderer = Some(match platform.build_boot_renderer(&boot_atlas) {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            let _ = join_if_finished(&mut sound_registry, "sound registry worker");
+            return Err(error.into());
+        }
+    });
+    let mut rig = VrRig::from_config(&config);
+    let mut batch_slot = None;
+    let mut logs = Vec::new();
+    let mut logs_at = Instant::now() - Duration::from_secs(1);
+
+    let progress = Progress::new();
+    let mut handle: Option<std::thread::JoinHandle<()>> = None;
+    let mut receiver = None;
+    let mut failure: Option<String> = None;
+    match super::startup_menu::spawn_loader(&options, &settings, &vanilla_root, started, &progress)
+    {
+        Ok((rx, worker)) => {
+            receiver = Some(rx);
+            handle = Some(worker);
+        }
+        Err(error) => {
+            let message = error.to_string();
+            log::error!("VR: could not start the resource loader: {message}");
+            failure = Some(message);
+        }
+    }
+    let mut gui: Option<UiResources> = None;
+    let mut ui_root: Option<PathBuf> = None;
+    let mut background_paused = crate::android::activity_state().paused;
+
+    let end = 'loading: loop {
+        let events = crate::android::take_activity_events();
+        if events.destroyed {
+            break LoadEnd::Exit;
+        }
+        if events.paused || events.stopped {
+            background_paused = true;
+            log::info!("VR: activity paused while loading resources");
+        }
+        if events.resumed {
+            background_paused = false;
+            log::info!("VR: activity resumed while loading resources");
+        }
+        if background_paused {
+            // Keep the activity lifecycle queue and OpenXR session events drained without
+            // drawing/presenting the boot frame while paused/stopped; the current paused state
+            // is applied to the Game at handoff.
+            let session_exit = match platform.frame_driver.poll_session_events() {
+                Ok(outcome) => matches!(outcome, Some(FrameOutcome::Exit)),
+                Err(error) => {
+                    let _ = join_if_finished(&mut handle, "resource loader");
+                    let _ = join_if_finished(&mut sound_registry, "sound registry worker");
+                    return Err(format!("XR session events: {error}").into());
+                }
+            };
+            if session_exit {
+                break LoadEnd::Exit;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        if let Some(rx) = receiver.as_ref() {
+            loop {
+                match rx.try_recv() {
+                    Ok(LoaderMsg::Ui(ui, root)) => {
+                        gui = Some(ui);
+                        ui_root = Some(root);
+                    }
+                    Ok(LoaderMsg::Done(result)) => {
+                        match result {
+                            Ok(mut loaded) => {
+                                let gui = gui.take().or_else(|| loaded.gui.take());
+                                match gui {
+                                    Some(gui) => {
+                                        if let Some(panic) = join_loader(&mut handle) {
+                                            log::warn!(
+                                                "VR: resource loader panicked after publishing resources: {panic}"
+                                            );
+                                        }
+                                        break 'loading LoadEnd::Ready(Box::new((loaded, gui)));
+                                    }
+                                    None => {
+                                        let _ = join_loader(&mut handle);
+                                        failure = Some(
+                                            "the resource loader did not publish the menu bundle"
+                                                .into(),
+                                        );
+                                        log::error!("VR: {}", failure.as_deref().unwrap_or(""));
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                if let Some(panic) = join_loader(&mut handle) {
+                                    log::error!("VR: resource loader panicked: {panic}");
+                                }
+                                log::error!("VR: resource loading failed: {error}");
+                                failure = Some(error);
+                            }
+                        }
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        if failure.is_none() {
+                            let panic = join_loader(&mut handle);
+                            let message = match panic {
+                                Some(panic) => format!("the resource loader panicked: {panic}"),
+                                None => "the resource loader stopped unexpectedly".into(),
+                            };
+                            log::error!("VR: {message}");
+                            failure = Some(message);
+                        } else {
+                            let _ = join_loader(&mut handle);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        let status = format!(
+            "{} ({:.0}%)",
+            progress.line(),
+            progress.fraction().clamp(0.0, 1.0) * 100.0
+        );
+        let step = match boot_frame(
+            &mut platform,
+            boot_renderer.as_mut().expect("boot renderer"),
+            &boot_atlas,
+            &mut rig,
+            &mut batch_slot,
+            &mut logs,
+            &mut logs_at,
+            &status,
+            failure.as_deref(),
+        ) {
+            Ok(step) => step,
+            Err(error) => {
+                let _ = join_if_finished(&mut handle, "resource loader");
+                let _ = join_if_finished(&mut sound_registry, "sound registry worker");
+                return Err(error);
+            }
+        };
+        match step {
+            BootStep::Continue => {}
+            BootStep::Exit => break LoadEnd::Exit,
+        }
+    };
+
+    let (mut loaded, gui) = match end {
+        LoadEnd::Exit => {
+            log::info!("VR: destroyed while loading resources");
+            // Workers that already finished are joined (recovering panics); an in-flight load
+            // cannot be cancelled safely and is detached for the activity teardown.
+            let _ = join_if_finished(&mut handle, "resource loader");
+            let _ = join_if_finished(&mut sound_registry, "sound registry worker");
+            return Ok(VrOutcome::Stopped);
+        }
+        LoadEnd::Ready(pair) => *pair,
+    };
+
+    // A missing/broken resource load above stayed on the error screen until Destroy/Exit;
+    // here the resources are in: build the real renderer on the OpenXR device.
+    let prepared_loaded = loaded.renderer_cpu.take();
+    let shader_pack = shader_packs::picked_pack_shape(&settings);
+    let filtering = (
+        settings.file.int("textureFiltering"),
+        settings.file.int("maxAnisotropyBit"),
+    );
+    let renderer = match super::loading_window::build_vr_renderer(
+        &loaded.pack,
+        &gui,
+        prepared_loaded,
+        &settings,
+        shader_pack,
+        filtering,
+        platform.vr_gpu_init(),
+    ) {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            let message = format!("world renderer: {error}");
+            log::error!("VR: {message}");
+            let renderer = boot_renderer.as_mut().expect("boot renderer");
+            let error_result =
+                run_error_screen(&mut platform, renderer, &boot_atlas, &config, &message);
+            let _ = join_if_finished(&mut sound_registry, "sound registry worker");
+            error_result?;
+            return Ok(VrOutcome::Completed(Ok(())));
+        }
+    };
+    drop(boot_renderer);
+
+    let mut menu =
+        match super::startup_menu::StartupMenu::new(&options, loaded.pack_error.as_deref()) {
+            Ok(menu) => menu,
+            Err(error) => {
+                let message = format!("startup menu: {error}");
+                log::error!("VR: {message}");
+                let mut renderer = renderer;
+                // This renderer was built with the loaded menu atlas, not `boot_atlas`.
+                let error_result =
+                    run_error_screen(&mut platform, &mut renderer, &gui.atlas, &config, &message);
+                let _ = join_if_finished(&mut sound_registry, "sound registry worker");
+                error_result?;
+                return Ok(VrOutcome::Completed(Ok(())));
+            }
+        };
+    let additional: Arc<[Arc<DataPack>]> = pack_finders::data_packs(&options.mods).into();
+    let root = ui_root.unwrap_or_else(|| loaded.root.clone());
+    menu.set_root(
+        root,
+        gui.source.clone(),
+        &settings,
+        additional,
+        &gui.splashes,
+    );
+    // The menu read its language from the prepared root alone (`set_root`): read it again
+    // with the loaded pack's layers, in the language picked in the menu.
+    horizon_client::lang::set(horizon_client::lang::Language::load(
+        &[&loaded.pack.source],
+        &horizon_client::lang::code(),
+    ));
+    crate::ui_theme::reset_atlas();
+
+    let audio = if options.execution_role.is_client() {
+        let registry = match sound_registry.take() {
+            Some(worker) => worker.join().unwrap_or_else(|panic| {
+                log::warn!(
+                    "VR: sound registry worker panicked: {}",
+                    panic_message(panic)
+                );
+                horizon_client::sound_events::SoundRegistry::load(&loaded.pack.source)
+            }),
+            None => horizon_client::sound_events::SoundRegistry::load(&loaded.pack.source),
+        };
+        let mut audio = Audio::with_registry(&loaded.pack.source, registry);
+        audio.master = settings.master_volume;
+        // As Game::apply_ui_settings: the master volume is the engine's own.
+        let mut volumes = settings.volumes;
+        volumes[0] = 1.0;
+        horizon_client::settings::set_source_volumes(volumes);
+        audio.sync_volumes();
+        audio
+    } else {
+        Audio::silent(&loaded.pack.source)
+    };
+
+    let Loaded {
+        game_cpu,
+        entity_models,
+        renderer_cpu: _,
+        root: loaded_root,
+        pack_error,
+        resources,
+        rest_loader,
+        client_applies,
+        pack,
+        gui: _,
+    } = loaded;
+    let mut options = options;
+    options.resources = loaded_root;
+    // StartupMenu owns the world/server choice handed over below, as on the flat loading path.
+    options.world = None;
+    options.server = None;
+    let resources: &'static Arc<Resources> = Box::leak(Box::new(resources));
+    let handoff = Instant::now();
+    let Some(mut game) = start_game(
+        resources,
+        pack,
+        gui,
+        options,
+        pack_error,
+        audio,
+        vanilla_root.clone(),
+        started,
+        rest_loader,
+        Some(settings),
+        game_cpu,
+        client_applies,
+        entity_models,
+    )?
+    else {
+        return Ok(VrOutcome::Completed(Ok(())));
+    };
+    game.renderer = Some(renderer);
+    game.window = None;
+    game.windowless_vr = true;
+    game.world_renderer_ready = true;
+    game.fullscreen = horizon_client::window::FullscreenState::new(false);
+    game.panorama_rotation = Default::default();
+    menu.handoff(&mut game);
+    game.input_used(InputMode::KeyboardMouse);
+    game.apply_settings();
+    game.previous = Instant::now();
+    game.settings.file.set(
+        "startedCleanly",
+        horizon_client::options_file::V::Bool(true),
+    );
+    game.settings.save(&Game::options_path());
+    horizon_client::preparer::drop_downloads(&vanilla_root);
+    log::info!(
+        "VR: startup handoff {} ms, title/screen ready",
+        handoff.elapsed().as_millis()
+    );
+    let result = run_game_loop(&mut platform, &mut game, config);
+    clear_vr_frame();
+    drop(game);
+    drop(platform);
+    Ok(VrOutcome::Completed(result))
+}
+
+fn is_unconsumed_frame_error(error: &horizon_xr_gpu::XrGpuError) -> bool {
+    matches!(error, horizon_xr_gpu::XrGpuError::EyeDraw(message) if message == UNCONSUMED_FRAME_ERROR)
+}
+
+fn run_game_loop(
+    platform: &mut VrPlatformState,
+    game: &mut Game<'static>,
+    config: VrConfig,
+) -> Result<()> {
+    let ctl = VrLoop {
+        exit: Cell::new(false),
+        flow: Cell::new(ControlFlow::Poll),
+    };
+    let mut rig = VrRig::from_config(&config);
+    let mut input_state = VrInputState::new();
+    let mut game_input = VrGameInput::new();
+    // The hook records a freshly sampled frame in `retained`; the draw takes it or falls back
+    // to the last valid frame when input sync failed. Every reset/release clears it too, so a
+    // failed first sample after resume/focus recovery cannot replay stale buttons into the
+    // freshly reset input edges.
+    let retained_input = RefCell::new(RetainedInput::new());
+    let mut was_focused = false;
+    // Apply the current lifecycle state at handoff: a Pause/Stop that arrived while resources
+    // were loading must not be lost (the loading loop keeps `ActivityLifecycle.paused`).
+    let initial_state = crate::android::activity_state();
+    let mut background_paused = initial_state.paused && !initial_state.destroyed;
+    if background_paused {
+        game.vr_pause_for_background();
+    }
+    let mut last_frame = Instant::now();
+    let mut frames = 0u64;
+    let mut fps_at = Instant::now();
+    let mut fps_frames = 0u32;
+    let mut game_error: Option<String> = None;
+
+    loop {
+        let events = crate::android::take_activity_events();
+        if events.destroyed || ctl.exit.get() {
+            break;
+        }
+        if events.paused || events.stopped {
+            if !background_paused {
+                background_paused = true;
+                reset_vr_input(
+                    &mut input_state,
+                    &mut rig,
+                    &mut game_input,
+                    game,
+                    &ctl,
+                    &retained_input,
+                );
+                game.vr_pause_for_background();
+            }
+        }
+        if events.resumed && background_paused {
+            background_paused = false;
+            reset_vr_input(
+                &mut input_state,
+                &mut rig,
+                &mut game_input,
+                game,
+                &ctl,
+                &retained_input,
+            );
+            game.vr_resume_from_background();
+            last_frame = Instant::now();
+        }
+        if background_paused {
+            // Paused/stopped: only poll OpenXR session events (never block in `xrWaitFrame` or
+            // acquire/present swapchain images), sleep briefly and check Android lifecycle
+            // events again so Resume/Destroy are always observed.
+            match platform.frame_driver.poll_session_events() {
+                Ok(Some(FrameOutcome::Exit)) => break,
+                Ok(_) => {}
+                Err(error) => {
+                    log::error!("VR: XR session events failed while paused: {error}");
+                    game_error = Some(format!("XR frame: {error}"));
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let _requested_flow = ctl.flow.get();
+        if let Some(error) = game.error.take() {
+            game_error = Some(error.to_string());
+            break;
+        }
+        let result = {
+            let VrPlatformState {
+                actions,
+                frame_driver,
+                ..
+            } = platform;
+            let hook = |session: &openxr::Session<openxr::Vulkan>,
+                        _predicted: openxr::Time|
+             -> std::result::Result<(), horizon_xr_gpu::XrGpuError> {
+                let sampled = match actions.as_mut() {
+                    Some(actions) => actions.sync_and_read(session),
+                    None => Ok(VrInputFrame::default()),
+                };
+                let mut retained = retained_input.borrow_mut();
+                retained.begin_sample();
+                match sampled {
+                    Ok(frame) => retained.sample_ok(frame),
+                    Err(error) => {
+                        log::warn!("VR: XR input sync failed: {error}; keeping last frame");
+                    }
+                }
+                Ok(())
+            };
+            let draw = |eyes: &[EyeFrame],
+                        targets: &[EyeTarget<'_>]|
+             -> std::result::Result<(), String> {
+                let first = eyes.first().ok_or("no XR views")?;
+                let focused = first.focused;
+                let now = Instant::now();
+                let dt = now.duration_since(last_frame).as_secs_f32().clamp(0.0, 0.1);
+                last_frame = now;
+                if focused != was_focused {
+                    if !focused {
+                        reset_vr_input(
+                            &mut input_state,
+                            &mut rig,
+                            &mut game_input,
+                            game,
+                            &ctl,
+                            &retained_input,
+                        );
+                    }
+                    was_focused = focused;
+                }
+                // Take this frame's valid sample; on sync failure reuse the last valid frame
+                // instead of the default (which would release held controls and make flanks).
+                let frame_input = retained_input.borrow_mut().take();
+                let head = head_pose_from_eyes(eyes);
+                rig.update_head(head);
+                if focused {
+                    rig.apply_input(&frame_input, &config, dt);
+                    rig.update_head(head);
+                } else {
+                    rig.reset_turn_latch();
+                }
+                // VISIBLE frames still sample input and update the head camera, but gameplay
+                // actions stay frozen (`eye.focused == false`).
+                input_state.update(&config.input, frame_input);
+                game.set_vr_look(rig.starling_yaw_degrees(), rig.starling_pitch_degrees());
+                if focused {
+                    game_input.apply(game, &ctl, &input_state, &config);
+                } else {
+                    game_input.release_all(game, &ctl);
+                }
+                let frame_guard = begin_vr_frame(eyes, targets, rig, head);
+                game.idle(&ctl);
+                let finished = finish_vr_frame(frame_guard);
+                let Some((updated_rig, consumed)) = finished else {
+                    return Err(UNCONSUMED_FRAME_ERROR.to_string());
+                };
+                rig = updated_rig;
+                if let Some(error) = game.error.take() {
+                    return Err(error.to_string());
+                }
+                if !consumed {
+                    // The idle step returned before rendering (a save/exit transition): abort the
+                    // waited image with empty layers instead of presenting an unrendered frame.
+                    return Err(UNCONSUMED_FRAME_ERROR.to_string());
+                }
+                frames += 1;
+                fps_frames += 1;
+                let elapsed = fps_at.elapsed().as_secs_f32();
+                if elapsed >= 5.0 {
+                    log::info!(
+                        "VR: {} frames, {:.1} fps, rig yaw {:.1}deg, game yaw/pitch {:.1}/{:.1}deg",
+                        frames,
+                        fps_frames as f32 / elapsed.max(0.001),
+                        rig.rig_yaw.to_degrees(),
+                        rig.game_yaw.to_degrees(),
+                        rig.game_pitch.to_degrees()
+                    );
+                    fps_at = Instant::now();
+                    fps_frames = 0;
+                }
+                Ok(())
+            };
+            frame_driver.run_frame_multi(hook, draw)
+        };
+        match result {
+            Ok(FrameOutcome::Rendered) => {}
+            Ok(FrameOutcome::Skipped) => {
+                // Not RUNNING/focused/should_render: re-arm latches, release held input and
+                // avoid a busy spin.
+                reset_vr_input(
+                    &mut input_state,
+                    &mut rig,
+                    &mut game_input,
+                    game,
+                    &ctl,
+                    &retained_input,
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(FrameOutcome::Exit) => break,
+            Err(error) if is_unconsumed_frame_error(&error) => {
+                reset_vr_input(
+                    &mut input_state,
+                    &mut rig,
+                    &mut game_input,
+                    game,
+                    &ctl,
+                    &retained_input,
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) if is_swapchain_state(&error) => {
+                log::warn!("VR: swapchain error: {error}; recreating");
+                reset_vr_input(
+                    &mut input_state,
+                    &mut rig,
+                    &mut game_input,
+                    game,
+                    &ctl,
+                    &retained_input,
+                );
+                if let Err(error) = platform.recreate_swapchain() {
+                    game_error = Some(error);
+                    break;
+                }
+            }
+            Err(error) => {
+                log::error!("VR: XR frame failed: {error}");
+                game_error = Some(format!("XR frame: {error}"));
+                break;
+            }
+        }
+    }
+    game_input.release_all(game, &ctl);
+    retained_input.borrow_mut().reset();
+    clear_vr_frame();
+    game.shut_down();
+    log::info!("VR: game loop ended after {frames} rendered frame(s)");
+    if let Some(error) = game_error {
+        game.error = Some(error.into());
+    }
+    super::narrator::stop();
+    let result = write_report(game).and_then(|()| game.error.take().map_or(Ok(()), Err));
+    if game.options.is_client_start() {
+        game.native_client_stopped();
+        game.native_game_shutting_down();
+    }
+    result
+}
+
+/// Re-arm held input, latches and retained samples after pause/resume/focus loss/skipped or
+/// aborted frames.
+fn reset_vr_input(
+    input_state: &mut VrInputState,
+    rig: &mut VrRig,
+    game_input: &mut VrGameInput,
+    game: &mut Game<'_>,
+    event_loop: &dyn EventLoopCtl,
+    retained_input: &RefCell<RetainedInput>,
+) {
+    input_state.reset();
+    rig.reset_turn_latch();
+    game_input.release_all(game, event_loop);
+    retained_input.borrow_mut().reset();
+}
+
+/// VR controller -> existing game input pipeline adapter. The pure [`VrControlState`] maps
+/// one sampled frame to desired controls; this adapter emits only transitions through the
+/// real key/mouse input paths (`Game::vr_synthetic_key_input` and synthetic mouse events with
+/// `InputOrigin::Agent`) and releases everything on focus loss/skipped frames/teardown.
+struct VrGameInput {
+    state: VrControlState,
+    output: VrControlOutput,
+}
+
+impl VrGameInput {
+    fn new() -> Self {
+        Self {
+            state: VrControlState::new(),
+            output: VrControlOutput::default(),
+        }
+    }
+
+    fn set_key(
+        &self,
+        game: &mut Game<'_>,
+        event_loop: &dyn EventLoopCtl,
+        index: usize,
+        down: bool,
+    ) {
+        game.vr_synthetic_key_input(
+            event_loop,
+            input_trace::InputOrigin::Agent,
+            KEY_CODES[index],
+            down,
+        );
+    }
+
+    fn set_mouse(
+        &self,
+        game: &mut Game<'_>,
+        event_loop: &dyn EventLoopCtl,
+        index: usize,
+        down: bool,
+    ) {
+        let button = if index == 0 {
+            MouseButton::Left
+        } else {
+            MouseButton::Right
+        };
+        let state = if down {
+            ElementState::Pressed
+        } else {
+            ElementState::Released
+        };
+        game.handle_window_event(
+            event_loop,
+            WindowId::dummy(),
+            WindowEvent::MouseInput {
+                device_id: DeviceId::dummy(),
+                state,
+                button,
+            },
+            input_trace::InputOrigin::Agent,
+        );
+    }
+
+    fn tap_key(game: &mut Game<'_>, event_loop: &dyn EventLoopCtl, key: KeyCode) {
+        game.vr_synthetic_key_input(event_loop, input_trace::InputOrigin::Agent, key, true);
+        game.vr_synthetic_key_input(event_loop, input_trace::InputOrigin::Agent, key, false);
+    }
+
+    fn release_all(&mut self, game: &mut Game<'_>, event_loop: &dyn EventLoopCtl) {
+        let previous = std::mem::take(&mut self.output);
+        self.state.reset();
+        for (index, bit) in KEY_BITS.iter().enumerate() {
+            if previous.keys & bit != 0 {
+                self.set_key(game, event_loop, index, false);
+            }
+        }
+        for (index, bit) in [MOUSE_ATTACK, MOUSE_USE].iter().enumerate() {
+            if previous.mouse & bit != 0 {
+                self.set_mouse(game, event_loop, index, false);
+            }
+        }
+    }
+
+    fn apply(
+        &mut self,
+        game: &mut Game<'_>,
+        event_loop: &dyn EventLoopCtl,
+        input: &VrInputState,
+        config: &VrConfig,
+    ) {
+        let playing = game.vr_playing();
+        let out = self
+            .state
+            .next(input, config, game.settings.toggle_crouch, playing);
+        let previous = self.output;
+        // Emit held-control transitions first (including releases when not playing), then
+        // one-shot taps, so a pause tap sees the released movement state and opens the menu
+        // cleanly.
+        for (index, bit) in KEY_BITS.iter().enumerate() {
+            let was = previous.keys & bit != 0;
+            let now = out.keys & bit != 0;
+            if was != now {
+                self.set_key(game, event_loop, index, now);
+            }
+        }
+        for (index, bit) in [MOUSE_ATTACK, MOUSE_USE].iter().enumerate() {
+            let was = previous.mouse & bit != 0;
+            let now = out.mouse & bit != 0;
+            if was != now {
+                self.set_mouse(game, event_loop, index, now);
+            }
+        }
+        if out.taps & TAP_NAV_UP != 0 {
+            Self::tap_key(game, event_loop, KeyCode::ArrowUp);
+        }
+        if out.taps & TAP_NAV_DOWN != 0 {
+            Self::tap_key(game, event_loop, KeyCode::ArrowDown);
+        }
+        if out.taps & TAP_NAV_LEFT != 0 {
+            Self::tap_key(game, event_loop, KeyCode::ArrowLeft);
+        }
+        if out.taps & TAP_NAV_RIGHT != 0 {
+            Self::tap_key(game, event_loop, KeyCode::ArrowRight);
+        }
+        if out.taps & TAP_CONFIRM != 0 {
+            Self::tap_key(game, event_loop, KeyCode::Enter);
+        }
+        if out.taps & TAP_PAUSE != 0 || out.taps & TAP_BACK != 0 {
+            Self::tap_key(game, event_loop, KeyCode::Escape);
+        }
+        if out.taps & TAP_INVENTORY != 0 {
+            Self::tap_key(game, event_loop, KeyCode::KeyE);
+        }
+        if out.taps & TAP_DROP != 0 {
+            Self::tap_key(game, event_loop, KeyCode::KeyQ);
+        }
+        self.output = out;
+    }
+}
+
+impl Game<'_> {
+    /// Route one synthetic VR key through the same filters, screen/modal arms, hooks and
+    /// post-event title settling as a real keyboard event (minus the winit `KeyEvent` fields VR
+    /// never carries: no text/repeat).
+    pub(super) fn vr_synthetic_key_input(
+        &mut self,
+        event_loop: &dyn EventLoopCtl,
+        origin: input_trace::InputOrigin,
+        key: KeyCode,
+        pressed: bool,
+    ) {
+        // The adapter labels its input Agent (like the control socket), while the clipboard is
+        // available to mod key/screen hooks exactly as for a real key event.
+        let _ = origin;
+        // As the window path captures modifiers before handling, the hook sees the state
+        // before this event (e.g. Shift's own press hook is sent without Shift yet).
+        let modifiers = super::key_codes::glfw_modifiers(self.modifiers);
+        let result = self.with_user_input(true, |game| {
+            let result = game.vr_synthetic_key_input_inner(event_loop, key, pressed);
+            // `handle_window_event_as` settles the title after every event, including early
+            // returns from the screen arms.
+            game.settle_title_mode();
+            result
+        });
+        let action = if pressed {
+            mod_api::KeyAction::Press
+        } else {
+            mod_api::KeyAction::Release
+        };
+        let raw_code =
+            horizon_client::keybinds::raw_key_code(winit::keyboard::PhysicalKey::Code(key));
+        self.dispatch_key_notifications(Some(key), None, raw_code, action, modifiers);
+        if let Err(error) = result {
+            self.error = Some(error);
+            self.exit_on_error(event_loop);
+        }
+    }
+
+    fn vr_synthetic_key_input_inner(
+        &mut self,
+        event_loop: &dyn EventLoopCtl,
+        key: KeyCode,
+        pressed: bool,
+    ) -> Result<()> {
+        // The physical key state is updated before the inner guards, as
+        // `handle_window_event_as` does before `handle_window_event_inner`.
+        if pressed {
+            self.physical_keys.insert(key);
+            self.last_input = Instant::now();
+        } else {
+            self.physical_keys.remove(&key);
+        }
+        // Android's winit sends no ModifiersChanged: the held keys make them, as in Game.
+        #[cfg(target_os = "android")]
+        self.update_modifiers(horizon_client::input_mode::held_modifiers(
+            &self.physical_keys,
+        ));
+        #[cfg(not(target_os = "android"))]
+        let _ = event_loop;
+        // Loading/pack-reload/save guards mirror `handle_window_event_inner`: Escape cancels
+        // a pending world entry and all other keys are ignored while a transition runs.
+        if self.pending_entry.is_some() {
+            if pressed && key == KeyCode::Escape {
+                self.pending_entry = None;
+                self.perf.cancel_world_opening();
+            }
+            return Ok(());
+        }
+        if self.integrated_starting.is_some()
+            || self.pack_reload.is_some()
+            || self.pending_save.is_some()
+        {
+            return Ok(());
+        }
+        super::narrator::narrate_key(&mut self.narration, key, pressed);
+        if pressed && self.screen_key_pressed(key, false) {
+            return Ok(());
+        }
+        if pressed && self.key_focus_key(event_loop, key) {
+            self.screen_chars_typed(None);
+            return Ok(());
+        }
+        if !pressed {
+            if self.screen_key_released(key) {
+                self.keys.remove(&key);
+                self.mapped_key_event(key, false, false)?;
+                return Ok(());
+            }
+            if self.screen == Screen::Options {
+                self.ui.options.modifiers = self.modifiers().bits;
+                let events = self.ui.options.key_released(&mut self.settings, key);
+                self.handle_option_events(events)?;
+            }
+        }
+        // Modal/screen arms in `handle_window_event_inner` order.
+        if self.screen == Screen::Dead && self.ui.death_confirm.is_some() {
+            if pressed
+                && key == KeyCode::Escape
+                && self
+                    .ui
+                    .death_confirm
+                    .is_some_and(|t| t.elapsed().as_millis() >= 1000)
+            {
+                self.death_confirm_answer(false)?;
+            }
+            return Ok(());
+        }
+        if self.command_prompt.is_some() {
+            if pressed {
+                self.command_prompt_key(key);
+            }
+            return Ok(());
+        }
+        if self.link_prompt.is_some() {
+            if pressed && key == KeyCode::Escape {
+                self.answer_link_prompt(false);
+            }
+            return Ok(());
+        }
+        if self.code_of_conduct.is_some() {
+            return Ok(());
+        }
+        if self.server_packs.prompt.is_some() {
+            if pressed && key == KeyCode::Escape {
+                self.answer_pack_prompt(false)?;
+            }
+            return Ok(());
+        }
+        if self.dialog_open() {
+            if pressed {
+                self.dialog_key(key, None, None)?;
+            }
+            return Ok(());
+        }
+        if self.screen == Screen::Chat && self.title.is_none() {
+            if pressed {
+                self.keys.insert(key);
+                self.chat_key_code(key, None);
+            } else {
+                self.keys.remove(&key);
+            }
+            return Ok(());
+        }
+        if self.sign_edit.is_some() {
+            if pressed {
+                self.sign_input(Some(key), None);
+            }
+            return Ok(());
+        }
+        if self.book.is_some() {
+            if pressed {
+                self.book_input(Some(key), None);
+            }
+            return Ok(());
+        }
+        if pressed
+            && self.screen == Screen::Creative
+            && self.creative_screen.tab().search
+            && !self.mod_browser_typing()
+            && key != KeyCode::Escape
+        {
+            if self.search_tab_hotbar_key(key) {
+                return Ok(());
+            }
+            let before = self.creative_screen.search.value.clone();
+            let (ctrl, shift) = (self.has_control_down(), self.has_shift_down());
+            if self.creative_screen.search.key(key, ctrl, shift) {
+                if self.creative_screen.search.value != before {
+                    self.creative_screen.scroll = 0.0;
+                }
+            } else {
+                self.creative_search_edit(None);
+            }
+            return Ok(());
+        }
+        if pressed && self.recipe_search_focused() && key != KeyCode::Escape {
+            self.recipe_key_code(key);
+            return Ok(());
+        }
+        if pressed && self.mod_browser_typing() && key != KeyCode::Escape {
+            self.mod_browser_key_code(key);
+            return Ok(());
+        }
+        if pressed && self.station_typing() && key != KeyCode::Escape {
+            if !self.station_key(key) {
+                let backspace = key == KeyCode::Backspace;
+                self.station_text(None, backspace);
+            }
+            return Ok(());
+        }
+        if self.screen == Screen::WorldOptions && key != KeyCode::Escape {
+            if pressed {
+                self.world_options_key_code(key, None, None);
+            }
+            return Ok(());
+        }
+        if self.screen == Screen::Win {
+            self.win_key_code(key, pressed)?;
+            return Ok(());
+        }
+        if pressed && self.screen.takes_presses() {
+            match self.screen {
+                Screen::Social => self.social_key_code(key),
+                Screen::CommandBlock => self.command_block_key_code(key, None, None),
+                Screen::DebugOptions => self.debug_options_key_code(key),
+                Screen::BlockEditor => self.block_editor_key_code(key, None, None),
+                _ => {}
+            }
+            return Ok(());
+        }
+        if pressed && self.screen == Screen::Options {
+            self.options_key(key, None)?;
+            return Ok(());
+        }
+        if pressed && self.screen == Screen::Paused && self.pause_menu && key != KeyCode::Escape {
+            self.native_panel_key_event(key, true, false);
+            self.pause_key(key)?;
+            return Ok(());
+        }
+        if pressed && self.screen == Screen::Dead {
+            self.native_panel_key_event(key, true, false);
+            self.death_key(key)?;
+            return Ok(());
+        }
+        if self.title_input_active() {
+            if pressed {
+                let ctrl = self.has_control_down_with_quirk();
+                let shift = self.has_shift_down();
+                if let Some(sound) = self
+                    .title
+                    .as_mut()
+                    .and_then(|t| t.tab_bar_key(key, ctrl, shift))
+                {
+                    if sound {
+                        self.audio.play_button_click();
+                    }
+                    return Ok(());
+                }
+                let (w, h) = self.gui_size();
+                match key {
+                    KeyCode::Enter | KeyCode::NumpadEnter => {
+                        let (action, sound) = self
+                            .title
+                            .as_mut()
+                            .map_or((Action::None, false), |t| t.confirm_key_size((w, h)));
+                        self.save_title_options();
+                        if sound {
+                            self.audio.play_button_click();
+                        }
+                        self.title_action(event_loop, action)?;
+                    }
+                    KeyCode::Space
+                        if self.title.as_mut().is_some_and(|t| {
+                            !t.has_caret_field() && (t.list_focused() || t.focused_button.is_some())
+                        }) =>
+                    {
+                        let (action, sound) = self
+                            .title
+                            .as_mut()
+                            .map_or((Action::None, false), |t| t.confirm_key_size((w, h)));
+                        self.save_title_options();
+                        if sound {
+                            self.audio.play_button_click();
+                        }
+                        self.title_action(event_loop, action)?;
+                    }
+                    KeyCode::Backspace
+                    | KeyCode::Delete
+                    | KeyCode::ArrowLeft
+                    | KeyCode::ArrowRight
+                    | KeyCode::Home
+                    | KeyCode::End
+                        if self.title.as_mut().is_some_and(|t| t.has_caret_field()) =>
+                    {
+                        if let Some(title) = self.title.as_mut() {
+                            title.field_key(key, ctrl, shift);
+                        }
+                    }
+                    KeyCode::ArrowLeft
+                    | KeyCode::ArrowRight
+                    | KeyCode::ArrowUp
+                    | KeyCode::ArrowDown => {
+                        if let Some(title) = self.title.as_mut() {
+                            title.arrow_key(key, (w, h), shift);
+                        }
+                    }
+                    KeyCode::Backspace => self.title_edit(None, true),
+                    KeyCode::Tab => {
+                        if let Some(title) = self.title.as_mut() {
+                            title.tab_dir(shift, (w, h));
+                        }
+                    }
+                    KeyCode::Escape => {
+                        if let Some(title) = self.title.as_mut() {
+                            title.escape();
+                        }
+                        self.reopen_data_packs(event_loop)?;
+                        self.save_title_options();
+                    }
+                    KeyCode::F5 => {
+                        if let Some(title) = self.title.as_mut() {
+                            title.refresh_servers();
+                        }
+                    }
+                    _ => self.title_edit(None, false),
+                }
+            }
+            return Ok(());
+        }
+        if self.key_press_canceled(key, pressed, false) {
+            return Ok(());
+        }
+        self.native_panel_key_event(key, pressed, false);
+        if pressed
+            && self.screen == Screen::Inventory
+            && (self.merchant_key(key) || self.recipe_book_key(key))
+        {
+            return Ok(());
+        }
+        if self.screen_key_post(key, pressed, false) {
+            return Ok(());
+        }
+        self.mapped_key_event(key, pressed, false)
+    }
+
+    /// Pause and save the VR world when Android pauses/stops the activity (the windowless
+    /// equivalent of `ApplicationHandler::suspended`).
+    pub(super) fn vr_pause_for_background(&mut self) {
+        crate::diagnostics::heartbeat("suspended", || serde_json::json!({}));
+        crate::diagnostics::request_flush();
+        if let Some(renderer) = &mut self.renderer {
+            // A VR renderer has no window surface to lose: only save its pipeline cache and
+            // keep it live for OpenXR.
+            renderer.save_pipeline_cache();
+        }
+        self.audio.suspend_output();
+        self.touch_release_all();
+        self.save_for_background();
+    }
+
+    /// Resume audio and world activity when Android resumes the VR activity.
+    pub(super) fn vr_resume_from_background(&mut self) {
+        self.audio.resume_output();
+        self.saved_for_background = false;
+        // Do not feed the paused interval into the next frame's clock advance.
+        self.previous = Instant::now();
+        // `save_for_background` paused the integrated server while out of sight; restore the
+        // normal per-frame pause state immediately instead of waiting for a rendered frame.
+        if let Some(server) = &self.integrated {
+            server.set_paused(self.pause);
+        }
+    }
+
+    /// Align the game camera/player look with the XR head orientation. Starling's pitch is
+    /// positive looking down; the rig already negates the horizon pitch.
+    pub(super) fn set_vr_look(&mut self, yaw: f32, pitch: f32) {
+        if !yaw.is_finite() || !pitch.is_finite() {
+            return;
+        }
+        self.yaw = yaw;
+        self.pitch = pitch.clamp(-90.0, 90.0);
+        self.view.set_rotation(self.yaw, self.pitch);
+        if let Some(player) = self.player.as_mut() {
+            player.yaw = self.yaw;
+            player.pitch = self.pitch;
+        }
+    }
+
+    /// Whether gameplay input may act (in a world and not on a loading/pause/save screen).
+    pub(super) fn vr_playing(&self) -> bool {
+        self.title.is_none()
+            && self.screen == Screen::Playing
+            && self.pending_entry.is_none()
+            && self.integrated_starting.is_none()
+            && self.pending_save.is_none()
+    }
+}

@@ -822,6 +822,19 @@ impl Game<'_> {
             && self.panel.of.is_some()
             && self.panel.search.as_ref().is_some_and(|s| s.focused)
     }
+    /// A key press while the search box has focus, without text or clipboard shortcuts
+    /// (synthetic VR key path).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(super) fn mod_browser_key_code(&mut self, key: winit::keyboard::KeyCode) {
+        let ctrl = self.has_control_down();
+        let shift = self.has_shift_down();
+        let Some(search) = self.panel.search.as_mut() else {
+            return;
+        };
+        search.key(key, ctrl, shift);
+        search.reset_blink();
+        self.browser_searched();
+    }
     /// A key press while the search box has focus.
     pub(super) fn mod_browser_key(&mut self, event: &winit::event::KeyEvent) {
         use winit::keyboard::PhysicalKey;

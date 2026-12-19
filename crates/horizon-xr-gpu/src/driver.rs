@@ -66,6 +66,25 @@ pub struct EyeTarget<'a> {
     pub view: &'a wgpu::TextureView,
 }
 
+/// Build one eye's swapchain target for an acquired image (`layer` is the eye layer for the
+/// configured view layout).
+fn eye_target<'a>(
+    swapchain: &'a XrStereoSwapchain,
+    image_index: u32,
+    view_config: openxr::ViewConfigurationType,
+    eye_index: usize,
+) -> Result<EyeTarget<'a>, XrGpuError> {
+    let layer = eye_layer_index(view_config, eye_index);
+    let texture = swapchain.texture(image_index)?;
+    let view = swapchain.layer_view(image_index, layer)?;
+    Ok(EyeTarget {
+        image_index,
+        layer,
+        texture,
+        view,
+    })
+}
+
 /// Validate that `view_config` is supported and that `array_size` gives every
 /// view its own swapchain layer.
 fn validate_swapchain_for_view_config(
@@ -112,6 +131,8 @@ pub struct XrFrameDriver {
     session_running: bool,
     event_storage: openxr::EventDataBuffer,
     space: openxr::Space,
+    /// Reusable per-frame eye records (filled from `xrLocateViews` each rendered frame).
+    eyes: Vec<EyeFrame>,
     // Declared before `session`: the swapchain and its wrapped textures/views (and the wgpu
     // device clone) must be destroyed before the OpenXR session and Vulkan device.
     swapchain: XrStereoSwapchain,
@@ -178,6 +199,7 @@ impl XrFrameDriver {
             session_running: false,
             event_storage: openxr::EventDataBuffer::new(),
             space,
+            eyes: Vec::with_capacity(view_count),
             swapchain,
             session,
             local_fallback,
@@ -280,7 +302,8 @@ impl XrFrameDriver {
     }
 
     /// Like [`Self::run_frame`], invoking `before_locate` to synchronise
-    /// actions and sample input for rendered frames.
+    /// actions and sample input for rendered frames, and calling `draw_eye`
+    /// once per eye.
     ///
     /// Frame order:
     ///
@@ -315,13 +338,58 @@ impl XrFrameDriver {
     /// error is returned as [`XrGpuError::Input`].
     pub fn run_frame_with_hook<H, F>(
         &mut self,
-        mut before_locate: H,
-        mut draw_eye: F,
+        before_locate: H,
+        draw_eye: F,
     ) -> Result<FrameOutcome, XrGpuError>
     where
         H: FnMut(&openxr::Session<openxr::Vulkan>, openxr::Time) -> Result<(), XrGpuError>,
         F: FnMut(&EyeFrame, &EyeTarget<'_>) -> Result<(), String>,
     {
+        let mut draw_eye = draw_eye;
+        self.run_frame_inner(before_locate, |eyes, targets| {
+            for (eye, target) in eyes.iter().zip(targets.iter()) {
+                draw_eye(eye, target)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Like [`Self::run_frame_with_hook`], but hands every located view and its swapchain
+    /// target to `draw_views` in a single call instead of invoking a per-eye callback once
+    /// per eye. Starling's `Game::render_with` builds one camera-relative `Frame` (geometry,
+    /// HUD and screens) per frame and draws both eyes from that same frame with
+    /// `Renderer::render_eye_to_view`, so it needs all eye targets at once.
+    ///
+    /// The hook and error/state semantics are identical to [`Self::run_frame_with_hook`]:
+    /// events are polled, the session must be running in `FOCUSED`/`VISIBLE`, the swapchain
+    /// image is acquired, waited and the GPU idled before views are located and the hook is
+    /// called; `draw_views` receives the eyes in view order (`PRIMARY_MONO`: 1 view,
+    /// `PRIMARY_STEREO`: 2 views with their distinct array layers). Any error aborts the
+    /// waited image, closes the frame empty and is returned.
+    pub fn run_frame_multi<H, F>(
+        &mut self,
+        before_locate: H,
+        draw_views: F,
+    ) -> Result<FrameOutcome, XrGpuError>
+    where
+        H: FnMut(&openxr::Session<openxr::Vulkan>, openxr::Time) -> Result<(), XrGpuError>,
+        F: FnMut(&[EyeFrame], &[EyeTarget<'_>]) -> Result<(), String>,
+    {
+        self.run_frame_inner(before_locate, draw_views)
+    }
+
+    /// Pump pending OpenXR instance/session events without waiting for a frame.
+    ///
+    /// Used by callers whose activity is paused/suspended and are not presenting frames yet,
+    /// so `EXITING`/`LOSS_PENDING`/instance loss and `READY`/`STOPPING` session transitions are
+    /// still handled. Returns `Ok(Some(FrameOutcome::Exit))` when the session or instance is
+    /// exiting/lost, `Ok(None)` otherwise.
+    pub fn poll_session_events(&mut self) -> Result<Option<FrameOutcome>, XrGpuError> {
+        self.poll_events_inner()
+    }
+
+    /// Shared event pump of [`Self::run_frame_inner`] and [`Self::poll_session_events`].
+    fn poll_events_inner(&mut self) -> Result<Option<FrameOutcome>, XrGpuError> {
         loop {
             match self.instance.poll_event(&mut self.event_storage) {
                 Ok(Some(openxr::Event::SessionStateChanged(changed))) => {
@@ -343,26 +411,43 @@ impl XrFrameDriver {
                         }
                         openxr::SessionState::EXITING => {
                             log::info!("OpenXR session exiting");
-                            return Ok(FrameOutcome::Exit);
+                            return Ok(Some(FrameOutcome::Exit));
                         }
                         openxr::SessionState::LOSS_PENDING => {
                             log::warn!("OpenXR session loss pending");
-                            return Ok(FrameOutcome::Exit);
+                            return Ok(Some(FrameOutcome::Exit));
                         }
                         _ => {}
                     }
                 }
                 Ok(Some(openxr::Event::InstanceLossPending(_))) => {
                     log::warn!("OpenXR instance loss pending");
-                    return Ok(FrameOutcome::Exit);
+                    return Ok(Some(FrameOutcome::Exit));
                 }
                 Ok(Some(openxr::Event::EventsLost(lost))) => {
                     log::warn!("lost {} OpenXR events", lost.lost_event_count());
                 }
                 Ok(Some(_)) => {}
-                Ok(None) => break,
+                Ok(None) => return Ok(None),
                 Err(error) => return Err(error.into()),
             }
+        }
+    }
+
+    /// Shared implementation of [`Self::run_frame_with_hook`] and
+    /// [`Self::run_frame_multi`]: one event-pump/frame-acquire/locate path
+    /// handing all views to a single callback.
+    fn run_frame_inner<H, F>(
+        &mut self,
+        mut before_locate: H,
+        mut draw_views: F,
+    ) -> Result<FrameOutcome, XrGpuError>
+    where
+        H: FnMut(&openxr::Session<openxr::Vulkan>, openxr::Time) -> Result<(), XrGpuError>,
+        F: FnMut(&[EyeFrame], &[EyeTarget<'_>]) -> Result<(), String>,
+    {
+        if let Some(outcome) = self.poll_events_inner()? {
+            return Ok(outcome);
         }
 
         // A broken swapchain must fail before xrWaitFrame/xrBeginFrame/
@@ -459,40 +544,59 @@ impl XrFrameDriver {
             return Err(XrGpuError::Input(error.to_string()));
         }
 
+        self.eyes.clear();
         for eye_index in 0..self.view_count {
             let view = &views[eye_index];
-            let eye = EyeFrame {
+            self.eyes.push(EyeFrame {
                 index: eye_index,
                 pose: pose_from_openxr(&view.pose),
                 fov: fov_from_openxr(&view.fov),
                 pose_xr: view.pose,
                 fov_xr: view.fov,
                 focused,
-            };
-            let layer = eye_layer_index(self.view_config, eye_index);
-            let draw_result = match (
-                self.swapchain.texture(image_index),
-                self.swapchain.layer_view(image_index, layer),
-            ) {
-                (Ok(texture), Ok(layer_view)) => draw_eye(
-                    &eye,
-                    &EyeTarget {
-                        image_index,
-                        layer,
-                        texture,
-                        view: layer_view,
-                    },
-                ),
-                (Err(error), _) | (_, Err(error)) => Err(error.to_string()),
-            };
-            if let Err(message) = draw_result {
-                if let Err(release_error) = self.abort_waited_frame(predicted_display_time) {
-                    log::error!(
-                        "xrReleaseSwapchainImage failed after draw callback error: {release_error}"
-                    );
+            });
+        }
+        // PRIMARY_MONO has one view and PRIMARY_STEREO two (`expected_view_count` rejects the
+        // rest), so the per-eye targets fit in stack slots and need no per-frame Vec allocation.
+        debug_assert!(self.view_count <= 2);
+        let target0 = eye_target(&self.swapchain, image_index, self.view_config, 0);
+        let draw_result = match target0 {
+            Err(error) => Err(error.to_string()),
+            Ok(target0) => {
+                if self.view_count > 1 {
+                    match eye_target(&self.swapchain, image_index, self.view_config, 1) {
+                        Ok(target1) => {
+                            let targets = [target0, target1];
+                            draw_views(&self.eyes, &targets[..self.view_count])
+                        }
+                        Err(error) => Err(error.to_string()),
+                    }
+                } else {
+                    let targets = [target0];
+                    draw_views(&self.eyes, &targets[..self.view_count])
                 }
-                return Err(XrGpuError::EyeDraw(message));
             }
+        };
+        if let Err(message) = draw_result {
+            if let Err(release_error) = self.abort_waited_frame(predicted_display_time) {
+                log::error!(
+                    "xrReleaseSwapchainImage failed after draw callback error: {release_error}"
+                );
+            }
+            return Err(XrGpuError::EyeDraw(message));
+        }
+
+        // The draw callback must have finished all GPU work into the waited swapchain image
+        // before it is released; wait here as well as before the callback so a callback that
+        // only submits work cannot race `xrReleaseSwapchainImage`.
+        if let Err(error) = self.swapchain.wait_gpu_idle() {
+            log::error!("waiting for GPU idle after the draw callback failed: {error}");
+            if let Err(release_error) = self.abort_waited_frame(predicted_display_time) {
+                log::error!(
+                    "xrReleaseSwapchainImage failed after post-draw GPU idle wait error: {release_error}"
+                );
+            }
+            return Err(error);
         }
 
         if let Err(error) = self.swapchain.release_image() {
@@ -510,23 +614,26 @@ impl XrFrameDriver {
                 height: height as i32,
             },
         };
-        let layer_views: Vec<_> = (0..self.view_count)
-            .map(|eye_index| {
-                let view = &views[eye_index];
-                openxr::CompositionLayerProjectionView::new()
-                    .pose(view.pose)
-                    .fov(view.fov)
-                    .sub_image(
-                        openxr::SwapchainSubImage::new()
-                            .swapchain(self.swapchain.handle())
-                            .image_array_index(eye_layer_index(self.view_config, eye_index))
-                            .image_rect(rect),
-                    )
-            })
-            .collect();
+        // `view_count` is validated to 1 (mono) or 2 (stereo); keep the projection views on
+        // the stack so a rendered frame does not allocate a Vec at 72/90 Hz.
+        debug_assert!(self.view_count <= 2);
+        let layer_view = |eye_index: usize| {
+            let view = &views[eye_index];
+            openxr::CompositionLayerProjectionView::new()
+                .pose(view.pose)
+                .fov(view.fov)
+                .sub_image(
+                    openxr::SwapchainSubImage::new()
+                        .swapchain(self.swapchain.handle())
+                        .image_array_index(eye_layer_index(self.view_config, eye_index))
+                        .image_rect(rect),
+                )
+        };
+        let second_eye = usize::from(self.view_count > 1);
+        let layer_views = [layer_view(0), layer_view(second_eye)];
         let layer = openxr::CompositionLayerProjection::new()
             .space(&self.space)
-            .views(&layer_views);
+            .views(&layer_views[..self.view_count]);
         self.session
             .frame_stream
             .end(predicted_display_time, self.blend_mode, &[&layer])?;
@@ -539,7 +646,9 @@ impl XrFrameDriver {
     /// empty. Returns any release error while still closing the frame.
     fn abort_waited_frame(&mut self, display_time: openxr::Time) -> Result<(), XrGpuError> {
         if let Err(error) = self.swapchain.wait_gpu_idle() {
-            log::error!("waiting for GPU idle before releasing the swapchain image failed: {error}");
+            log::error!(
+                "waiting for GPU idle before releasing the swapchain image failed: {error}"
+            );
         }
         let release_result = self.swapchain.release_image();
         self.end_empty_frame_best_effort(display_time);
