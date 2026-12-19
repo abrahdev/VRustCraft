@@ -220,11 +220,14 @@ pub unsafe fn create_wgpu_instance(
             vk::Instance::from_raw(vk_instance_raw as u64),
         )
     };
+    // Keep a loaded ash dispatch-table wrapper for cleanup if `from_raw`
+    // fails before taking ownership.
+    let vk_instance_cleanup = vk_instance.clone();
 
     // SAFETY: the raw instance was created with `vk_entry`, the chosen
     // `vk_target_version`, `extensions`, and `flags`; wgpu-hal takes ownership
     // and will destroy it when the wgpu instance is dropped.
-    let hal_instance = unsafe {
+    let hal_instance = match unsafe {
         <Vulkan as HalApi>::Instance::from_raw(
             vk_entry,
             vk_instance,
@@ -237,8 +240,19 @@ pub unsafe fn create_wgpu_instance(
             false,
             None,
         )
-    }
-    .map_err(|e| XrGpuError::Hal(format!("wgpu-hal Instance::from_raw: {e}")))?;
+    } {
+        Ok(instance) => instance,
+        Err(error) => {
+            // SAFETY: `Instance::from_raw` returned an error without taking
+            // ownership of the OpenXR-created VkInstance (there is no drop
+            // callback); destroy it through the ash dispatch table loaded above
+            // instead of leaking the raw handle.
+            unsafe { vk_instance_cleanup.destroy_instance(None) };
+            return Err(XrGpuError::Hal(format!(
+                "wgpu-hal Instance::from_raw: {error}"
+            )));
+        }
+    };
 
     // SAFETY: `hal_instance` is a valid Vulkan hal instance for this wgpu
     // build. `from_hal` takes ownership of it.
@@ -450,6 +464,9 @@ pub unsafe fn create_wgpu_device_for_views(
             vk::Device::from_raw(vk_device_raw as u64),
         )
     };
+    // Keep a loaded ash dispatch-table wrapper for cleanup if `device_from_raw`
+    // fails before taking ownership of the raw VkDevice.
+    let vk_device_cleanup = vk_device.clone();
 
     let handles = DeviceHandles {
         instance: raw_instance.handle(),
@@ -463,7 +480,7 @@ pub unsafe fn create_wgpu_device_for_views(
     // SAFETY: `vk_device` was created from this adapter with the same
     // extensions, features and queue family/index; wgpu-hal takes ownership
     // of the VkDevice (drop_callback None).
-    let hal_device = unsafe {
+    let hal_device = match unsafe {
         hal_adapter.adapter.device_from_raw(
             vk_device,
             None,
@@ -474,8 +491,20 @@ pub unsafe fn create_wgpu_device_for_views(
             queue_family_index,
             0,
         )
-    }
-    .map_err(|e| XrGpuError::Hal(format!("wgpu-hal device_from_raw: {e}")))?;
+    } {
+        Ok(device) => device,
+        Err(error) => {
+            // SAFETY: `device_from_raw` returned an error without taking
+            // ownership of the OpenXR-created VkDevice (drop_callback was
+            // None); destroy it through the ash Device dispatch table loaded
+            // above instead of leaking the raw handle. `ash::Device` itself
+            // has no Drop implementation.
+            unsafe { vk_device_cleanup.destroy_device(None) };
+            return Err(XrGpuError::Hal(format!(
+                "wgpu-hal device_from_raw: {error}"
+            )));
+        }
+    };
 
     // SAFETY: `hal_adapter` was created from `instance`'s internal hal
     // instance; converting it adopts the adapter.
@@ -488,6 +517,9 @@ pub unsafe fn create_wgpu_device_for_views(
         memory_hints,
         trace: Trace::default(),
     };
+    // If this fails, wgpu-core drops `hal_device`; with a `None` drop callback
+    // wgpu-hal destroys the raw VkDevice on that drop, so no extra cleanup is
+    // needed here.
     // SAFETY: `hal_device` was created from `wgpu_adapter`'s hal adapter with
     // matching features/limits.
     let (device, queue) =

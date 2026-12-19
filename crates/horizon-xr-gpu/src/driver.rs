@@ -7,11 +7,36 @@
 //! submitting one projection composition layer (`PRIMARY_MONO`: 1 view and 1
 //! sub-image; `PRIMARY_STEREO`: 2 views on distinct array layers).
 
+use std::time::{Duration, Instant};
+
 use crate::XrGpuError;
 use crate::session::{
     XrRuntime, XrSession, expected_view_count, fov_from_openxr, pose_from_openxr,
 };
 use crate::swapchain::{WaitImageOutcome, XrStereoSwapchain};
+
+/// Maximum number of consecutive `XR_TIMEOUT_EXPIRED` results accepted for one
+/// acquired swapchain image before the frame aborts and the swapchain is marked
+/// unusable.
+const MAX_WAIT_IMAGE_TIMEOUTS: u32 = 256;
+/// Wall-clock budget for retrying `XR_TIMEOUT_EXPIRED` results for one image.
+const WAIT_IMAGE_TIMEOUT_BUDGET: Duration = Duration::from_secs(5);
+
+/// Pure retry decision for repeated `XR_TIMEOUT_EXPIRED` results from
+/// `xrWaitSwapchainImage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitTimeoutRetry {
+    Retry,
+    GiveUp,
+}
+
+fn wait_timeout_retry(attempts: u32, elapsed: Duration) -> WaitTimeoutRetry {
+    if attempts < MAX_WAIT_IMAGE_TIMEOUTS && elapsed < WAIT_IMAGE_TIMEOUT_BUDGET {
+        WaitTimeoutRetry::Retry
+    } else {
+        WaitTimeoutRetry::GiveUp
+    }
+}
 
 /// Result of one [`XrFrameDriver::run_frame`] call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +163,10 @@ pub struct XrFrameDriver {
     swapchain: XrStereoSwapchain,
     session: XrSession,
     local_fallback: bool,
+    /// Last refresh rate accepted by `request_refresh_rate`; reapplied whenever
+    /// the session transitions to `READY` again (initial start and resume after
+    /// `STOPPING`).
+    requested_refresh_rate: Option<f32>,
 }
 
 impl XrFrameDriver {
@@ -203,7 +232,86 @@ impl XrFrameDriver {
             swapchain,
             session,
             local_fallback,
+            requested_refresh_rate: None,
         })
+    }
+
+    /// Whether this session supports `XR_FB_display_refresh_rate`.
+    pub fn supports_display_refresh_rate(&self) -> bool {
+        self.session.supports_display_refresh_rate()
+    }
+
+    /// Enumerate the display refresh rates (Hz) offered by the runtime.
+    pub fn available_refresh_rates(&self) -> Result<Vec<f32>, XrGpuError> {
+        self.session.available_refresh_rates()
+    }
+
+    /// Request a display refresh rate (Hz) matched to an offered rate within
+    /// 0.5 Hz and remember it: the driver reapplies it automatically whenever
+    /// the session becomes `READY` (including resume after `STOPPING`).
+    ///
+    /// Integration with `crates/horizon-client/src/vr/runtime.rs`: after
+    /// `let mut frame_driver = XrFrameDriver::new(&runtime, session, swapchain)?;`
+    /// call:
+    ///
+    /// ```ignore
+    /// if let Some(rate) = frame_driver.request_preferred_refresh_rate(&[90.0, 72.0]) {
+    ///     log::info!("VR: requested display refresh rate {rate} Hz");
+    /// }
+    /// ```
+    ///
+    /// For a single explicit request use
+    /// `frame_driver.request_refresh_rate(90.0)` (or `session.try_request_refresh_rate(90.0)`
+    /// before building the driver). No other call is required on resume:
+    /// `poll_events_inner` reapplies the remembered rate best-effort (logging a
+    /// warning, never failing the frame) when the session becomes `READY` again.
+    pub fn request_refresh_rate(&mut self, hz: f32) -> Result<f32, XrGpuError> {
+        let rate = self.session.resolve_refresh_rate(hz)?;
+        // Remember the matched rate before sending so a transient refusal is
+        // retried when the session next becomes READY (for example on resume).
+        self.requested_refresh_rate = Some(rate);
+        self.session.send_refresh_rate_request(rate)?;
+        Ok(rate)
+    }
+
+    /// Best-effort refresh-rate selection: try each rate in `preferred_hz` in
+    /// order (for example `&[90.0, 72.0]`) and request the first one the
+    /// runtime offers. Never fails: logs a warning and returns `None` when the
+    /// extension is unavailable, none of the rates is offered, or the request
+    /// is refused.
+    pub fn request_preferred_refresh_rate(&mut self, preferred_hz: &[f32]) -> Option<f32> {
+        if !self.supports_display_refresh_rate() {
+            log::debug!(
+                "OpenXR runtime does not offer XR_FB_display_refresh_rate; keeping the default refresh rate"
+            );
+            return None;
+        }
+        for &hz in preferred_hz {
+            match self.request_refresh_rate(hz) {
+                Ok(rate) => {
+                    log::info!("Requested OpenXR display refresh rate {rate} Hz");
+                    return Some(rate);
+                }
+                Err(error) => {
+                    log::warn!("Could not request OpenXR display refresh rate {hz} Hz: {error}");
+                }
+            }
+        }
+        None
+    }
+
+    /// Reapply the remembered display refresh rate best-effort; logs failures
+    /// instead of failing the session/event loop.
+    fn reapply_refresh_rate(&mut self) {
+        let Some(rate) = self.requested_refresh_rate else {
+            return;
+        };
+        match self.session.send_refresh_rate_request(rate) {
+            Ok(()) => log::debug!("Reapplied OpenXR display refresh rate {rate} Hz on READY"),
+            Err(error) => {
+                log::warn!("Could not reapply OpenXR display refresh rate {rate} Hz: {error}")
+            }
+        }
     }
 
     /// Whether the reference space fell back from `STAGE` to `LOCAL`.
@@ -290,10 +398,14 @@ impl XrFrameDriver {
     /// or lost.
     ///
     /// A failed `wait_image` or `release_image` marks the swapchain unusable
-    /// and always ends the XR frame (empty); later calls return
-    /// [`XrGpuError::SwapchainState`] immediately after polling events and
-    /// before waiting/beginning/locating a frame, so the caller should
-    /// recreate it with [`Self::replace_swapchain`] or [`Self::swapchain_mut`].
+    /// and always ends the XR frame (empty), returning
+    /// [`XrGpuError::SwapchainState`]; repeated `XR_TIMEOUT_EXPIRED` results
+    /// with `Duration::INFINITE` are bounded by attempts and wall-clock time
+    /// (yielding between tries) and abort the same way without releasing the
+    /// never-waited image. Later calls return [`XrGpuError::SwapchainState`]
+    /// immediately after polling events and before waiting/beginning/locating
+    /// a frame, so the caller should recreate it with
+    /// [`Self::replace_swapchain`] or [`Self::swapchain_mut`].
     pub fn run_frame<F>(&mut self, draw_eye: F) -> Result<FrameOutcome, XrGpuError>
     where
         F: FnMut(&EyeFrame, &EyeTarget<'_>) -> Result<(), String>,
@@ -402,6 +514,11 @@ impl XrFrameDriver {
                                 self.session.session.begin(self.view_config)?;
                                 self.session_running = true;
                             }
+                            // Reapply the requested display refresh profile on
+                            // the initial READY and again after every resume
+                            // (STOPPING -> READY). Non-fatal: a warning is
+                            // logged if the runtime refuses it.
+                            self.reapply_refresh_rate();
                         }
                         openxr::SessionState::STOPPING => {
                             if self.session_running {
@@ -476,19 +593,38 @@ impl XrFrameDriver {
                 return Err(error);
             }
         };
+        let wait_started = Instant::now();
+        let mut timeout_count = 0u32;
         loop {
             match self.swapchain.wait_image(openxr::Duration::INFINITE) {
                 Ok(WaitImageOutcome::Ready) => break,
                 Ok(WaitImageOutcome::TimeoutExpired) => {
                     // `INFINITE` should not expire; the image stays acquired
-                    // (not waited) so retrying is valid.
-                    continue;
+                    // (not waited) so retrying is valid, but a runtime that
+                    // keeps returning `XR_TIMEOUT_EXPIRED` must not spin the
+                    // frame loop forever.
+                    timeout_count = timeout_count.saturating_add(1);
+                    let elapsed = wait_started.elapsed();
+                    if wait_timeout_retry(timeout_count, elapsed) == WaitTimeoutRetry::GiveUp {
+                        log::error!(
+                            "xrWaitSwapchainImage returned XR_TIMEOUT_EXPIRED {timeout_count} time(s) over {elapsed:?} despite Duration::INFINITE; marking the swapchain unusable and aborting the frame"
+                        );
+                        // The image is only acquired, never waited: do NOT call
+                        // release_image (OpenXR forbids releasing a non-waited
+                        // image). Mark the swapchain broken and close the frame
+                        // empty; the caller recreates the swapchain.
+                        self.swapchain.mark_broken();
+                        self.end_empty_frame_best_effort(predicted_display_time);
+                        return Err(self.swapchain.broken_error());
+                    }
+                    std::thread::yield_now();
                 }
                 Err(error) => {
                     // The wait did not succeed: never release the image, and
-                    // end the frame empty.
+                    // end the frame empty. A failed wait marks the swapchain
+                    // broken; surface `SwapchainState` so callers recreate it.
                     self.end_empty_frame_best_effort(predicted_display_time);
-                    return Err(error);
+                    return Err(self.normalize_swapchain_error("xrWaitSwapchainImage", error));
                 }
             }
         }
@@ -499,7 +635,7 @@ impl XrFrameDriver {
                     "xrReleaseSwapchainImage failed after GPU idle wait error: {release_error}"
                 );
             }
-            return Err(error);
+            return Err(self.normalize_swapchain_error("waiting for GPU idle", error));
         }
 
         let (view_flags, views) = match self.session.session.locate_views(
@@ -541,7 +677,14 @@ impl XrFrameDriver {
                     "xrReleaseSwapchainImage failed after input hook error: {release_error}"
                 );
             }
-            return Err(XrGpuError::Input(error.to_string()));
+            let hook_error = XrGpuError::Input(error.to_string());
+            if !self.swapchain.is_usable() {
+                log::error!(
+                    "{hook_error}; releasing the swapchain image failed and marked it unusable"
+                );
+                return Err(self.swapchain.broken_error());
+            }
+            return Err(hook_error);
         }
 
         self.eyes.clear();
@@ -583,7 +726,15 @@ impl XrFrameDriver {
                     "xrReleaseSwapchainImage failed after draw callback error: {release_error}"
                 );
             }
-            return Err(XrGpuError::EyeDraw(message));
+            let error = XrGpuError::EyeDraw(message);
+            if !self.swapchain.is_usable() {
+                // Releasing the waited image failed, so the swapchain is broken:
+                // report SwapchainState so the caller recreates it instead of
+                // treating the frame as a fatal draw error.
+                log::error!("{error}; swapchain is unusable and must be recreated");
+                return Err(self.swapchain.broken_error());
+            }
+            return Err(error);
         }
 
         // The draw callback must have finished all GPU work into the waited swapchain image
@@ -596,14 +747,14 @@ impl XrFrameDriver {
                     "xrReleaseSwapchainImage failed after post-draw GPU idle wait error: {release_error}"
                 );
             }
-            return Err(error);
+            return Err(self.normalize_swapchain_error("post-draw GPU idle wait", error));
         }
 
         if let Err(error) = self.swapchain.release_image() {
             // Always close the begun frame with no layers, even when releasing
             // the image failed.
             self.end_empty_frame_best_effort(predicted_display_time);
-            return Err(error);
+            return Err(self.normalize_swapchain_error("xrReleaseSwapchainImage", error));
         }
 
         let (width, height) = self.view_size;
@@ -640,15 +791,37 @@ impl XrFrameDriver {
         Ok(FrameOutcome::Rendered)
     }
 
+    /// If a swapchain operation left the swapchain unusable, surface
+    /// [`XrGpuError::SwapchainState`] (via [`XrStereoSwapchain::broken_error`])
+    /// so callers recreate it, preserving an already-detailed `SwapchainState`.
+    fn normalize_swapchain_error(&self, operation: &str, error: XrGpuError) -> XrGpuError {
+        if self.swapchain.is_usable() {
+            return error;
+        }
+        if matches!(&error, XrGpuError::SwapchainState(_)) {
+            return error;
+        }
+        log::error!("{operation} failed and marked the swapchain unusable: {error}");
+        self.swapchain.broken_error()
+    }
+
     /// Abort a frame whose swapchain image was successfully waited: wait for
     /// any GPU work the callback may have submitted (successful or not), release
     /// the image (required for state to return to Idle) and end the frame
     /// empty. Returns any release error while still closing the frame.
+    ///
+    /// If the GPU idle wait fails, GPU work may still reference the image, so
+    /// it is not released: the swapchain is marked unusable, the frame is still
+    /// closed empty, and [`XrGpuError::SwapchainState`] is returned so the
+    /// caller recreates the swapchain.
     fn abort_waited_frame(&mut self, display_time: openxr::Time) -> Result<(), XrGpuError> {
         if let Err(error) = self.swapchain.wait_gpu_idle() {
             log::error!(
-                "waiting for GPU idle before releasing the swapchain image failed: {error}"
+                "waiting for GPU idle before releasing the swapchain image failed: {error}; marking the swapchain unusable without releasing the image"
             );
+            self.swapchain.mark_broken();
+            self.end_empty_frame_best_effort(display_time);
+            return Err(self.swapchain.broken_error());
         }
         let release_result = self.swapchain.release_image();
         self.end_empty_frame_best_effort(display_time);
@@ -829,5 +1002,32 @@ mod view_config_tests {
         ] {
             assert!(!state_allows_render(state), "{state:?} must skip rendering");
         }
+    }
+
+    #[test]
+    fn wait_timeout_retry_is_bounded_by_attempts_and_wall_clock() {
+        assert_eq!(
+            wait_timeout_retry(1, Duration::ZERO),
+            WaitTimeoutRetry::Retry
+        );
+        assert_eq!(
+            wait_timeout_retry(MAX_WAIT_IMAGE_TIMEOUTS - 1, Duration::from_millis(1)),
+            WaitTimeoutRetry::Retry
+        );
+        assert_eq!(
+            wait_timeout_retry(MAX_WAIT_IMAGE_TIMEOUTS, Duration::ZERO),
+            WaitTimeoutRetry::GiveUp
+        );
+        assert_eq!(
+            wait_timeout_retry(1, WAIT_IMAGE_TIMEOUT_BUDGET),
+            WaitTimeoutRetry::GiveUp
+        );
+        assert_eq!(
+            wait_timeout_retry(
+                MAX_WAIT_IMAGE_TIMEOUTS,
+                WAIT_IMAGE_TIMEOUT_BUDGET + Duration::from_secs(1)
+            ),
+            WaitTimeoutRetry::GiveUp
+        );
     }
 }

@@ -446,6 +446,23 @@ fn wait_state_transition(
     }
 }
 
+/// Mark the swapchain broken and build the recoverable `SwapchainState` error
+/// returned for the first failed wait or release.
+///
+/// Callers (the frame driver and the game runtime) recreate the swapchain only
+/// on [`XrGpuError::SwapchainState`], so failures that poison the swapchain
+/// must not be surfaced as a raw OpenXR error.
+fn mark_broken_after_failure(
+    state: &mut AcquireState,
+    operation: &str,
+    result: openxr::sys::Result,
+) -> XrGpuError {
+    *state = AcquireState::Broken;
+    XrGpuError::SwapchainState(format!(
+        "{operation} failed with {result}; swapchain is unusable and must be recreated"
+    ))
+}
+
 fn raw_acquire_swapchain_image(
     swapchain: &mut openxr::Swapchain<openxr::Vulkan>,
 ) -> Result<u32, openxr::sys::Result> {
@@ -825,8 +842,18 @@ impl XrStereoSwapchain {
 
     pub(crate) fn broken_error(&self) -> XrGpuError {
         XrGpuError::SwapchainState(
-            "swapchain is unusable after a failed wait_image or release_image; recreate it".into(),
+            "swapchain is unusable after a failed wait_image/release_image or wait timeout; recreate it".into(),
         )
+    }
+
+    /// Mark the swapchain unusable without touching the OpenXR swapchain.
+    ///
+    /// Used by the frame driver when an acquired image cannot be waited for or
+    /// safely released (for example repeated `XR_TIMEOUT_EXPIRED` while the
+    /// image is still only acquired); all later acquire/wait/release calls
+    /// return [`XrGpuError::SwapchainState`] until the caller recreates it.
+    pub(crate) fn mark_broken(&mut self) {
+        self.state = AcquireState::Broken;
     }
 
     /// Acquire the next swapchain image without waiting for the compositor.
@@ -873,8 +900,9 @@ impl XrStereoSwapchain {
     /// `XR_TIMEOUT_EXPIRED` the swapchain stays in the acquired state and
     /// returns [`WaitImageOutcome::TimeoutExpired`], so the caller may retry
     /// `wait_image`. On any other error the swapchain is marked unusable (the
-    /// image cannot be released without a successful wait) and the OpenXR
-    /// error is returned.
+    /// image cannot be released without a successful wait) and the first
+    /// failure is reported as [`XrGpuError::SwapchainState`] so callers know to
+    /// recreate it; the underlying OpenXR result is included in the message.
     pub fn wait_image(
         &mut self,
         timeout: openxr::Duration,
@@ -887,10 +915,11 @@ impl XrStereoSwapchain {
                         self.state = next_state;
                         Ok(outcome)
                     }
-                    Err(error) => {
-                        self.state = AcquireState::Broken;
-                        Err(error.into())
-                    }
+                    Err(error) => Err(mark_broken_after_failure(
+                        &mut self.state,
+                        "xrWaitSwapchainImage",
+                        error,
+                    )),
                 }
             }
             AcquireState::Idle => Err(XrGpuError::SwapchainState(
@@ -905,9 +934,11 @@ impl XrStereoSwapchain {
 
     /// Release the waited image back to the compositor.
     ///
-    /// If OpenXR reports an error, the swapchain is marked unusable and must
-    /// be recreated. Uses the raw `xrReleaseSwapchainImage` entry point to
-    /// match the raw wait/acquire path (no `openxr` wrapper `waited` flag).
+    /// If OpenXR reports an error, the swapchain is marked unusable and the
+    /// first failure is reported as [`XrGpuError::SwapchainState`] so callers
+    /// know to recreate it; the underlying OpenXR result is included in the
+    /// message. Uses the raw `xrReleaseSwapchainImage` entry point to match the
+    /// raw wait/acquire path (no `openxr` wrapper `waited` flag).
     pub fn release_image(&mut self) -> Result<(), XrGpuError> {
         match self.state {
             AcquireState::Waited(_) => {
@@ -916,8 +947,11 @@ impl XrStereoSwapchain {
                     self.state = AcquireState::Idle;
                     Ok(())
                 } else {
-                    self.state = AcquireState::Broken;
-                    Err(result.into())
+                    Err(mark_broken_after_failure(
+                        &mut self.state,
+                        "xrReleaseSwapchainImage",
+                        result,
+                    ))
                 }
             }
             AcquireState::Idle => Err(XrGpuError::SwapchainState(
@@ -1277,6 +1311,28 @@ mod geometry_and_format_tests {
             wait_state_transition(state, 3, openxr::sys::Result::ERROR_SESSION_LOST),
             Err(openxr::sys::Result::ERROR_SESSION_LOST)
         );
+    }
+
+    #[test]
+    fn first_wait_or_release_failure_marks_broken_and_returns_swapchain_state() {
+        let mut state = AcquireState::Acquired(4);
+        let failure = wait_state_transition(state, 4, openxr::sys::Result::ERROR_SESSION_LOST)
+            .expect_err("session loss must fail the wait");
+        let error = mark_broken_after_failure(&mut state, "xrWaitSwapchainImage", failure);
+        assert_eq!(state, AcquireState::Broken);
+        assert!(matches!(error, XrGpuError::SwapchainState(_)));
+        assert!(error.to_string().contains("xrWaitSwapchainImage"));
+        assert!(error.to_string().contains("recreate"));
+
+        let mut state = AcquireState::Waited(2);
+        let error = mark_broken_after_failure(
+            &mut state,
+            "xrReleaseSwapchainImage",
+            openxr::sys::Result::ERROR_SESSION_LOST,
+        );
+        assert_eq!(state, AcquireState::Broken);
+        assert!(matches!(error, XrGpuError::SwapchainState(_)));
+        assert!(error.to_string().contains("xrReleaseSwapchainImage"));
     }
 
     #[test]
