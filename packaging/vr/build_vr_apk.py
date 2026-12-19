@@ -17,9 +17,11 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import xml.sax.saxutils
 import zipfile
 from pathlib import Path
 
@@ -43,6 +45,16 @@ VERSION_NAME = "0.1.0-probe"
 PLATFORM = "android-36"
 BUILD_TOOLS = "35.0.0"
 NDK = "28.2.13676358"
+FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
+PARITY_JAVA_PREFIX = "mods/horizon/src/test/java/dev/horizonlab/parity"
+EXPORTER_CLASS_PREFIXES = (
+    "server/dev/horizonlab/parity/",
+    "client/dev/horizonlab/parity/",
+)
+KIT_STATIC_ENTRIES = (
+    "research-lock.json",
+    "crates/horizon-prepare/src/exporters.rs",
+)
 
 STARLING_APPLICATION_ID = "dev.vrustcraft"
 STARLING_LABEL = "VRustCraft"
@@ -64,6 +76,7 @@ VARIANTS = {
         "build_std": False,
         "prepare_kit": False,
         "java_launchers": False,
+        "normalize_zip": False,
     },
     "starling": {
         "application_id": STARLING_APPLICATION_ID,
@@ -78,6 +91,8 @@ VARIANTS = {
         # Horizon/Starling's own on-device preparation assets: no Mojang files.
         "prepare_kit": True,
         "java_launchers": True,
+        # Normalize every ZIP entry's timestamp and permissions for reproducible Starling APKs.
+        "normalize_zip": True,
     },
 }
 
@@ -132,10 +147,101 @@ def sha1_file(path: Path):
     return digest.hexdigest()
 
 
+def valid_hex_digest(value, length: int) -> bool:
+    return (
+        isinstance(value, str)
+        and re.fullmatch(f"[0-9a-fA-F]{{{length}}}", value) is not None
+    )
+
+
+def valid_sha1(value) -> bool:
+    return valid_hex_digest(value, 40)
+
+
+def class_internal_name(data: bytes):
+    """Read a .class file's this_class name; None if the header is not valid class bytecode."""
+    if len(data) < 10 or data[:4] != b"\xca\xfe\xba\xbe":
+        return None
+    try:
+        major = int.from_bytes(data[6:8], "big")
+        if major < 45 or major > 100:
+            return None
+        count = int.from_bytes(data[8:10], "big")
+        if count < 1:
+            return None
+        offset = 10
+        utf8 = {}
+        class_refs = {}
+        index = 1
+        while index < count:
+            if offset >= len(data):
+                return None
+            tag = data[offset]
+            offset += 1
+            if tag == 1:
+                if offset + 2 > len(data):
+                    return None
+                length = int.from_bytes(data[offset:offset + 2], "big")
+                offset += 2
+                if offset + length > len(data):
+                    return None
+                utf8[index] = data[offset:offset + length].decode("utf-8")
+                offset += length
+            elif tag == 7:
+                if offset + 2 > len(data):
+                    return None
+                class_refs[index] = int.from_bytes(data[offset:offset + 2], "big")
+                offset += 2
+            elif tag in (8, 16, 19, 20):
+                offset += 2
+            elif tag == 15:
+                offset += 3
+            elif tag in (3, 4, 9, 10, 11, 12, 17, 18):
+                offset += 4
+            elif tag in (5, 6):
+                offset += 8
+                index += 1
+            else:
+                return None
+            if offset > len(data):
+                return None
+            index += 1
+        if offset + 6 > len(data):
+            return None
+        this_class = int.from_bytes(data[offset + 2:offset + 4], "big")
+        name_index = class_refs.get(this_class)
+        if name_index is None:
+            return None
+        result = utf8.get(name_index)
+        if not isinstance(result, str) or not result:
+            return None
+        return result
+    except (IndexError, UnicodeDecodeError):
+        return None
+
+
+def expected_exporter_class_name(relative_name: str):
+    if not relative_name.endswith(".class"):
+        return None
+    for prefix in EXPORTER_CLASS_PREFIXES:
+        if relative_name.startswith(prefix):
+            return "dev/horizonlab/parity/" + relative_name[len(prefix):-len(".class")]
+    return None
+
+
+def valid_exporter_class(relative_name: str, data: bytes) -> bool:
+    expected = expected_exporter_class_name(relative_name)
+    return expected is not None and class_internal_name(data) == expected
+
+
 def exporter_key(root: Path) -> str:
-    """horizon-prepare's bundle key (crates/horizon-prepare/src/exporters.rs `key`)."""
+    """horizon-prepare's bundle key (crates/horizon-prepare/src/exporters.rs `key`).
+
+    Like Rust, only ``mods/horizon/src/test/java/dev/horizonlab/parity`` Java sources
+    are hashed, with CR stripped from the compiler, sources and research-lock.json.
+    """
     compiler = root / "crates" / "horizon-prepare" / "src" / "exporters.rs"
-    parity = root / "mods" / "horizon" / "src" / "test" / "java"
+    parity = root / PARITY_JAVA_PREFIX
     lock = root / "research-lock.json"
     if not compiler.is_file() or not parity.is_dir() or not lock.is_file():
         sys.exit("build_vr_apk: prepare-kit sources are missing from the checkout")
@@ -155,6 +261,12 @@ def exporter_key(root: Path) -> str:
 
 
 def valid_exporters_bundle(root: Path):
+    """Mirror horizon-prepare's exporters.rs valid()/outputs() over the bundle directory.
+
+    Every .class file present on disk must be a Horizon class under the allowed
+    package with valid CAFEBABE bytecode, and manifest["classes"] must be the exact
+    map of all .class files on disk (no extra, missing or altered classes).
+    """
     bundle = root / "exporters"
     try:
         manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
@@ -162,26 +274,31 @@ def valid_exporters_bundle(root: Path):
         return None
     if not isinstance(manifest, dict) or not isinstance(manifest.get("key"), str):
         return None
+    key = manifest["key"]
+    if not re.fullmatch(r"[0-9a-f]{64}", key) or key != exporter_key(root):
+        return None
     classes = manifest.get("classes")
     if not isinstance(classes, dict) or not classes:
         return None
-    if manifest["key"] != exporter_key(root):
-        return None
-    for name, checksum in classes.items():
-        if (
-            not isinstance(name, str)
-            or not isinstance(checksum, str)
-            or not (
-                name.startswith("server/dev/horizonlab/parity/")
-                or name.startswith("client/dev/horizonlab/parity/")
-            )
-            or not name.endswith(".class")
-            or ".." in name.split("/")
-            or "\\" in name
+    actual = {}
+    try:
+        for path in sorted(
+            (p for p in bundle.rglob("*") if p.is_file() and p.suffix == ".class"),
+            key=lambda p: p.relative_to(bundle).as_posix(),
         ):
-            return None
-        path = bundle / name
-        if not path.is_file() or sha256_file(path) != checksum:
+            name = path.relative_to(bundle).as_posix()
+            if expected_exporter_class_name(name) is None:
+                return None
+            data = path.read_bytes()
+            if not valid_exporter_class(name, data):
+                return None
+            actual[name] = hashlib.sha256(data).hexdigest()
+    except OSError:
+        return None
+    if not actual or classes != actual:
+        return None
+    for checksum in classes.values():
+        if not valid_hex_digest(checksum, 64):
             return None
     return manifest
 
@@ -191,10 +308,17 @@ def cached_exporter_inputs_ready(root: Path) -> bool:
     try:
         pins = json.loads((root / "research-lock.json").read_text(encoding="utf-8"))["minecraft"]
         version = pins["version"]
+        if not isinstance(version, str) or not version:
+            return False
+        if not valid_sha1(pins["manifest_sha1"]):
+            return False
         accepted = [pins["manifest_sha1"], *pins.get("accepted_manifest_sha1", [])]
+        if not all(valid_sha1(checksum) for checksum in accepted):
+            return False
         home = root / ".local" / "android-exporter-inputs"
         manifest = home / "versions" / version / f"{version}.json"
-        if sha1_file(manifest) not in accepted:
+        manifest_hash = sha1_file(manifest)
+        if not manifest_hash or manifest_hash not in accepted:
             return False
         data = json.loads(manifest.read_text(encoding="utf-8"))
         jars = {
@@ -203,17 +327,32 @@ def cached_exporter_inputs_ready(root: Path) -> bool:
         }
         for name, path in jars.items():
             item = data["downloads"][name]
-            if item["sha1"] != pins[name + "_sha1"] or sha1_file(path) != item["sha1"]:
+            expected = item.get("sha1")
+            pinned = pins[name + "_sha1"]
+            if not (
+                valid_sha1(expected)
+                and valid_sha1(pinned)
+                and expected == pinned
+                and sha1_file(path) == expected
+            ):
                 return False
         for library in data.get("libraries", []):
             artifact = library.get("downloads", {}).get("artifact")
             if not artifact:
                 continue
+            expected = artifact.get("sha1")
+            if not valid_sha1(expected):
+                return False
             relative = artifact["path"]
-            if relative.startswith("/") or "\\" in relative or ".." in relative.split("/"):
+            if (
+                not isinstance(relative, str)
+                or relative.startswith("/")
+                or "\\" in relative
+                or ".." in relative.split("/")
+            ):
                 return False
             path = home / "libraries" / relative
-            if sha1_file(path) != artifact.get("sha1"):
+            if sha1_file(path) != expected:
                 return False
         return True
     except (OSError, KeyError, TypeError, ValueError):
@@ -251,26 +390,41 @@ def ensure_exporters_bundle(root: Path) -> dict:
 
 
 def build_prepare_kit(root: Path, manifest: dict, destination: Path) -> Path:
-    """assets/prepare-kit.zip: Horizon/Starling's own exporter sources, pins and classes."""
-    builder = android_builder()
+    """assets/prepare-kit.zip: Horizon/Starling's own exporter sources, pins and classes.
+
+    Only dev/horizonlab/parity Java sources and verified Horizon exporter classes are
+    accepted (no Mojang jars/assets, no .java/.class outside the parity package). Entries
+    are sorted and get fixed timestamps/permissions; the exporter key strips CR before
+    hashing (same as Rust), while compression bytes still depend on the host zlib.
+    """
     entries = []
-    for entry in builder.PREPARE_KIT:
-        path = root / entry
-        if not path.exists():
-            sys.exit(f"build_vr_apk: prepare-kit source {path} not found")
-        files = (
-            sorted(
-                (p for p in path.rglob("*.java") if p.is_file()),
-                key=lambda p: p.relative_to(root).as_posix(),
-            )
-            if path.is_dir()
-            else [path]
-        )
-        for file in files:
-            entries.append((file.relative_to(root).as_posix(), file))
-    entries.append(("exporters/manifest.json", root / "exporters" / "manifest.json"))
+    for name in KIT_STATIC_ENTRIES:
+        source = root / name
+        if not source.is_file():
+            sys.exit(f"build_vr_apk: prepare-kit source {source} not found")
+        entries.append((name, source))
+    parity = root / PARITY_JAVA_PREFIX
+    if not parity.is_dir():
+        sys.exit(f"build_vr_apk: prepare-kit source directory {parity} not found")
+    for file in sorted(
+        (p for p in parity.rglob("*.java") if p.is_file()),
+        key=lambda p: p.relative_to(root).as_posix(),
+    ):
+        relative = file.relative_to(root).as_posix()
+        if not relative.startswith(PARITY_JAVA_PREFIX + "/"):
+            sys.exit(f"build_vr_apk: Java source outside {PARITY_JAVA_PREFIX}: {relative!r}")
+        entries.append((relative, file))
+    bundle = root / "exporters"
+    actual_classes = {
+        path.relative_to(bundle).as_posix(): path
+        for path in sorted(bundle.rglob("*.class"))
+        if path.is_file()
+    }
+    if set(actual_classes) != set(manifest["classes"]):
+        sys.exit("build_vr_apk: exporters directory does not match its manifest")
+    entries.append(("exporters/manifest.json", bundle / "manifest.json"))
     for name in sorted(manifest["classes"]):
-        entries.append((f"exporters/{name}", root / "exporters" / name))
+        entries.append((f"exporters/{name}", bundle / name))
     entries.sort(key=lambda item: item[0])
     names = [name for name, _ in entries]
     if len(set(names)) != len(names):
@@ -283,22 +437,28 @@ def build_prepare_kit(root: Path, manifest: dict, destination: Path) -> Path:
             or not source.is_file()
         ):
             sys.exit(f"build_vr_apk: invalid prepare-kit entry {name!r}")
-        if name.endswith((".jar", ".class")) and not (
-            name.startswith(
-                (
-                    "exporters/server/dev/horizonlab/parity/",
-                    "exporters/client/dev/horizonlab/parity/",
-                )
-            )
-            and name.endswith(".class")
+        if name.endswith(".jar"):
+            sys.exit(f"build_vr_apk: refusing jar in prepare-kit: {name!r}")
+        if name.endswith(".java") and not name.startswith(PARITY_JAVA_PREFIX + "/"):
+            sys.exit(f"build_vr_apk: refusing Java source outside parity: {name!r}")
+        if name.endswith(".class"):
+            if not name.startswith("exporters/"):
+                sys.exit(f"build_vr_apk: refusing non-Horizon prepare-kit entry {name!r}")
+            relative = name[len("exporters/"):]
+            if not valid_exporter_class(relative, source.read_bytes()):
+                sys.exit(f"build_vr_apk: invalid Horizon exporter class {name!r}")
+        elif not (
+            name in KIT_STATIC_ENTRIES
+            or name == "exporters/manifest.json"
+            or (name.startswith(PARITY_JAVA_PREFIX + "/") and name.endswith(".java"))
         ):
-            sys.exit(f"build_vr_apk: refusing non-Horizon prepare-kit entry {name!r}")
+            sys.exit(f"build_vr_apk: refusing unexpected prepare-kit entry {name!r}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_suffix(".zip.tmp")
     temporary.unlink(missing_ok=True)
     with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as kit:
         for name, source in entries:
-            info = zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0))
+            info = zipfile.ZipInfo(name, FIXED_ZIP_TIME)
             info.compress_type = zipfile.ZIP_DEFLATED
             info.create_system = 3
             info.external_attr = 0o100644 << 16
@@ -360,18 +520,50 @@ def tool(directory: Path, name: str) -> Path:
     sys.exit(f"build_vr_apk: {name} not found in {directory}")
 
 
+def ndk_revision(ndk: Path):
+    props = ndk / "source.properties"
+    if not props.is_file():
+        return None
+    try:
+        for line in props.read_text(encoding="utf-8").splitlines():
+            if line.replace(" ", "").startswith("Pkg.Revision="):
+                return line.split("=", 1)[1].strip()
+    except OSError:
+        return None
+    return None
+
+
+def require_ndk(path: Path, origin: str) -> Path:
+    if not (path / "toolchains").is_dir():
+        sys.exit(
+            f"build_vr_apk: {origin} points at {path}, which is not an Android NDK; "
+            f"NDK {NDK} is required"
+        )
+    revision = ndk_revision(path)
+    if revision != NDK:
+        sys.exit(
+            f"build_vr_apk: Android NDK {NDK} is required for VR builds, but {path} "
+            f"reports {revision or 'no Pkg.Revision'}. Install NDK {NDK} and point "
+            f"ANDROID_NDK_HOME at it; other NDK versions are not accepted."
+        )
+    return path
+
+
 def ndk_dir(sdk: Path) -> Path:
     env = os.environ.get("ANDROID_NDK_HOME")
-    if env and (Path(env) / "toolchains").is_dir():
-        return Path(env)
+    if env:
+        return require_ndk(Path(env), "ANDROID_NDK_HOME")
     pinned = sdk / "ndk" / NDK
     if pinned.is_dir():
-        return pinned
-    candidates = sorted((sdk / "ndk").glob("*"), key=lambda p: p.name)
-    if candidates:
-        print(f"build_vr_apk: NDK {NDK} not found, using {candidates[-1]}", flush=True)
-        return candidates[-1]
-    sys.exit("build_vr_apk: Android NDK not found (set ANDROID_NDK_HOME)")
+        return require_ndk(pinned, "Android SDK ndk directory")
+    root = sdk / "ndk"
+    found = sorted(p.name for p in root.glob("*") if p.is_dir()) if root.is_dir() else []
+    listing = ", ".join(found) if found else "none"
+    sys.exit(
+        f"build_vr_apk: Android NDK {NDK} is required at {pinned} (found under "
+        f"{root}: {listing}). Install NDK {NDK} or set ANDROID_NDK_HOME to it; "
+        "other NDK versions are not accepted."
+    )
 
 
 def run(*args, env=None, capture=False, cwd=None):
@@ -475,17 +667,54 @@ def strip_library(ndk: Path, src: Path, dst: Path, strip_flag: str):
     run(strip, strip_flag, dst)
 
 
+def xml_attribute(value: str, what: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    ):
+        sys.exit(f"build_vr_apk: invalid {what}: {value!r}")
+    return xml.sax.saxutils.escape(value, {'"': "&quot;", "'": "&apos;"})
+
+
+def validate_manifest_values(application_id: str, label: str, lib_name: str) -> None:
+    xml_attribute(label, "--label")
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+", application_id):
+        sys.exit(f"build_vr_apk: invalid --application-id: {application_id!r}")
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", lib_name):
+        sys.exit(f"build_vr_apk: invalid application lib_name: {lib_name!r}")
+
+
 def write_manifest(out: Path, template: str, application_id: str, label: str,
                    lib_name: str) -> Path:
     source = HERE / template
     if not source.is_file():
         sys.exit(f"build_vr_apk: manifest template {source} not found")
+    validate_manifest_values(application_id, label, lib_name)
     manifest = source.read_text(encoding="utf-8")
-    manifest = manifest.replace("@APPLICATION_ID@", application_id).replace("@LABEL@", label)
-    manifest = manifest.replace("@LIB_NAME@", lib_name)
+    values = {
+        "@APPLICATION_ID@": xml_attribute(application_id, "--application-id"),
+        "@LABEL@": xml_attribute(label, "--label"),
+        "@LIB_NAME@": xml_attribute(lib_name, "lib_name"),
+    }
+    # Single-pass substitution: label/application-id text containing another placeholder
+    # cannot be expanded a second time, and every value is XML-escaped.
+    manifest = re.sub(
+        r"@(?:APPLICATION_ID|LABEL|LIB_NAME)@",
+        lambda match: values[match.group(0)],
+        manifest,
+    )
     path = out / "AndroidManifest.xml"
     path.write_text(manifest, encoding="utf-8")
     return path
+
+
+def normalized_zip_info(name: str, compress_type: int) -> zipfile.ZipInfo:
+    info = zipfile.ZipInfo(name, FIXED_ZIP_TIME)
+    info.compress_type = compress_type
+    info.create_system = 3
+    info.external_attr = 0o100644 << 16
+    return info
 
 
 def package_apk(profile: str, out: Path, sdk: Path, ndk: Path, env: dict,
@@ -517,7 +746,10 @@ def package_apk(profile: str, out: Path, sdk: Path, ndk: Path, env: dict,
         sys.exit(f"build_vr_apk: vendored OpenXR loader changed (sha256 {loader_sha})")
     shutil.copyfile(vendor, staged / "libopenxr_loader.so")
 
-    # Rust's Android std needs no shared libc++; copy it only if a dependency asks for it.
+    # Rust's Android std needs no shared libc++; copy it only if the game library asks for it.
+    # Starling additionally always packages libc++_shared.so below for the Java launchers:
+    # they dlopen it first because the downloaded JDK libraries need it and do not carry it,
+    # even though libhorizon_android.so does not list it in NEEDED.
     needed = read_needed(ndk, staged_lib)
     if "libc++_shared.so" in needed:
         sysroot = ndk / "toolchains" / "llvm" / "prebuilt" / "linux-x86_64" / "sysroot"
@@ -532,6 +764,14 @@ def package_apk(profile: str, out: Path, sdk: Path, ndk: Path, env: dict,
         assets_dir = stage_starling_assets(out)
     if settings["java_launchers"]:
         stage_java_launchers(ndk, out, staged)
+        if not (staged / "libc++_shared.so").is_file():
+            sys.exit("build_vr_apk: libc++_shared.so missing after building Starling launchers")
+        print(
+            "build_vr_apk: lib/arm64-v8a/libc++_shared.so is always packaged in Starling "
+            "for libstarling_java.so/libstarling_javac.so (dlopen at runtime), even though "
+            f"lib{lib_name}.so does not declare it NEEDED",
+            flush=True,
+        )
 
     manifest = write_manifest(out, settings["manifest"], application_id, label, lib_name)
     base = out / "base.apk"
@@ -548,11 +788,32 @@ def package_apk(profile: str, out: Path, sdk: Path, ndk: Path, env: dict,
     run(*link, env=env)
 
     unsigned = out / "unsigned.apk"
-    shutil.copyfile(base, unsigned)
-    with zipfile.ZipFile(unsigned, "a") as apk:
-        # Stored uncompressed so zipalign -P 16 can page-align the shared objects in the APK.
-        for lib in sorted(staged.iterdir()):
-            apk.write(lib, f"lib/{ABI}/{lib.name}", compress_type=zipfile.ZIP_STORED)
+    if settings["normalize_zip"]:
+        # Rewrite every entry with fixed timestamps/permissions and a deterministic order so
+        # identical inputs/toolchain produce the same APK bytes. zipalign/apksigner preserve
+        # these entry timestamps while re-aligning and signing.
+        unsigned.unlink(missing_ok=True)
+        with zipfile.ZipFile(base) as base_zip, zipfile.ZipFile(unsigned, "w") as apk:
+            for info in base_zip.infolist():
+                if info.is_dir():
+                    directory = normalized_zip_info(info.filename, zipfile.ZIP_STORED)
+                    directory.external_attr = (0o040755 << 16) | 0x10
+                    apk.writestr(directory, b"")
+                else:
+                    entry = normalized_zip_info(info.filename, info.compress_type)
+                    apk.writestr(entry, base_zip.read(info))
+            # Stored uncompressed so zipalign -P 16 can page-align the shared objects in the APK.
+            for lib in sorted(staged.iterdir()):
+                if not lib.is_file():
+                    continue
+                entry = normalized_zip_info(f"lib/{ABI}/{lib.name}", zipfile.ZIP_STORED)
+                apk.writestr(entry, lib.read_bytes())
+    else:
+        shutil.copyfile(base, unsigned)
+        with zipfile.ZipFile(unsigned, "a") as apk:
+            # Stored uncompressed so zipalign -P 16 can page-align the shared objects in the APK.
+            for lib in sorted(staged.iterdir()):
+                apk.write(lib, f"lib/{ABI}/{lib.name}", compress_type=zipfile.ZIP_STORED)
 
     aligned = out / "aligned.apk"
     run(tool(build_tools, "zipalign"), "-P", "16", "-f", "4", unsigned, aligned, env=env)

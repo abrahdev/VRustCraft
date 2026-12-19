@@ -26,8 +26,13 @@
         </intent>
     </queries>
 
+    <!-- The app keeps sign-in tokens/refresh tokens, so cloud backup and device transfer stay off.
+         allowBackup=false covers API 31+ (dataExtractionRules is unnecessary with backups off);
+         fullBackupContent=false keeps pre-31 backup off as well. Never set android:debuggable. -->
     <application
         android:label="@LABEL@"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
         android:hasCode="false"
         android:isGame="true"
         android:appCategory="game"
