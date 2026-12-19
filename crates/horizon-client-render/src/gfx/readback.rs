@@ -22,26 +22,39 @@ impl Readback {
     /// `surface`, in the frame's `format`: `None` unless that differs from the
     /// swapchain's, or the frame is read back (`screenshot`) and the image
     /// cannot be copied from.
+    ///
+    /// `layered_target` says `surface` is a multi-layer VR eye image the frame draws
+    /// through one single-layer view: a screenshot then always gets its own 2D texture
+    /// so the current eye layer is read back (not layer 0 of the whole array) and can
+    /// be drawn onto that layer view afterwards.
     pub fn target(
         &mut self,
         device: &wgpu::Device,
         surface: &wgpu::Texture,
         format: wgpu::TextureFormat,
         screenshot: bool,
+        layered_target: bool,
     ) -> Option<wgpu::Texture> {
         if format == surface.format().remove_srgb_suffix()
-            && (!screenshot || surface.usage().contains(wgpu::TextureUsages::COPY_SRC))
+            && (!screenshot
+                || (!layered_target && surface.usage().contains(wgpu::TextureUsages::COPY_SRC)))
         {
             return None;
         }
+        // One 2D layer even when `surface` is a multi-layer VR eye image: the frame's own
+        // passes, `copy_frame` and the single-layer `present_to_view` blit all target 2D.
+        let size = wgpu::Extent3d {
+            depth_or_array_layers: 1,
+            ..surface.size()
+        };
         if self
             .texture
             .as_ref()
-            .is_none_or(|t| t.size() != surface.size() || t.format() != format)
+            .is_none_or(|t| t.size() != size || t.format() != format)
         {
             self.texture = Some(device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Horizon screenshot frame"),
-                size: surface.size(),
+                size,
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -60,16 +73,23 @@ impl Readback {
     /// clipped and rounded as an 8-bit frame holds it, for what draws over it from here on
     /// (`Renderer::overlay_format`): `surface` itself, or, for a screenshot it can't be copied
     /// from, a texture of its own that `present` then draws there.
+    ///
+    /// `layered_target` says `surface` is a VR eye image drawn through one single-layer view:
+    /// finishing always goes through a single-layer 2D texture of its own (never a default
+    /// `D2Array` view of `surface`) that `present_to_view` then draws onto the eye's layer view.
     pub fn finish(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         surface: &wgpu::Texture,
         screenshot: bool,
+        layered_target: bool,
     ) -> Option<wgpu::Texture> {
         let frame = self.texture.clone().filter(|_| self.drawn)?;
         let format = surface.format().remove_srgb_suffix();
-        let target = if !screenshot || surface.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+        let target = if !layered_target
+            && (!screenshot || surface.usage().contains(wgpu::TextureUsages::COPY_SRC))
+        {
             self.drawn = false;
             surface.clone()
         } else {
@@ -96,6 +116,19 @@ impl Readback {
         Some(target)
     }
 
+    /// Abandons a frame `target` marked drawn if its passes fail before `present`: a later
+    /// frame drawing straight into the destination must not get this stale texture blitted
+    /// over it.
+    pub fn abandon(&mut self) {
+        self.drawn = false;
+        self.finished = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_pending_frame(&self) -> bool {
+        self.drawn || self.finished.is_some()
+    }
+
     /// Draws the frame `target` (or `finish`) gave onto the swapchain image `surface`; nothing
     /// when this frame drew straight into it.
     pub fn present(
@@ -104,14 +137,35 @@ impl Readback {
         encoder: &mut wgpu::CommandEncoder,
         surface: &wgpu::Texture,
     ) {
-        let finished = self.finished.take();
+        if !self.drawn {
+            return;
+        }
+        let format = surface.format().remove_srgb_suffix();
+        let target = surface.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(format),
+            ..Default::default()
+        });
+        self.present_to_view(device, encoder, &target, format);
+    }
+
+    /// Draws the frame `target` (or `finish`) gave onto a specific view `target` in `format`
+    /// (for a VR eye target, its single-layer `D2` eye view); nothing when this frame drew
+    /// straight into the destination.
+    pub fn present_to_view(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+    ) {
         if !std::mem::take(&mut self.drawn) {
             return;
         }
+        let finished = self.finished.take();
         let Some(texture) = finished.or_else(|| self.texture.clone()) else {
             return;
         };
-        self.draw_onto(device, encoder, &texture, surface);
+        self.blit(device, encoder, &texture, target, format);
     }
 
     /// Draws `frame` onto the swapchain image (or offscreen target) `surface`.
@@ -205,10 +259,18 @@ mod tests {
 
     fn clear(encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture, color: wgpu::Color) {
         let view = texture.create_view(&Default::default());
+        clear_view(encoder, &view, color);
+    }
+
+    fn clear_view(
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        color: wgpu::Color,
+    ) {
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
+                view,
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
@@ -232,6 +294,49 @@ mod tests {
         let row = 70usize * 4;
         let last = row.next_multiple_of(256) * 2 + row - 4;
         pixels[last..last + 4].to_vec()
+    }
+
+    fn layer_last_pixel(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        layer: u32,
+    ) -> Vec<u8> {
+        let row = crate::gfx::padded_row(70) as usize;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("layer readback"),
+            size: (row * 3) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: layer,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row as u32),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: 70,
+                height: 3,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        last_pixel(device, &buffer)
     }
 
     /// The renderer's screenshot path on a surface like OpenGL's (#3510): the
@@ -271,7 +376,7 @@ mod tests {
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let mut encoder = device.create_command_encoder(&Default::default());
             let frame = readback
-                .target(&device, &surface, F, true)
+                .target(&device, &surface, F, true, false)
                 .unwrap_or_else(|| surface.clone());
             clear(&mut encoder, &frame, color);
             let buffer = crate::gfx::copy_frame(&device, &mut encoder, &frame, [70, 3]);
@@ -305,9 +410,17 @@ mod tests {
             &device,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         );
-        assert!(readback.target(&device, &readable, F, true).is_none());
+        assert!(
+            readback
+                .target(&device, &readable, F, true, false)
+                .is_none()
+        );
         let surface = texture(&device, wgpu::TextureUsages::RENDER_ATTACHMENT);
-        assert!(readback.target(&device, &surface, F, false).is_none());
+        assert!(
+            readback
+                .target(&device, &surface, F, false, false)
+                .is_none()
+        );
         assert!(readback.texture.is_none() && !readback.drawn);
     }
 
@@ -327,7 +440,9 @@ mod tests {
         let mut readback = Readback::default();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut encoder = device.create_command_encoder(&Default::default());
-        let frame = readback.target(device, &surface, format, false).unwrap();
+        let frame = readback
+            .target(device, &surface, format, false, false)
+            .unwrap();
         assert_eq!(frame.format(), format);
         clear(&mut encoder, &frame, color);
         let copy = readback.unorm_copy(device, &mut encoder, &frame, F);
@@ -438,11 +553,11 @@ mod tests {
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let mut encoder = device.create_command_encoder(&Default::default());
             let frame = readback
-                .target(&device, &surface, float, screenshot)
+                .target(&device, &surface, float, screenshot, false)
                 .unwrap();
             clear(&mut encoder, &frame, color);
             let finished = readback
-                .finish(&device, &mut encoder, &surface, screenshot)
+                .finish(&device, &mut encoder, &surface, screenshot, false)
                 .unwrap();
             assert_eq!(finished.format(), F);
             let own = screenshot && usage.is_empty();
@@ -463,5 +578,199 @@ mod tests {
             }
             assert!(!readback.drawn && readback.finished.is_none());
         }
+    }
+
+    /// A layered VR eye target always finishes on its own single-layer 2D texture (never a
+    /// default `D2Array` view of `surface`), and `present_to_view` puts that frame on the
+    /// chosen eye layer only.
+    #[test]
+    #[ignore = "daily"]
+    fn a_layered_eye_target_finishes_on_a_2d_frame_and_presents_to_its_layer() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let frame_format = wgpu::TextureFormat::Rgba16Float;
+        let color = wgpu::Color {
+            r: 1.5,
+            g: 0.2,
+            b: -0.5,
+            a: 1.0,
+        };
+        let marker_color = wgpu::Color {
+            r: 1.0,
+            g: 0.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        for (usage, screenshot) in [
+            (
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                false,
+            ),
+            (
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                true,
+            ),
+            (
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                false,
+            ),
+            (
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                true,
+            ),
+        ] {
+            let surface = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("layered eye target"),
+                size: wgpu::Extent3d {
+                    width: 70,
+                    height: 3,
+                    depth_or_array_layers: 2,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: F,
+                usage,
+                view_formats: &[],
+            });
+            let layer_view = |layer: u32| {
+                surface.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: layer,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            };
+            let (left, right) = (layer_view(0), layer_view(1));
+            let mut readback = Readback::default();
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let frame = readback
+                .target(&device, &surface, frame_format, screenshot, true)
+                .unwrap();
+            assert_eq!(frame.depth_or_array_layers(), 1);
+            clear_view(&mut encoder, &left, marker_color);
+            clear_view(&mut encoder, &right, marker_color);
+            clear(&mut encoder, &frame, color);
+            let finished = readback
+                .finish(&device, &mut encoder, &surface, screenshot, true)
+                .unwrap();
+            assert_eq!(finished.format(), F);
+            assert_eq!(
+                finished.size(),
+                wgpu::Extent3d {
+                    width: 70,
+                    height: 3,
+                    depth_or_array_layers: 1,
+                }
+            );
+            assert_ne!(finished, surface);
+            assert!(readback.drawn && readback.finished.is_some());
+            readback.present_to_view(&device, &mut encoder, &left, F);
+            queue.submit([encoder.finish()]);
+            if let Some(error) = pollster::block_on(scope.pop()) {
+                panic!("{usage:?} {screenshot}: {error}");
+            }
+            if usage.contains(wgpu::TextureUsages::COPY_SRC) {
+                assert_eq!(
+                    layer_last_pixel(&device, &queue, &surface, 0),
+                    [0, 51, 255, 255]
+                );
+                assert_eq!(
+                    layer_last_pixel(&device, &queue, &surface, 1),
+                    [255, 0, 255, 255]
+                );
+            } else {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let buffer = crate::gfx::copy_frame(&device, &mut encoder, &finished, [70, 3]);
+                queue.submit([encoder.finish()]);
+                assert_eq!(last_pixel(&device, &buffer), [0, 51, 255, 255]);
+            }
+            assert!(!readback.has_pending_frame());
+        }
+    }
+
+    /// A screenshot readback abandoned after its frame failed is not presented over a
+    /// later frame that draws straight into the layer.
+    #[test]
+    #[ignore = "daily"]
+    fn an_abandoned_screenshot_is_not_presented_to_a_later_frame() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let surface = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("layered eye target"),
+            size: wgpu::Extent3d {
+                width: 70,
+                height: 3,
+                depth_or_array_layers: 2,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: F,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let layer_view = |layer: u32| {
+            surface.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: layer,
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
+        };
+        let (left, right) = (layer_view(0), layer_view(1));
+        let mut readback = Readback::default();
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let marker = wgpu::Color {
+            r: 1.0,
+            g: 0.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        let fresh = wgpu::Color {
+            r: 0.0,
+            g: 1.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        clear_view(&mut encoder, &left, marker);
+        clear_view(&mut encoder, &right, marker);
+        // A screenshot frame starts: `target` marks its 2D readback texture drawn.
+        let frame = readback.target(&device, &surface, F, true, true).unwrap();
+        assert_eq!(frame.depth_or_array_layers(), 1);
+        assert!(readback.has_pending_frame());
+        // The frame fails before drawing: abandon it.
+        readback.abandon();
+        assert!(!readback.has_pending_frame());
+        // The next frame draws straight into the right layer: `target` returns None and
+        // `present_to_view` has nothing stale to blit over the fresh pixels.
+        let direct = readback.target(&device, &surface, F, false, true);
+        assert!(direct.is_none());
+        clear_view(&mut encoder, &right, fresh);
+        readback.present_to_view(&device, &mut encoder, &right, F);
+        queue.submit([encoder.finish()]);
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            panic!("{error}");
+        }
+        assert_eq!(
+            layer_last_pixel(&device, &queue, &surface, 0),
+            [255, 0, 255, 255]
+        );
+        assert_eq!(
+            layer_last_pixel(&device, &queue, &surface, 1),
+            [0, 255, 0, 255]
+        );
     }
 }

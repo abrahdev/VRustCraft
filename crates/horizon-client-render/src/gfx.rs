@@ -1256,6 +1256,9 @@ pub struct Renderer {
     vr: bool,
     /// The eye `render_eye` is drawing right now (`views` uses it instead of the screen view).
     vr_eye: Option<View>,
+    /// The single-eye view `render_eye_to_view` draws into; `None` lets `draw_frame` make a
+    /// default view of the offscreen texture.
+    vr_eye_view: Option<wgpu::TextureView>,
     /// Depth target for a VR eye target whose size differs from `config`, cached by size
     /// across `render_eye` calls instead of made anew for every eye of every frame.
     vr_depth: Option<([u32; 2], wgpu::TextureView)>,
@@ -1287,7 +1290,9 @@ pub struct Renderer {
     reading: output::DisplayReading,
     /// The watch was just made: the settings' Auto values take what it reported.
     display_fresh: bool,
-    window: Arc<Window>,
+    /// The window this renderer was made for; `None` for a windowless VR renderer
+    /// (`Renderer::new_vr`), which draws only through `render_eye_to_view`.
+    window: Option<Arc<Window>>,
     pub device: wgpu::Device,
     /// The shader modules, layouts and pipelines kept for the next renderer on
     /// this device ([`reuse`]).
@@ -1732,6 +1737,10 @@ pub struct Renderer {
     post_effects: Option<crate::post_chain::PostEffects>,
     /// Where a screenshot's frame is drawn when the swapchain cannot be read back.
     readback: readback::Readback,
+    /// Test-only fault injection: fail the next `draw_frame` after it chose (and possibly
+    /// marked drawn) its readback target, to exercise abandoning a pending copy.
+    #[cfg(test)]
+    fail_next_draw_after_target: bool,
     pub info: wgpu::AdapterInfo,
     pub suspended: bool,
     /// Suspended without a window at all (`suspend`), not just minimized.
@@ -2346,8 +2355,18 @@ pub struct VrGpuInit {
     pub width: u32,
     pub height: u32,
 }
-/// Checks the eye format and size of a `VrGpuInit` (`render_eye`'s target contract): a
-/// non-sRGB format and a non-zero size within `max_side`, the device's texture limit.
+/// Whether `format` is one of the 8-bit non-sRGB UNORM color formats VR eyes render in:
+/// `Bgra8Unorm` or `Rgba8Unorm`. Float, 16-bit, depth/stencil and packed formats are
+/// refused rather than silently drawn or copied with the wrong texel size.
+fn is_vr_eye_format(format: wgpu::TextureFormat) -> bool {
+    matches!(
+        format,
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+    )
+}
+/// Checks the eye format and size of a `VrGpuInit` (`render_eye`'s target contract): an
+/// 8-bit non-sRGB UNORM color format (`Bgra8Unorm` or `Rgba8Unorm`), and a non-zero size
+/// within `max_side`, the device's texture limit.
 fn validate_vr_gpu(
     format: wgpu::TextureFormat,
     width: u32,
@@ -2357,6 +2376,13 @@ fn validate_vr_gpu(
     if format != format.remove_srgb_suffix() {
         return Err(format!(
             "VR GPU format {format:?} has an sRGB suffix; render_eye requires a non-sRGB format"
+        )
+        .into());
+    }
+    if !is_vr_eye_format(format) {
+        return Err(format!(
+            "VR GPU format {format:?} is not a supported eye format; render_eye requires an \
+             8-bit UNORM color format (Bgra8Unorm or Rgba8Unorm)"
         )
         .into());
     }
@@ -3000,6 +3026,7 @@ impl Renderer {
         self.prepared_ranges.clear();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn new(
         window: Arc<Window>,
         offscreen: bool,
@@ -3029,6 +3056,113 @@ impl Renderer {
         display: output::DisplayReading,
         // An external VR GPU (`VrGpuInit`): use its device and eye textures (`render_eye`)
         // instead of opening a device, making a window surface or presenting.
+        vr: Option<VrGpuInit>,
+    ) -> Result<Self> {
+        Self::create(
+            Some(window),
+            offscreen,
+            sprite_pixels,
+            sprite_size,
+            sprite_minimum_size,
+            layers,
+            sprite_mips,
+            animations,
+            hud_atlas,
+            glint,
+            glint_armor,
+            forcefield,
+            panorama_faces,
+            prepared,
+            previous,
+            boot,
+            api,
+            translucent_batching,
+            shader_pack,
+            settings,
+            request,
+            display,
+            vr,
+        )
+        .await
+    }
+
+    /// A VR renderer with no window: the same renderer as [`Self::new`], drawing only into the
+    /// external OpenXR eye targets through [`Self::render_eye`] / [`Self::render_eye_to_view`].
+    /// The flat path keeps using [`Self::new`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_vr(
+        sprite_pixels: &[u8],
+        sprite_size: u32,
+        sprite_minimum_size: u32,
+        layers: u32,
+        sprite_mips: &[crate::mipmap::Settings],
+        animations: &[SpriteAnimation],
+        hud_atlas: (&[u8], u32, u32),
+        glint: (&[u8], u32, u32),
+        glint_armor: (&[u8], u32, u32),
+        forcefield: (&[u8], u32),
+        panorama_faces: Arc<panorama::Faces>,
+        prepared: Option<PreparedTextures>,
+        api: GraphicsApi,
+        translucent_batching: bool,
+        shader_pack: bool,
+        settings: &crate::graphics::Graphics,
+        request: output::FrameRequest,
+        display: output::DisplayReading,
+        vr: VrGpuInit,
+    ) -> Result<Self> {
+        Self::create(
+            None,
+            true,
+            sprite_pixels,
+            sprite_size,
+            sprite_minimum_size,
+            layers,
+            sprite_mips,
+            animations,
+            hud_atlas,
+            glint,
+            glint_armor,
+            forcefield,
+            panorama_faces,
+            prepared,
+            None,
+            None,
+            api,
+            translucent_batching,
+            shader_pack,
+            settings,
+            request,
+            display,
+            Some(vr),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create(
+        window: Option<Arc<Window>>,
+        offscreen: bool,
+        sprite_pixels: &[u8],
+        sprite_size: u32,
+        sprite_minimum_size: u32,
+        layers: u32,
+        sprite_mips: &[crate::mipmap::Settings],
+        animations: &[SpriteAnimation],
+        hud_atlas: (&[u8], u32, u32),
+        glint: (&[u8], u32, u32),
+        glint_armor: (&[u8], u32, u32),
+        forcefield: (&[u8], u32),
+        panorama_faces: Arc<panorama::Faces>,
+        prepared: Option<PreparedTextures>,
+        previous: Option<&Self>,
+        boot: Option<boot::Lent>,
+        api: GraphicsApi,
+        translucent_batching: bool,
+        shader_pack: bool,
+        settings: &crate::graphics::Graphics,
+        request: output::FrameRequest,
+        display: output::DisplayReading,
         vr: Option<VrGpuInit>,
     ) -> Result<Self> {
         let vr_mode = vr.is_some();
@@ -3110,7 +3244,12 @@ impl Renderer {
                                     .take();
                                 Some(match spare {
                                     Some(surface) => surface,
-                                    None => renderer.instance.create_surface(window.clone())?,
+                                    None => {
+                                        let window = window.as_ref().ok_or(
+                                            "replacing a renderer without a window cannot make a surface",
+                                        )?;
+                                        renderer.instance.create_surface(window.clone())?
+                                    }
                                 })
                             },
                             instance: renderer.instance.clone(),
@@ -3123,7 +3262,10 @@ impl Renderer {
                     }
                     None => {
                         let _step = crate::spans::startup::step("renderer.open_device");
-                        open_device(&window, offscreen, api, layers).await?
+                        let window = window.as_ref().ok_or(
+                            "a renderer without VrGpuInit or a window cannot open a device",
+                        )?;
+                        open_device(window, offscreen, api, layers).await?
                     }
                 },
             },
@@ -3134,7 +3276,14 @@ impl Renderer {
         let info = adapter.get_info();
         surface_setup::log_sprite_split(&info, split, layers);
         crate::graphics::suggest_reduced_far_detail(crate::graphics::lod_capped(&info));
-        let size = vr_size.unwrap_or_else(|| window.inner_size());
+        let size = match vr_size {
+            Some(size) => size,
+            None => window
+                .as_ref()
+                .map_or(winit::dpi::PhysicalSize::new(1, 1), |window| {
+                    window.inner_size()
+                }),
+        };
         let max_side = device.limits().max_texture_dimension_2d;
         let configured = match (&surface, configured) {
             (Some(_), Some(configured)) => Some(configured),
@@ -5482,6 +5631,7 @@ impl Renderer {
             offscreen,
             vr: vr_mode,
             vr_eye: None,
+            vr_eye_view: None,
             vr_depth: None,
             in_flight: std::collections::VecDeque::new(),
             paced_elsewhere: false,
@@ -5760,6 +5910,8 @@ impl Renderer {
             menu_blur: None,
             post_effects: None,
             readback: readback::Readback::default(),
+            #[cfg(test)]
+            fail_next_draw_after_target: false,
             info,
             suspended: waits_for_window || !drawable_size(size.width, size.height, max_side),
             detached: waits_for_window,
@@ -6028,6 +6180,10 @@ impl Renderer {
         if self.offscreen.is_some() {
             return Ok(());
         }
+        let window = self
+            .window
+            .clone()
+            .ok_or("a windowless VR renderer has no window surface")?;
         // The surface set aside for a replacement that failed, else a new one
         // (Wayland allows only one tearing-control object per window surface,
         // so the old one goes first).
@@ -6040,7 +6196,7 @@ impl Renderer {
         self.surface = None;
         let surface = match spare {
             Some(surface) => surface,
-            None => self.instance.create_surface(self.window.clone())?,
+            None => self.instance.create_surface(window)?,
         };
         let configured = Self::configure(
             &self.device,
@@ -8494,13 +8650,19 @@ impl Renderer {
             return Err("the graphics device was lost".into());
         }
         self.finish_frame_uploads(frame, matches!(rendered, Ok(true)));
+        // Poll once per drawn frame, after the post-frame queue: `draw_frame` no longer polls
+        // so a frame never polls a pending background screenshot readback twice.
+        if self.screenshot_result.is_none() {
+            self.screenshot_result = self.screenshot_readbacks.poll();
+        }
         // A scaled screenshot's frame never reached the window.
         rendered.map(|drawn| drawn && scaled.is_none())
     }
     /// The post-frame queue shared by `render` and `render_eye`: a frame that did not draw
     /// (`drawn` false: `draw_frame` returned early or failed) still submits the section copies
-    /// and atlas patches (glyphs, skins, maps) the caller already staged, a drawn frame's frame
-    /// left only the section copies; both poll a pending screenshot readback.
+    /// and atlas patches (glyphs, skins, maps) the caller already staged; a drawn frame leaves
+    /// only the section copies. Screenshot readback polling stays with the caller (`render`
+    /// polls here; `render_eye` polls once after waiting for its eye frame on the GPU).
     fn finish_frame_uploads(&mut self, frame: &Frame, drawn: bool) {
         if !drawn && !frame.hud.patches.is_empty() {
             let section_copies = self.section_copies.take();
@@ -8522,20 +8684,19 @@ impl Renderer {
         } else if let Some(copies) = self.take_section_copies() {
             self.queue.submit([copies]);
         }
-        if self.screenshot_result.is_none() {
-            self.screenshot_result = self.screenshot_readbacks.poll();
-        }
     }
     /// Draws `frame` for one VR eye from `view` into `target`, an eye texture of the external
     /// VR GPU (`VrGpuInit`; an OpenXR swapchain image wrapped as a `wgpu::Texture`), without
     /// touching the window or presenting. Only a renderer made with `VrGpuInit` and no window
     /// surface can draw an eye; any other returns an error.
     ///
-    /// `target` must be non-zero sized and have the renderer's frame and output format
-    /// (`output.frame.format` and `config.format`). Its size becomes the frame size for this
-    /// draw and every field this call changes (`config` size, `offscreen`, `depth` via the
-    /// cached eye depth when the size changes, `vr_eye`, `paced_elsewhere`, `hud.zoom`,
-    /// `world_post.scale`) is restored before returning, also on error.
+    /// `target` must be a single-layer 2D texture, non-zero sized and in the renderer's frame
+    /// and output format (`output.frame.format` and `config.format`); a layered `D2Array` eye
+    /// target is refused here and must be drawn with [`Self::render_eye_to_view`]. Its size
+    /// becomes the frame size for this draw and every field this call changes (`config` size,
+    /// `offscreen`, `depth` via the cached eye depth when the size changes, `vr_eye`,
+    /// `vr_eye_view`, `paced_elsewhere`, `hud.zoom`, `world_post.scale`) is restored before
+    /// returning, also on error.
     ///
     /// Guarantee: on `Ok`, the submission is landed and the GPU has finished with `target`
     /// (`device.poll(Wait)` after draining the submit thread), so the caller may release or
@@ -8546,11 +8707,89 @@ impl Renderer {
         target: &wgpu::Texture,
         view: View,
     ) -> Result<bool> {
+        self.render_eye_inner(frame, target, None, view)
+    }
+
+    /// Draws `frame` for one VR eye into the single-layer view `target_view` of the
+    /// swapchain image `target` (an OpenXR stereo image is a two-layer `D2Array` texture in
+    /// wgpu; `render_eye`'s default view would span both layers, so an XR driver passes
+    /// `EyeTarget::view` here). Same validation, wait and restore guarantees as
+    /// [`Self::render_eye`].
+    ///
+    /// `target_view` contract (wgpu 30's `TextureView` exposes only its texture, not its
+    /// descriptor, so the descriptor itself cannot be inspected here): it must be created
+    /// from `target`, be a single-layer 2D view (`dimension: D2`, `array_layer_count: 1`, mip
+    /// level 0), and use `target`'s format (`output.frame.format`, no sRGB/view-format
+    /// conversion). Passing a default `D2Array` view of a multi-layer `target`, a view of
+    /// another texture, or a differently formatted view is a caller error; this method
+    /// verifies the texture identity and target geometry/format and rejects a mismatched
+    /// view texture, while the per-layer and format parts of the contract remain the
+    /// caller's.
+    pub fn render_eye_to_view(
+        &mut self,
+        frame: &Frame,
+        target: &wgpu::Texture,
+        target_view: &wgpu::TextureView,
+        view: View,
+    ) -> Result<bool> {
+        self.render_eye_inner(frame, target, Some(target_view), view)
+    }
+
+    /// Whether `image` is the multi-layer VR eye target currently drawn through its
+    /// single-layer `vr_eye_view` (rather than a 2D readback/finished texture).
+    fn layered_eye_target(image: &wgpu::Texture, vr_eye_view: Option<&wgpu::TextureView>) -> bool {
+        image.depth_or_array_layers() > 1 && vr_eye_view.is_some_and(|view| view.texture() == image)
+    }
+
+    /// The view a frame draws into `texture`: the active VR eye's single-layer view when
+    /// `texture` is that eye's swapchain image, else a fresh view of `texture` in `format`
+    /// (a readback or finished 2D frame texture instead of the layered eye target).
+    fn target_view_for(
+        vr_eye_view: Option<&wgpu::TextureView>,
+        texture: &wgpu::Texture,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::TextureView {
+        match vr_eye_view.filter(|view| view.texture() == texture) {
+            Some(view) => view.clone(),
+            None => texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(format),
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn render_eye_inner(
+        &mut self,
+        frame: &Frame,
+        target: &wgpu::Texture,
+        target_view: Option<&wgpu::TextureView>,
+        view: View,
+    ) -> Result<bool> {
         if !self.vr {
             return Err("render_eye requires a renderer made with VrGpuInit".into());
         }
         if self.surface.is_some() {
             return Err("render_eye cannot draw to a window surface; use render instead".into());
+        }
+        if target.dimension() != wgpu::TextureDimension::D2 {
+            return Err(format!(
+                "VR eye target must be a 2D texture, not {:?}",
+                target.dimension()
+            )
+            .into());
+        }
+        if target_view.is_none() && target.depth_or_array_layers() > 1 {
+            return Err(format!(
+                "VR eye target has {} array layers; render_eye requires a single-layer texture, \
+                 pass a single-layer D2 view to render_eye_to_view",
+                target.depth_or_array_layers()
+            )
+            .into());
+        }
+        if let Some(view) = target_view
+            && view.texture() != target
+        {
+            return Err("VR eye target_view does not view the given target texture".into());
         }
         let width = target.width();
         let height = target.height();
@@ -8588,6 +8827,13 @@ impl Renderer {
             std::mem::replace(&mut self.depth, depth)
         });
         let saved_eye = self.vr_eye.replace(view);
+        let eye_view = target_view.cloned().unwrap_or_else(|| {
+            target.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(self.output.frame.format),
+                ..Default::default()
+            })
+        });
+        let saved_eye_view = self.vr_eye_view.replace(eye_view);
         let saved_paced = std::mem::replace(&mut self.paced_elsewhere, true);
         // The frame is laid out at the eye target's size with `config` set to it below: HUD
         // zoom and resolution scale stay at 1 so neither is applied twice.
@@ -8606,7 +8852,8 @@ impl Renderer {
             Err("the graphics device was lost".into())
         } else {
             // Keep the same post-frame queue as `render` when `draw_frame` returned early or
-            // failed: staged atlas patches, section copies and screenshot readback polling.
+            // failed: staged atlas patches and section copies (screenshot readbacks are polled
+            // once below, after this eye frame's GPU work is complete).
             self.finish_frame_uploads(frame, matches!(drawn, Ok(true)));
             match drawn {
                 Ok(drawn) => {
@@ -8633,6 +8880,11 @@ impl Renderer {
                 Err(error) => Err(error),
             }
         };
+        // One poll per eye frame: after landing and waiting where a frame ran, and also on
+        // the lost-device early path so a pending background readback is still collected.
+        if self.screenshot_result.is_none() {
+            self.screenshot_result = self.screenshot_readbacks.poll();
+        }
         // Restore everything this eye draw changed, also when it failed.
         self.config.width = old_size[0];
         self.config.height = old_size[1];
@@ -8641,6 +8893,7 @@ impl Renderer {
             self.depth = depth;
         }
         self.vr_eye = saved_eye;
+        self.vr_eye_view = saved_eye_view;
         self.paced_elsewhere = saved_paced;
         self.hud.zoom = saved_zoom;
         self.world_post.scale = saved_scale;
@@ -8748,9 +9001,23 @@ impl Renderer {
         self.world_post.scale = scale;
         drawn
     }
+    /// Draws `frame`; a frame that fails or is skipped abandons any screenshot readback
+    /// copy `readback.target` marked drawn so a later frame cannot present stale pixels.
+    fn draw_frame(
+        &mut self,
+        frame: &Frame,
+        checks: Option<GpuChecks>,
+        output: output::EffectiveOutput,
+    ) -> Result<bool> {
+        let result = self.draw_frame_inner(frame, checks, output);
+        if !matches!(result, Ok(true)) {
+            self.readback.abandon();
+        }
+        result
+    }
     /// `checks`: the error scopes of a scaled screenshot's frame, checked before its PNG is written.
     /// `output`: what this frame is drawn for, the window's output or a screenshot's.
-    fn draw_frame(
+    fn draw_frame_inner(
         &mut self,
         frame: &Frame,
         checks: Option<GpuChecks>,
@@ -8840,18 +9107,21 @@ impl Renderer {
         // Waits for the submit thread since the last frame's present (this frame's uploads).
         let queued = self.queue.take_waited();
         let acquire = Instant::now();
-        let fg_frames = fg
-            .then(|| {
-                self.frame_gen.frames(
+        let fg_frames = if fg {
+            match &self.window {
+                Some(window) => self.frame_gen.frames(
                     &self.device,
                     &self.queue,
                     self.surface.as_ref(),
                     self.offscreen.as_ref(),
-                    &self.window,
+                    window,
                     &self.config,
-                )
-            })
-            .flatten();
+                ),
+                None => None,
+            }
+        } else {
+            None
+        };
         // The present thread failed: this frame acquires as without frame generation.
         let fg = fg_frames.is_some();
         let mut fg_made = false;
@@ -8911,16 +9181,22 @@ impl Renderer {
                     Some(f) => f.texture.clone(),
                     None => self.offscreen.clone().ok_or("no offscreen target")?,
                 };
+                let layered_eye = Self::layered_eye_target(&image, self.vr_eye_view.as_ref());
                 self.readback
                     .target(
                         &self.device,
                         &image,
                         self.output.frame.format,
                         self.screenshot.is_some(),
+                        layered_eye,
                     )
                     .unwrap_or(image)
             }
         };
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_draw_after_target) {
+            return Err("injected frame failure after the readback target".into());
+        }
         // One command buffer for the frame, after the section copies staged
         // since the last one: Metal commits every command buffer wgpu-core
         // makes (one per run of copies and two per pass) on its own.
@@ -10742,10 +11018,11 @@ impl Renderer {
                 bytemuck::cast_slice(&self.draws),
             );
         }
-        let view_target = target_texture.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(self.output.frame.format),
-            ..Default::default()
-        });
+        let view_target = Self::target_view_for(
+            self.vr_eye_view.as_ref(),
+            &target_texture,
+            self.output.frame.format,
+        );
         if let Some(timer) = &mut self.gpu_timer {
             timer.begin(&mut encoder);
         }
@@ -12727,7 +13004,10 @@ impl Renderer {
             });
         }
         // A 0.2 pack in SDR: its picture finishes on 8 bits before the hand, the camera overlays
-        // and the HUD draw over it (`overlay_format`).
+        // and the HUD draw over it (`overlay_format`). VR's 8-bit SDR frames keep
+        // `overlay_format == frame.format` (no linear pack/HDR), so this is unreachable for a
+        // layered eye target today; `layered_target` still finishes through a 2D texture
+        // presented onto the eye layer view rather than a default D2Array view if that changes.
         let finished = (self.output.frame.overlay_format != self.output.frame.format)
             .then(|| {
                 let image = surface_frame.as_ref().map(|f| &f.texture);
@@ -12736,8 +13016,9 @@ impl Renderer {
             .flatten()
             .and_then(|image| {
                 let screenshot = self.screenshot.is_some();
+                let layered_eye = Self::layered_eye_target(image, self.vr_eye_view.as_ref());
                 self.readback
-                    .finish(&self.device, &mut encoder, image, screenshot)
+                    .finish(&self.device, &mut encoder, image, screenshot, layered_eye)
             });
         let (target_texture, view_target, overlay_format) = match finished {
             Some(texture) => {
@@ -12800,7 +13081,21 @@ impl Renderer {
             .map(|f| &f.texture)
             .or(self.offscreen.as_ref())
         {
-            self.readback.present(&self.device, &mut encoder, image);
+            let eye_view = self
+                .vr_eye_view
+                .as_ref()
+                .filter(|view| view.texture() == image)
+                .cloned();
+            if let Some(view) = eye_view {
+                self.readback.present_to_view(
+                    &self.device,
+                    &mut encoder,
+                    &view,
+                    self.output.frame.format,
+                );
+            } else {
+                self.readback.present(&self.device, &mut encoder, image);
+            }
         }
         let lifts_world = output::lifts_world(
             frame.title,
@@ -12955,9 +13250,6 @@ impl Renderer {
                 }
             }
         }
-        if self.screenshot_result.is_none() {
-            self.screenshot_result = self.screenshot_readbacks.poll();
-        }
         // The frame's own waits for the submit thread (its queue writes and passes).
         self.last_wait += self.queue.take_waited();
         let present = Instant::now();
@@ -12965,8 +13257,10 @@ impl Renderer {
             // On Wayland this ties RedrawRequested to the compositor's frame
             // callbacks, one per refresh. Only VSync (Fifo) waits for the
             // display: with it off, vanilla's window draws uncapped.
-            if self.config.present_mode == wgpu::PresentMode::Fifo {
-                self.window.pre_present_notify();
+            if self.config.present_mode == wgpu::PresentMode::Fifo
+                && let Some(window) = &self.window
+            {
+                window.pre_present_notify();
             }
             if first_frame {
                 startup_step(format_args!("presenting the first frame"));
@@ -13031,10 +13325,11 @@ impl Renderer {
             size,
         );
         // `has_menu_blur_cache` holds only where the HUD draws in the frame's own format.
-        let view_target = target_texture.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(self.output.frame.format),
-            ..Default::default()
-        });
+        let view_target = Self::target_view_for(
+            self.vr_eye_view.as_ref(),
+            target_texture,
+            self.output.frame.format,
+        );
         if let Some(blur) = &self.menu_blur {
             blur.draw_kept(&self.device, &self.queue, &mut encoder, &view_target);
         }
@@ -13058,15 +13353,31 @@ impl Renderer {
             .map(|f| &f.texture)
             .or(self.offscreen.as_ref())
         {
-            self.readback.present(&self.device, &mut encoder, image);
+            let eye_view = self
+                .vr_eye_view
+                .as_ref()
+                .filter(|view| view.texture() == image)
+                .cloned();
+            if let Some(view) = eye_view {
+                self.readback.present_to_view(
+                    &self.device,
+                    &mut encoder,
+                    &view,
+                    self.output.frame.format,
+                );
+            } else {
+                self.readback.present(&self.device, &mut encoder, image);
+            }
         }
         let commands = crate::spans::time("encode", || encoder.finish());
         let submission = crate::spans::time("submit", || self.queue.submit([commands]));
         self.last_wait += self.queue.take_waited();
         let present = Instant::now();
         if let Some(surface_frame) = surface_frame {
-            if self.config.present_mode == wgpu::PresentMode::Fifo {
-                self.window.pre_present_notify();
+            if self.config.present_mode == wgpu::PresentMode::Fifo
+                && let Some(window) = &self.window
+            {
+                window.pre_present_notify();
             }
             self.queue.present(surface_frame);
             if reconfigure {
@@ -16196,6 +16507,8 @@ impl Drop for CancelOnDrop {
 #[cfg(test)]
 mod vr_eye_tests {
     use super::*;
+    use crate::graphics::Graphics;
+    use crate::hud::HudBatch;
 
     #[test]
     fn a_vr_eye_view_replaces_the_flat_screen_view() {
@@ -16211,13 +16524,37 @@ mod vr_eye_tests {
     }
 
     #[test]
-    fn vr_gpu_init_requires_a_non_srgb_format_and_a_valid_eye_size() {
-        use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb};
-        assert!(validate_vr_gpu(Bgra8Unorm, 1280, 720, 8192).is_ok());
-        let error = validate_vr_gpu(Bgra8UnormSrgb, 1280, 720, 8192)
-            .expect_err("sRGB eye target")
-            .to_string();
-        assert!(error.contains("non-sRGB"), "{error}");
+    fn vr_gpu_init_requires_an_unorm_color_format_and_a_valid_eye_size() {
+        use wgpu::TextureFormat::{
+            Bgra8Unorm, Bgra8UnormSrgb, Depth24Plus, Depth32Float, Rgb10a2Unorm, Rgba8Unorm,
+            Rgba8UnormSrgb, Rgba16Float, Rgba16Unorm, Rgba32Float,
+        };
+        for format in [Bgra8Unorm, Rgba8Unorm] {
+            assert!(validate_vr_gpu(format, 1280, 720, 8192).is_ok());
+        }
+        for format in [Bgra8UnormSrgb, Rgba8UnormSrgb] {
+            let error = validate_vr_gpu(format, 1280, 720, 8192)
+                .expect_err("sRGB eye target")
+                .to_string();
+            assert!(error.contains("non-sRGB"), "{format:?}: {error}");
+        }
+        for format in [
+            Rgba16Float,
+            Rgba16Unorm,
+            Rgba32Float,
+            Rgb10a2Unorm,
+            Depth32Float,
+            Depth24Plus,
+        ] {
+            let error = validate_vr_gpu(format, 1280, 720, 8192)
+                .expect_err("non-UNORM eye target")
+                .to_string();
+            assert!(error.contains("8-bit UNORM"), "{format:?}: {error}");
+            assert!(
+                error.contains("Bgra8Unorm") && error.contains("Rgba8Unorm"),
+                "{format:?}: {error}"
+            );
+        }
         for [width, height] in [[0, 720], [1280, 0]] {
             let error = validate_vr_gpu(Bgra8Unorm, width, height, 8192)
                 .expect_err("zero-size eye target")
@@ -16228,5 +16565,431 @@ mod vr_eye_tests {
             .expect_err("oversized eye target")
             .to_string();
         assert!(error.contains("exceeds"), "{error}");
+    }
+
+    /// A title frame with no world geometry, like T1's boot frame.
+    fn vr_test_frame(hud: &HudBatch) -> Frame<'_> {
+        Frame {
+            eye: DVec3::ZERO,
+            eye_rotation: [0.0; 2],
+            first_person: true,
+            shadow_scene_revision: (0, 0),
+            shadow_cache: false,
+            water_plane: None,
+            weather: &[],
+            weather_time: crate::weather::Time::new(0, 0.0),
+            camera: DVec3::new(0.5, 100.0, 0.5),
+            yaw: 0.0,
+            pitch: 10.0,
+            fov_degrees: 85.0,
+            bob: Mat4::IDENTITY,
+            spin: Mat4::IDENTITY,
+            sky: crate::environment::Sky::default(),
+            distance: 12.0,
+            detail_distance: 12.0,
+            depth_far: 1000.0,
+            underwater: false,
+            cave_culling: false,
+            title: true,
+            sky_blocked: false,
+            skybox: false,
+            end_sky: false,
+            end_sky_sprite: None,
+            boss_world_fog: false,
+            environment_fog: None,
+            water_fog: [0.0; 3],
+            fog: None,
+            dark_disc: false,
+            outline: Vec::new(),
+            outline_after_terrain: false,
+            outline_high_contrast: false,
+            pvp: Default::default(),
+            debug_lines: &[],
+            debug_lines_on_top: &[],
+            debug_crosshair: &[],
+            hud,
+            glint_alpha: 0.75,
+            glint_ticks: 0.0,
+            nether_lighting: false,
+            entities: &[],
+            static_block_entities: &[],
+            visible_static_block_entity_sections: &[],
+            static_block_entity_stats: StaticCacheFrameStats::default(),
+            entity_motion: &[],
+            entity_motion_posed: &[],
+            entity_spans: &[],
+            skin: None,
+            glowing: &[],
+            dynamic_lights: &[],
+            colored_lights: &[],
+            emissive_layers: &[],
+            clouds: None,
+            lightning: Default::default(),
+            additive: &[],
+            see_through: &[],
+            world_primitives: Default::default(),
+            shadow_only: &[],
+            celestial: &[],
+            stars: None,
+            hand: &[],
+            hand_items: &[],
+            hand_fov_degrees: 70.0,
+            screen: &[],
+            pack: Default::default(),
+            border: None,
+            game_time: 0.0,
+            shader_game_time: 0.0,
+            end_portal_sprites: [[0.0; 4]; 2],
+            crumbling_sprite: [0.0; 4],
+            ticks: 0,
+            darkness: (0.0, 0.0),
+            night_vision: 0.0,
+            block_flicker: 0.0,
+            boss_darken: 0.0,
+            chunk_fade: 0.0,
+            post_effects: crate::post_chain::Request::none(),
+            menu_blur: None,
+            menu_blur_cache: false,
+        }
+    }
+
+    fn clear_view(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view: &wgpu::TextureView,
+        color: wgpu::Color,
+    ) {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("VR test layer clear"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(color),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        queue.submit([encoder.finish()]);
+    }
+
+    fn read_vr_layer(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        layer: u32,
+        [width, height]: [u32; 2],
+    ) -> Vec<u8> {
+        let row = padded_row(width) as usize;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("VR test layer readback"),
+            size: (row * height as usize) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: layer,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row as u32),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("VR test layer readback");
+        let data = buffer.slice(..).get_mapped_range().unwrap();
+        let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height as usize {
+            pixels.extend_from_slice(&data[y * row..y * row + width as usize * 4]);
+        }
+        drop(data);
+        buffer.unmap();
+        pixels
+    }
+
+    /// A synthetic two-layer `Bgra8Unorm` stereo target with one `D2` view per layer, like
+    /// `horizon-xr-gpu`'s OpenXR swapchain image: each eye draws only its layer, a
+    /// screenshot's 2D readback frame reaches that layer, and all temporary state restores.
+    #[test]
+    #[ignore = "daily"]
+    fn vr_eye_layers_render_separately_with_screenshots_and_restore_state() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let instance = crate::gfx::test_gpu::instance();
+        let adapter = match pollster::block_on(instance.request_adapter(&Default::default())) {
+            Ok(adapter) => adapter,
+            Err(error @ wgpu::RequestAdapterError::NotFound { .. }) => {
+                eprintln!("skipped: no adapter: {error}");
+                return;
+            }
+            Err(error) => panic!("GPU test adapter request failed: {error}"),
+        };
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC;
+        if !crate::gfx::test_gpu::supports_texture_usage(&adapter, format, usage) {
+            return;
+        }
+        let (device, queue) = crate::gfx::test_gpu::device(&adapter);
+        let [width, height] = [64u32, 48u32];
+        let device_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut renderer = pollster::block_on(Renderer::new_vr(
+            &[255; 4],
+            1,
+            1,
+            1,
+            &[],
+            &[],
+            (&[255; 4], 1, 1),
+            (&[0; 4], 1, 1),
+            (&[0; 4], 1, 1),
+            (&[0; 4], 1),
+            Arc::new(crate::gfx::panorama::Faces::colour([24, 32, 48, 255])),
+            None,
+            GraphicsApi::Auto,
+            false,
+            false,
+            &Graphics::default(),
+            FrameRequest::default(),
+            DisplayReading::default(),
+            VrGpuInit {
+                instance: instance.clone(),
+                adapter: adapter.clone(),
+                device: device.clone(),
+                queue: queue.clone(),
+                device_lost: device_lost.clone(),
+                format,
+                width,
+                height,
+            },
+        ))
+        .expect("VR renderer");
+
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("VR eye test target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 2,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        });
+        let layer_view = |layer: u32| {
+            target.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("VR eye test layer view"),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: layer,
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
+        };
+        let (left, right) = (layer_view(0), layer_view(1));
+        let marker_color = wgpu::Color {
+            r: 1.0,
+            g: 0.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        let marker = [255u8, 0, 255, 255];
+        clear_view(&device, &queue, &left, marker_color);
+        clear_view(&device, &queue, &right, marker_color);
+
+        let hud = HudBatch::scratch([width, height]);
+        let frame = vr_test_frame(&hud);
+        let aspect = width as f32 / height as f32;
+        let left_view = View::screen(0.0, 10.0, 85.0, aspect, 1000.0);
+        let right_view = View::screen(3.0, 10.0, 85.0, aspect, 1000.0);
+        let saved_size = [renderer.config.width, renderer.config.height];
+        let assert_restored = |renderer: &Renderer| {
+            assert_eq!([renderer.config.width, renderer.config.height], saved_size);
+            assert!(renderer.offscreen.is_none());
+            assert!(renderer.vr_eye.is_none());
+            assert!(renderer.vr_eye_view.is_none());
+            assert_eq!(renderer.hud.zoom, 1.0);
+            assert_eq!(renderer.world_post.scale, 1.0);
+            assert!(!renderer.paced_elsewhere);
+        };
+
+        let error = renderer
+            .render_eye(&frame, &target, left_view)
+            .expect_err("render_eye must refuse a layered texture")
+            .to_string();
+        assert!(error.contains("render_eye_to_view"), "{error}");
+        assert_restored(&renderer);
+
+        let other = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("VR eye test other texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        });
+        let other_view = other.create_view(&Default::default());
+        let error = renderer
+            .render_eye_to_view(&frame, &target, &other_view, left_view)
+            .expect_err("render_eye_to_view must refuse a view of another texture")
+            .to_string();
+        assert!(error.contains("target texture"), "{error}");
+        assert_restored(&renderer);
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        assert!(
+            renderer
+                .render_eye_to_view(&frame, &target, &left, left_view)
+                .expect("left eye")
+        );
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            panic!("left eye validation error: {error}");
+        }
+        assert_restored(&renderer);
+        let left_pixels = read_vr_layer(&device, &queue, &target, 0, [width, height]);
+        let right_pixels = read_vr_layer(&device, &queue, &target, 1, [width, height]);
+        assert!(
+            left_pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|&pixel| pixel != marker && pixel != [0, 0, 0, 0]),
+            "the left eye did not draw its layer"
+        );
+        assert!(
+            right_pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&pixel| pixel == marker),
+            "the left eye overwrote the right layer"
+        );
+
+        // A screenshot frame that fails after `readback.target` marked its readback texture
+        // drawn must abandon that pending copy, so the next screenshot-less frame draws
+        // straight into the eye layer without a stale readback blitted over it.
+        renderer.screenshot = Some(ScreenshotRequest {
+            path: PathBuf::from("vr-eye-failed.png"),
+            size: None,
+            scaled: false,
+            background: false,
+        });
+        renderer.fail_next_draw_after_target = true;
+        let error = renderer
+            .render_eye_to_view(&frame, &target, &right, right_view)
+            .expect_err("injected draw failure")
+            .to_string();
+        assert!(error.contains("injected"), "{error}");
+        assert_restored(&renderer);
+        assert!(!renderer.readback.has_pending_frame());
+        renderer.screenshot = None;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        assert!(
+            renderer
+                .render_eye_to_view(&frame, &target, &right, right_view)
+                .expect("right eye after failed screenshot")
+        );
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            panic!("right eye after failed screenshot validation error: {error}");
+        }
+        assert_restored(&renderer);
+        let after_failure = read_vr_layer(&device, &queue, &target, 1, [width, height]);
+        assert!(
+            after_failure
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|&pixel| pixel != marker && pixel != [0, 0, 0, 0]),
+            "the abandoned screenshot readback overwrote the new right-eye frame"
+        );
+
+        let untouched = wgpu::Color {
+            r: 0.0,
+            g: 0.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        let untouched_bytes = [255u8, 0, 0, 255];
+        clear_view(&device, &queue, &left, untouched);
+        renderer.screenshot = Some(ScreenshotRequest {
+            path: PathBuf::from("vr-eye-test.png"),
+            size: None,
+            scaled: false,
+            background: false,
+        });
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        assert!(
+            renderer
+                .render_eye_to_view(&frame, &target, &right, right_view)
+                .expect("right eye with screenshot")
+        );
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            panic!("right eye screenshot validation error: {error}");
+        }
+        assert_restored(&renderer);
+        let mut screenshot = renderer
+            .screenshot_result
+            .take()
+            .expect("screenshot result")
+            .expect("screenshot readback");
+        let pixels = read_vr_layer(&device, &queue, &target, 0, [width, height]);
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&pixel| pixel == untouched_bytes),
+            "the right eye's screenshot frame overwrote the left layer"
+        );
+        let shown = read_vr_layer(&device, &queue, &target, 1, [width, height]);
+        assert!(
+            shown
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|&pixel| pixel != marker && pixel != [0, 0, 0, 0]),
+            "the screenshot frame did not reach the right layer"
+        );
+        let expected: Vec<u8> = shown
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], 255])
+            .collect();
+        let image = screenshot.image_mut();
+        assert_eq!([image.width, image.height], [width, height]);
+        assert_eq!(image.rgba, expected);
     }
 }

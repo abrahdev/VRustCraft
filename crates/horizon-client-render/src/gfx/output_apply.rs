@@ -375,8 +375,11 @@ impl Renderer {
             self.display_fresh = false;
             self.reading.stop_watching();
         } else if self.display.is_none() {
-            let (watch, now) =
-                DisplayWatch::new(&self.window, self.surface.as_deref(), &self.adapter);
+            let Some(window) = &self.window else {
+                // A windowless VR renderer has no display to watch.
+                return;
+            };
+            let (watch, now) = DisplayWatch::new(window, self.surface.as_deref(), &self.adapter);
             self.display = Some(watch);
             let offer = offer(self.surface.as_deref(), &self.adapter);
             self.output_caps.hdr = offer.unwrap_or(self.output_caps.hdr);
