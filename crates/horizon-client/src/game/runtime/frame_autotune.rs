@@ -18,10 +18,12 @@ pub(super) fn observe(
     r: &mut Renderer,
     (cpu_ms, frame_ms): (f32, f32),
 ) {
-    // The performance overlay names the scale while it moves on its own.
-    graph.dynamic_scale = g
-        .dynamic_resolution
-        .then(|| dynamic.scale(g.resolution_scale));
+    // VR draws each eye natively with GPU culling and Dynamic Resolution off: the renderer's
+    // setters ignore them, so running either controller here would leave GPU Culling Auto
+    // "on" while nothing changes and show a resolution scale the eye path never applies.
+    if !prepare_graph(graph, g, dynamic, r.vr_mode()) {
+        return;
+    }
     if !settled {
         return;
     }
@@ -60,6 +62,24 @@ pub(super) fn observe(
     }
 }
 
+/// The performance overlay's dynamic scale for this frame. Returns false in VR, where the
+/// autotune does not run and the overlay shows no dynamic scale.
+fn prepare_graph(
+    graph: &mut FrameGraph,
+    g: &Graphics,
+    dynamic: &DynamicResolution,
+    vr: bool,
+) -> bool {
+    if vr {
+        graph.dynamic_scale = None;
+        return false;
+    }
+    graph.dynamic_scale = g
+        .dynamic_resolution
+        .then(|| dynamic.scale(g.resolution_scale));
+    true
+}
+
 /// The world's resolution scale in percent: Dynamic Resolution's where it is on, else the
 /// setting's.
 pub(super) fn world_scale(g: &Graphics, dynamic: &DynamicResolution) -> u32 {
@@ -79,4 +99,25 @@ pub(super) fn apply_world_post(r: &mut Renderer, g: &Graphics, scale: u32) {
         g.upscaling.ratio(),
         g.upscaling_sharpness as f32 / 100.0,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vr_skips_autotune_and_clears_the_overlay_dynamic_scale() {
+        let g = Graphics {
+            dynamic_resolution: true,
+            resolution_scale: 50,
+            ..Default::default()
+        };
+        let dynamic = DynamicResolution::default();
+        let mut graph = FrameGraph::default();
+        graph.dynamic_scale = Some(75);
+        assert!(!prepare_graph(&mut graph, &g, &dynamic, true));
+        assert_eq!(graph.dynamic_scale, None);
+        assert!(prepare_graph(&mut graph, &g, &dynamic, false));
+        assert_eq!(graph.dynamic_scale, Some(50));
+    }
 }

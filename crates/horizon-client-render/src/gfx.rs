@@ -2364,6 +2364,36 @@ fn is_vr_eye_format(format: wgpu::TextureFormat) -> bool {
         wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
     )
 }
+/// Checks the eye size of a `VrGpuInit`/eye target (`render_eye`'s target contract): non-zero
+/// and within `max_side`, the device's texture limit.
+fn validate_vr_eye_size(width: u32, height: u32, max_side: u32) -> Result<()> {
+    if width == 0 || height == 0 {
+        return Err(
+            format!("VR GPU eye texture size must be non-zero (got {width}x{height})").into(),
+        );
+    }
+    if width > max_side || height > max_side {
+        return Err(format!(
+            "VR GPU eye texture size {width}x{height} exceeds this device's maximum {max_side}"
+        )
+        .into());
+    }
+    Ok(())
+}
+/// Checks the layer index of a per-eye view of a VR eye target: the target must be 2D with
+/// at least one layer (a stereo OpenXR swapchain has two) and `layer` must name one of them.
+fn validate_vr_eye_layer(layer: u32, layers: u32) -> Result<()> {
+    if layers == 0 {
+        return Err("VR eye target has no array layers".into());
+    }
+    if layer >= layers {
+        return Err(format!(
+            "VR eye target has {layers} array layer(s); layer {layer} is out of range"
+        )
+        .into());
+    }
+    Ok(())
+}
 /// Checks the eye format and size of a `VrGpuInit` (`render_eye`'s target contract): an
 /// 8-bit non-sRGB UNORM color format (`Bgra8Unorm` or `Rgba8Unorm`), and a non-zero size
 /// within `max_side`, the device's texture limit.
@@ -2386,18 +2416,7 @@ fn validate_vr_gpu(
         )
         .into());
     }
-    if width == 0 || height == 0 {
-        return Err(
-            format!("VR GPU eye texture size must be non-zero (got {width}x{height})").into(),
-        );
-    }
-    if width > max_side || height > max_side {
-        return Err(format!(
-            "VR GPU eye texture size {width}x{height} exceeds this device's maximum {max_side}"
-        )
-        .into());
-    }
-    Ok(())
+    validate_vr_eye_size(width, height, max_side)
 }
 /// Logs the adapter and records it for crash reports.
 #[derive(Clone, Debug, Default)]
@@ -3291,6 +3310,12 @@ impl Renderer {
         // shader pack atlas all cut the sprites by it.
         let split = check_layers(&adapter, layers)?;
         let info = adapter.get_info();
+        // The non-VR path opens its device through `surface_setup`, which tells the atlas
+        // builder the GPU's texture side before resources load; VR's device comes from
+        // `VrGpuInit` and bypasses that path, so report the same limit here.
+        if vr_mode {
+            crate::hud::set_gpu_texture_side(adapter.limits().max_texture_dimension_2d);
+        }
         surface_setup::log_sprite_split(&info, split, layers);
         crate::graphics::suggest_reduced_far_detail(crate::graphics::lod_capped(&info));
         let size = match vr_size {
@@ -6288,9 +6313,55 @@ impl Renderer {
             self.configure_surface();
         }
     }
+    /// Whether this is the windowless VR renderer made with `VrGpuInit` (`Renderer::new_vr`).
+    pub fn vr_mode(&self) -> bool {
+        self.vr
+    }
+    /// The size of the VR eye target the renderer lays frames out at (`config.width` x
+    /// `config.height`), or `None` on the flat path. `render_eye` updates it to the target's
+    /// size when the swapchain changes size; a runtime that knows the new eye size before the
+    /// next frame can call [`Self::set_eye_size`] ahead of building that frame.
+    pub fn eye_size(&self) -> Option<[u32; 2]> {
+        self.vr.then_some([self.config.width, self.config.height])
+    }
+    /// Tells the VR renderer that the eye swapchain now has `width` x `height` texels (after
+    /// the OpenXR runtime's `recreate_swapchain` at a new eye size or an eye-resolution
+    /// change). The next frame's `Frame`/HUD layout reads `config.width`/`config.height`
+    /// through [`Self::eye_size`] (or `config` directly), so call this before building that
+    /// frame. It only updates the eye layout size and its cached depth; no window, surface or
+    /// internal offscreen target is created. `render_eye`/`render_eye_to_view` also sync the
+    /// size from the target itself if a caller does not call this first.
+    pub fn set_eye_size(&mut self, width: u32, height: u32) -> Result<()> {
+        if !self.vr {
+            return Err("set_eye_size requires a renderer made with VrGpuInit".into());
+        }
+        if self.vr_eye.is_some() {
+            return Err("set_eye_size cannot change the eye size while drawing an eye".into());
+        }
+        validate_vr_gpu(
+            self.config.format,
+            width,
+            height,
+            self.device.limits().max_texture_dimension_2d,
+        )?;
+        if [self.config.width, self.config.height] == [width, height] {
+            return Ok(());
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.vr_depth = None;
+        self.depth = Self::depth(&self.device, &self.config);
+        Ok(())
+    }
     /// Follows the window to `width` x `height`. A size the swapchain can't take
     /// ([`drawable_size`]) keeps the last one and draws nothing until the next.
+    /// A VR renderer is windowless: its size is the eye target's ([`Self::eye_size`] /
+    /// [`Self::set_eye_size`]), never an internal offscreen target or depth, so this is a
+    /// no-op for it.
     pub fn resize(&mut self, width: u32, height: u32) {
+        if self.vr {
+            return;
+        }
         let max = self.device.limits().max_texture_dimension_2d;
         self.suspended = !drawable_size(width, height, max);
         if self.suspended {
@@ -7767,7 +7838,16 @@ impl Renderer {
     /// where they are ordinary entity quads. On, `EntityBatch` sorts them into
     /// its stages by the CPU vertices' `OIT_ENTITY` tag.
     pub fn skins_tagged(&self) -> bool {
-        self.skins_entities() && !self.improved_transparency && self.pack_post.is_none()
+        self.skins_entities() && !self.improved_transparency && !self.pack_post_active()
+    }
+
+    /// Whether a `shaders/` pack's post passes are actually running. `pack_post` also records
+    /// the dimension a pack was tried for without one (`Some((dimension, None))`), which is
+    /// not a pack.
+    fn pack_post_active(&self) -> bool {
+        self.pack_post
+            .as_ref()
+            .is_some_and(|(_, post)| post.is_some())
     }
 
     pub fn frame_generation_share(&self) -> Option<f32> {
@@ -7819,12 +7899,14 @@ impl Renderer {
         block_ids: &[i32],
     ) -> std::result::Result<Option<(Vec<String>, Vec<String>)>, pack_post::Refused> {
         // No `shaders/` packs in VR: the eye path draws Horizon's own terrain pass alone.
+        // Remember the dimension as handled without a pack, so a caller's dimension check does
+        // not retry every frame.
         if self.vr {
-            if pack.is_none() {
-                self.pack_atlas = None;
-                self.pack_material_atlases = None;
-            }
-            self.pack_post = None;
+            self.pack_loading = None;
+            self.native = None;
+            self.pack_atlas = None;
+            self.pack_material_atlases = None;
+            self.pack_post = Some((dimension, None));
             return Ok(None);
         }
         if pack.is_none() {
@@ -7904,7 +7986,7 @@ impl Renderer {
         post: std::result::Result<Option<pack_post::PackPost>, pack_post::Refused>,
     ) -> std::result::Result<Option<(Vec<String>, Vec<String>)>, pack_post::Refused> {
         if self.vr {
-            self.pack_post = None;
+            self.pack_post = Some((dimension, None));
             self.pack_atlas = None;
             self.pack_material_atlases = None;
             return Ok(None);
@@ -7994,6 +8076,16 @@ impl Renderer {
         label: String,
         started: std::time::Instant,
     ) {
+        // No `shaders/` packs in VR: do not run the pack closure or spawn a compile thread.
+        // Mark the dimension handled with no pack so callers do not retry every frame.
+        if self.vr {
+            self.pack_loading = None;
+            self.native = None;
+            self.pack_atlas = None;
+            self.pack_material_atlases = None;
+            self.pack_post = Some((dimension, None));
+            return;
+        }
         let device = self.device.clone();
         let queue = self.queue.clone();
         let adapter = self.adapter.clone();
@@ -8715,11 +8807,13 @@ impl Renderer {
     ///
     /// `target` must be a single-layer 2D texture, non-zero sized and in the renderer's frame
     /// and output format (`output.frame.format` and `config.format`); a layered `D2Array` eye
-    /// target is refused here and must be drawn with [`Self::render_eye_to_view`]. Its size
-    /// becomes the frame size for this draw and every field this call changes (`config` size,
-    /// `offscreen`, `depth` via the cached eye depth when the size changes, `vr_eye`,
-    /// `vr_eye_view`, `paced_elsewhere`, `hud.zoom`, `world_post.scale`) is restored before
-    /// returning, also on error.
+    /// target is refused here and must be drawn with [`Self::render_eye_to_view`] or
+    /// [`Self::render_eye_layer`]. Its size becomes the frame size for this draw and, when it
+    /// differs from the current eye size, updates `config` width/height and the eye depth to
+    /// the real target size (so the next frame's `Frame`/HUD layout uses it, see
+    /// [`Self::eye_size`]). Every temporary field this call changes (`offscreen`, `depth` when
+    /// not part of a size update, `vr_eye`, `vr_eye_view`, `paced_elsewhere`, `hud.zoom`,
+    /// `world_post.scale`) is restored before returning, also on error.
     ///
     /// Guarantee: on `Ok`, the submission is landed and the GPU has finished with `target`
     /// (`device.poll(Wait)` after draining the submit thread), so the caller may release or
@@ -8736,7 +8830,7 @@ impl Renderer {
     /// Draws `frame` for one VR eye into the single-layer view `target_view` of the
     /// swapchain image `target` (an OpenXR stereo image is a two-layer `D2Array` texture in
     /// wgpu; `render_eye`'s default view would span both layers, so an XR driver passes
-    /// `EyeTarget::view` here). Same validation, wait and restore guarantees as
+    /// `EyeTarget::view` here). Same validation, wait, size-sync and restore guarantees as
     /// [`Self::render_eye`].
     ///
     /// `target_view` contract (wgpu 30's `TextureView` exposes only its texture, not its
@@ -8747,7 +8841,9 @@ impl Renderer {
     /// another texture, or a differently formatted view is a caller error; this method
     /// verifies the texture identity and target geometry/format and rejects a mismatched
     /// view texture, while the per-layer and format parts of the contract remain the
-    /// caller's.
+    /// caller's. Callers that built a stereo swapchain and have not created a per-layer `D2`
+    /// view they trust should use [`Self::render_eye_layer`], which builds and validates the
+    /// view itself instead of accepting a caller view that might span every layer.
     pub fn render_eye_to_view(
         &mut self,
         frame: &Frame,
@@ -8756,6 +8852,58 @@ impl Renderer {
         view: View,
     ) -> Result<bool> {
         self.render_eye_inner(frame, target, Some(target_view), view)
+    }
+
+    /// Draws `frame` for one VR eye into `layer` of the VR eye target `target`, creating the
+    /// single-layer `D2` view itself. Unlike [`Self::render_eye_to_view`], whose
+    /// `wgpu::TextureView` descriptor wgpu 30 does not expose for inspection, this rejects an
+    /// out-of-range layer before drawing and can never pass a multi-layer `D2Array` view of a
+    /// stereo swapchain image to the renderer. Same validation, wait, size-sync and restore
+    /// guarantees as [`Self::render_eye`].
+    pub fn render_eye_layer(
+        &mut self,
+        frame: &Frame,
+        target: &wgpu::Texture,
+        layer: u32,
+        view: View,
+    ) -> Result<bool> {
+        if !self.vr {
+            return Err("render_eye requires a renderer made with VrGpuInit".into());
+        }
+        if target.dimension() != wgpu::TextureDimension::D2 {
+            return Err(format!(
+                "VR eye target must be a 2D texture, not {:?}",
+                target.dimension()
+            )
+            .into());
+        }
+        validate_vr_eye_layer(layer, target.depth_or_array_layers())?;
+        self.validate_vr_eye_target_format(target)?;
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("VR eye layer view"),
+            format: Some(self.output.frame.format),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_array_layer: layer,
+            array_layer_count: Some(1),
+            mip_level_count: Some(1),
+            ..Default::default()
+        });
+        self.render_eye_inner(frame, target, Some(&target_view), view)
+    }
+
+    /// Checks that a VR eye target's format is the renderer's frame/output format before
+    /// making a view with it (`create_view` would reject a format the texture does not allow).
+    fn validate_vr_eye_target_format(&self, target: &wgpu::Texture) -> Result<()> {
+        if target.format() != self.output.frame.format || target.format() != self.config.format {
+            return Err(format!(
+                "VR eye target format {:?} does not match the frame format {:?} and output format {:?}",
+                target.format(),
+                self.output.frame.format,
+                self.config.format
+            )
+            .into());
+        }
+        Ok(())
     }
 
     /// Whether `image` is the multi-layer VR eye target currently drawn through its
@@ -8776,6 +8924,7 @@ impl Renderer {
             Some(view) => view.clone(),
             None => texture.create_view(&wgpu::TextureViewDescriptor {
                 format: Some(format),
+                mip_level_count: Some(1),
                 ..Default::default()
             }),
         }
@@ -8804,7 +8953,7 @@ impl Renderer {
         if target_view.is_none() && target.depth_or_array_layers() > 1 {
             return Err(format!(
                 "VR eye target has {} array layers; render_eye requires a single-layer texture, \
-                 pass a single-layer D2 view to render_eye_to_view",
+                 pass a single-layer D2 view to render_eye_to_view or use render_eye_layer",
                 target.depth_or_array_layers()
             )
             .into());
@@ -8816,25 +8965,15 @@ impl Renderer {
         }
         let width = target.width();
         let height = target.height();
-        if width == 0 || height == 0 {
-            return Err(format!("VR eye target has zero size ({width}x{height})").into());
-        }
-        if target.format() != self.output.frame.format || target.format() != self.config.format {
-            return Err(format!(
-                "VR eye target format {:?} does not match the frame format {:?} and output format {:?}",
-                target.format(),
-                self.output.frame.format,
-                self.config.format
-            )
-            .into());
-        }
+        validate_vr_eye_size(width, height, self.device.limits().max_texture_dimension_2d)?;
+        self.validate_vr_eye_target_format(target)?;
         if self.device_lost() {
             return Err("the graphics device was lost".into());
         }
         let old_size = [self.config.width, self.config.height];
         let resized = [width, height] != old_size;
         let saved_offscreen = self.offscreen.clone();
-        let saved_depth = resized.then(|| {
+        if resized {
             let cached = self
                 .vr_depth
                 .as_ref()
@@ -8847,23 +8986,24 @@ impl Renderer {
                 self.vr_depth = Some(([width, height], depth));
             }
             let depth = self.vr_depth.as_ref().expect("cached above").1.clone();
-            std::mem::replace(&mut self.depth, depth)
-        });
+            self.depth = depth;
+            self.config.width = width;
+            self.config.height = height;
+        }
         let saved_eye = self.vr_eye.replace(view);
         let eye_view = target_view.cloned().unwrap_or_else(|| {
             target.create_view(&wgpu::TextureViewDescriptor {
                 format: Some(self.output.frame.format),
+                mip_level_count: Some(1),
                 ..Default::default()
             })
         });
         let saved_eye_view = self.vr_eye_view.replace(eye_view);
         let saved_paced = std::mem::replace(&mut self.paced_elsewhere, true);
-        // The frame is laid out at the eye target's size with `config` set to it below: HUD
-        // zoom and resolution scale stay at 1 so neither is applied twice.
+        // The frame is laid out at the eye target's size (`config` holds it above): HUD zoom
+        // and resolution scale stay at 1 so neither is applied twice.
         let saved_zoom = std::mem::replace(&mut self.hud.zoom, 1.0);
         let saved_scale = std::mem::replace(&mut self.world_post.scale, 1.0);
-        self.config.width = width;
-        self.config.height = height;
         self.offscreen = Some(target.clone());
 
         // Ray tracing's BLAS/TLAS follow the meshed sections (nothing unless the device was
@@ -8908,13 +9048,10 @@ impl Renderer {
         if self.screenshot_result.is_none() {
             self.screenshot_result = self.screenshot_readbacks.poll();
         }
-        // Restore everything this eye draw changed, also when it failed.
-        self.config.width = old_size[0];
-        self.config.height = old_size[1];
+        // Restore the per-draw state this eye changed, also when it failed. `config`'s size and
+        // the eye depth follow the real target and stay updated (see `eye_size`/`set_eye_size`),
+        // so the next frame's `Frame`/HUD layout uses the current swapchain size.
         self.offscreen = saved_offscreen;
-        if let Some(depth) = saved_depth {
-            self.depth = depth;
-        }
         self.vr_eye = saved_eye;
         self.vr_eye_view = saved_eye_view;
         self.paced_elsewhere = saved_paced;
@@ -10949,8 +11086,9 @@ impl Renderer {
             );
         }
         // On Adreno, shader packs keep the draws they had: its bar is for frames without one.
-        let flat_by_count = !adreno::adreno_vulkan(&self.info)
-            || (self.native.is_none() && self.pack_post.is_none());
+        let pack_post_active = self.pack_post_active();
+        let flat_by_count =
+            !adreno::adreno_vulkan(&self.info) || (self.native.is_none() && !pack_post_active);
         let flat_frame = match &mut self.flat {
             Some(flat)
                 if self.flat_on
@@ -10975,7 +11113,7 @@ impl Renderer {
                 let cache_quads = self.flat_quad_cache_on
                     && adreno::adreno_vulkan(&self.info)
                     && self.native.is_none()
-                    && self.pack_post.is_none()
+                    && !pack_post_active
                     && self.hdr.is_none()
                     && phase2.is_none();
                 crate::spans::time("flatten", || {
@@ -11533,7 +11671,7 @@ impl Renderer {
                 && !flat_frame
                 && !gpu_frame
                 && self.native.is_none()
-                && self.pack_post.is_none()
+                && !self.pack_post_active()
                 && cull.is_none()
                 && phase1_draws > 0
                 && solid_paths::can_use_settled(&self.origins, self.texture_filtering)
@@ -11553,7 +11691,7 @@ impl Renderer {
             .flatten();
         let solid_passes = sdr_paths
             .or(self.solid_paths.as_ref())
-            .filter(|_| split_solid && self.native.is_none() && self.pack_post.is_none())
+            .filter(|_| split_solid && self.native.is_none() && !self.pack_post_active())
             .filter(|_| cull.is_none())
             .map_or_else(Default::default, |paths| {
                 paths.for_frame(&self.origins, self.texture_filtering)
@@ -11649,7 +11787,7 @@ impl Renderer {
                     && frame.skybox
                     && !frame.end_sky
                     && self.native.is_none()
-                    && self.pack_post.is_none()
+                    && !self.pack_post_active()
                     && mirror.is_none()
                     && cull.is_none()
             });
@@ -16590,6 +16728,24 @@ mod vr_eye_tests {
         assert!(error.contains("exceeds"), "{error}");
     }
 
+    #[test]
+    fn vr_eye_layer_index_must_exist_in_the_target() {
+        assert!(validate_vr_eye_layer(0, 1).is_ok());
+        assert!(validate_vr_eye_layer(0, 2).is_ok());
+        assert!(validate_vr_eye_layer(1, 2).is_ok());
+        let error = validate_vr_eye_layer(2, 2)
+            .expect_err("layer past the stereo target")
+            .to_string();
+        assert!(
+            error.contains("layer 2") && error.contains("out of range"),
+            "{error}"
+        );
+        let error = validate_vr_eye_layer(0, 0)
+            .expect_err("target without layers")
+            .to_string();
+        assert!(error.contains("no array layers"), "{error}");
+    }
+
     /// A title frame with no world geometry, like T1's boot frame.
     fn vr_test_frame(hud: &HudBatch) -> Frame<'_> {
         Frame {
@@ -16814,6 +16970,47 @@ mod vr_eye_tests {
         // One frame is drawn into two eye targets, so the GPU skin model store (registered
         // once per frame) must be bypassed in VR and entities stay on the CPU skin path.
         assert!(!renderer.skins_entities());
+        assert!(renderer.vr_mode());
+        assert_eq!(renderer.eye_size(), Some([width, height]));
+
+        // Shader packs are off in VR: setting/loading one marks the dimension without a pack
+        // and never starts a build thread or calls the pack closure.
+        assert_eq!(renderer.shader_pack_dimension(), None);
+        assert!(matches!(renderer.set_shader_pack(0, None, &[]), Ok(None)));
+        assert_eq!(renderer.shader_pack_dimension(), Some(0));
+        assert_eq!(renderer.shader_pack_kind(), None);
+        assert!(!renderer.pack_post_active());
+        let built = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let built_flag = built.clone();
+        renderer.load_shader_pack(
+            1,
+            move || {
+                built_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                panic!("VR must not build a shader pack");
+            },
+            Vec::new(),
+            "vr-test".into(),
+            std::time::Instant::now(),
+        );
+        assert!(!built.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!renderer.shader_pack_loading());
+        assert_eq!(renderer.shader_pack_dimension(), Some(1));
+        assert!(matches!(
+            renderer.install_shader_pack(
+                2,
+                Err(pack_post::Refused {
+                    reason: "not used".into(),
+                    notes: Vec::new(),
+                })
+            ),
+            Ok(None)
+        ));
+        assert_eq!(renderer.shader_pack_dimension(), Some(2));
+        assert!(renderer.poll_shader_pack().is_none());
+        // `resize` is a window operation: in VR it must not make an offscreen target.
+        renderer.resize(320, 200);
+        assert_eq!(renderer.eye_size(), Some([width, height]));
+        assert!(renderer.offscreen.is_none());
 
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("VR eye test target"),
@@ -16870,6 +17067,27 @@ mod vr_eye_tests {
             .expect_err("render_eye must refuse a layered texture")
             .to_string();
         assert!(error.contains("render_eye_to_view"), "{error}");
+        assert_restored(&renderer);
+
+        let wrong_format = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("VR eye test wrong format target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage,
+            view_formats: &[],
+        });
+        let error = renderer
+            .render_eye_layer(&frame, &wrong_format, 0, left_view)
+            .expect_err("render_eye_layer must validate the target format before making a view")
+            .to_string();
+        assert!(error.contains("format"), "{error}");
         assert_restored(&renderer);
 
         let other = device.create_texture(&wgpu::TextureDescriptor {
@@ -17017,6 +17235,103 @@ mod vr_eye_tests {
         let image = screenshot.image_mut();
         assert_eq!([image.width, image.height], [width, height]);
         assert_eq!(image.rgba, expected);
+
+        // The layer API builds the single-layer D2 view itself and rejects a layer that does
+        // not exist in the target.
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        assert!(
+            renderer
+                .render_eye_layer(&frame, &target, 1, right_view)
+                .expect("right layer")
+        );
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            panic!("layer API validation error: {error}");
+        }
+        assert_restored(&renderer);
+        let error = renderer
+            .render_eye_layer(&frame, &target, 2, right_view)
+            .expect_err("layer out of range")
+            .to_string();
+        assert!(
+            error.contains("layer 2") && error.contains("out of range"),
+            "{error}"
+        );
+        assert_restored(&renderer);
+
+        // A new swapchain eye size becomes the renderer's persistent eye size (used by the
+        // next Frame/HUD layout) instead of being restored to VrGpuInit's size.
+        let resized = [32u32, 24u32];
+        let resized_target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("VR eye test resized target"),
+            size: wgpu::Extent3d {
+                width: resized[0],
+                height: resized[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        });
+        renderer
+            .set_eye_size(resized[0], resized[1])
+            .expect("set eye size");
+        assert_eq!(renderer.eye_size(), Some(resized));
+        assert_eq!([renderer.config.width, renderer.config.height], resized);
+        assert!(renderer.offscreen.is_none());
+        assert!(renderer.set_eye_size(0, resized[1]).is_err());
+        assert!(renderer.set_eye_size(1 << 30, resized[1]).is_err());
+        assert_eq!(renderer.eye_size(), Some(resized));
+        let resized_view = View::screen(0.0, 10.0, 85.0, 32.0 / 24.0, 1000.0);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        assert!(
+            renderer
+                .render_eye(&frame, &resized_target, resized_view)
+                .expect("resized eye")
+        );
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            panic!("resized eye validation error: {error}");
+        }
+        assert_eq!(renderer.eye_size(), Some(resized));
+        assert_eq!([renderer.config.width, renderer.config.height], resized);
+        assert!(renderer.offscreen.is_none());
+        assert!(renderer.vr_eye.is_none());
+        assert!(renderer.vr_eye_view.is_none());
+        assert_eq!(renderer.hud.zoom, 1.0);
+        assert_eq!(renderer.world_post.scale, 1.0);
+        assert!(!renderer.paced_elsewhere);
+
+        // Even without set_eye_size (a caller that did not report the new swapchain size),
+        // render_eye syncs config/depth from the target it is handed.
+        let unannounced = [40u32, 30u32];
+        let unannounced_target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("VR eye test unannounced target"),
+            size: wgpu::Extent3d {
+                width: unannounced[0],
+                height: unannounced[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        });
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        assert!(
+            renderer
+                .render_eye(&frame, &unannounced_target, resized_view)
+                .expect("unannounced eye size")
+        );
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            panic!("unannounced eye size validation error: {error}");
+        }
+        assert_eq!(renderer.eye_size(), Some(unannounced));
+        assert_eq!([renderer.config.width, renderer.config.height], unannounced);
+        assert!(renderer.offscreen.is_none());
     }
 }
 

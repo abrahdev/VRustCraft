@@ -327,6 +327,32 @@ impl Game<'_> {
         partial: f32,
         sky: &horizon_client::environment::Sky,
     ) -> PackInputs {
+        // VR draws both eyes with Horizon's own terrain pass and no shader pack. Keep the pack
+        // machinery, atlases and compile-thread loop out of VR entirely: a picked pack would
+        // otherwise be reopened every frame because the VR renderer installs no pack.
+        if self.renderer.as_ref().is_some_and(|r| r.vr_mode()) || self.windowless_vr_active() {
+            self.pack_ids = None;
+            self.pack_making = None;
+            let mut flat_changed = false;
+            for flag in [
+                &mut self.streaming.shader_pack_lighting,
+                &mut self.streaming.shader_pack,
+                &mut self.streaming.separate_ao,
+            ] {
+                flat_changed |= std::mem::replace(flag, false);
+            }
+            if flat_changed {
+                self.all_sections_changed();
+            }
+            if let Some(renderer) = &mut self.renderer
+                && (renderer.shader_pack_kind().is_some()
+                    || renderer.shader_pack_loading()
+                    || renderer.shader_pack_dimension().is_some())
+            {
+                renderer.drop_shader_packs();
+            }
+            return PackInputs::default();
+        }
         // A `shaders/` pack lights the faces itself unless `oldLighting=true`: sections mesh
         // without the game's face shading (the pack loaded or dropped below shows next frame).
         let pack_lighting = self.pack_ids.as_ref().is_some_and(|ids| !ids.old_lighting);
@@ -737,6 +763,10 @@ impl Game<'_> {
     /// The world's resolution, of the screen's: the player's, and no more than Auto's while it
     /// runs a pack that isn't a light one.
     pub(super) fn world_scale(&self) -> f32 {
+        // VR eyes draw at the swapchain's native size: no resolution scale or Auto pack scale.
+        if self.renderer.as_ref().is_some_and(|r| r.vr_mode()) || self.windowless_vr_active() {
+            return 1.0;
+        }
         // Dynamic Resolution's scale where it is on, else the setting's.
         let chosen =
             super::frame_autotune::world_scale(&self.settings.horizon, &self.dynamic_resolution)
