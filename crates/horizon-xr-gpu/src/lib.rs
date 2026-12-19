@@ -130,12 +130,23 @@ pub enum XrGpuError {
     /// A UI quad layer descriptor, swapchain size, pose or sub-image is invalid.
     #[error(transparent)]
     UiLayer(#[from] ui_layer::UiLayerError),
+    /// A UI quad layer was installed for a reference space the frame driver
+    /// does not own (`Stage`/`Local` must match the driver's STAGE space or
+    /// its LOCAL fallback; `View` is always accepted and gets a dedicated VIEW
+    /// space).
+    #[error(
+        "UI quad layer space {requested:?} does not match the frame driver's reference space {driver:?}"
+    )]
+    UiSpaceMismatch {
+        requested: ui_layer::UiQuadSpace,
+        driver: ui_layer::UiQuadSpace,
+    },
 }
 
 pub use context::{
     DeviceHandles, create_wgpu_device, create_wgpu_device_for_views, create_wgpu_instance,
 };
-pub use driver::{EyeFrame, EyeTarget, FrameOutcome, XrFrameDriver};
+pub use driver::{EyeFrame, EyeTarget, FrameOutcome, UiTarget, XrFrameDriver};
 pub use session::{XrRuntime, XrSession, create_vulkan_session, fov_from_openxr, pose_from_openxr};
 pub use swapchain::{
     WaitImageOutcome, XrStereoSwapchain, map_texture_usage_to_hal, negotiate_vr_format,

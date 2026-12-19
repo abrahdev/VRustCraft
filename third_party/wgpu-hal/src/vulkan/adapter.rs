@@ -8,6 +8,27 @@ use crate::{AllocationSizes, vulkan::semaphore_list::SemaphoreList};
 
 use super::semaphore_list::SemaphoreListMode;
 
+/// Horizon: Vulkan limits device-level functionality to the lower of the
+/// instance's `apiVersion` and the physical device's `api_version`. Cap the
+/// device API version at the instance version so feature promotion/extension
+/// selection and SPIR-V `lang_version` stay within what the `VkInstance` was
+/// created with (gfx-rs/wgpu#10564: OpenXR runtimes such as Quest report a
+/// 1.1/1.2 maximum while the GPU may report 1.3).
+fn cap_vulkan_api_version(device_version: u32, instance_version: u32) -> u32 {
+    let key = |version: u32| {
+        (
+            vk::api_version_major(version),
+            vk::api_version_minor(version),
+            vk::api_version_patch(version),
+        )
+    };
+    if key(device_version) <= key(instance_version) {
+        device_version
+    } else {
+        instance_version
+    }
+}
+
 fn depth_stencil_required_flags() -> vk::FormatFeatureFlags {
     vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
 }
@@ -1884,7 +1905,12 @@ impl super::InstanceShared {
             capabilities.supported_extensions =
                 unsafe { self.raw.enumerate_device_extension_properties(phd).unwrap() };
             capabilities.properties = unsafe { self.raw.get_physical_device_properties(phd) };
-            capabilities.device_api_version = capabilities.properties.api_version;
+            // Horizon: cap at the instance version (gfx-rs/wgpu#10564); see
+            // `cap_vulkan_api_version`.
+            capabilities.device_api_version = cap_vulkan_api_version(
+                capabilities.properties.api_version,
+                self.instance_api_version(),
+            );
 
             let supports_multiview = capabilities.device_api_version >= vk::API_VERSION_1_1
                 || capabilities.supports_extension(khr::multiview::NAME);

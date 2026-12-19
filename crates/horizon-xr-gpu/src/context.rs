@@ -74,20 +74,21 @@ fn openxr_version_to_vk_api(version: openxr::Version) -> u32 {
 
 /// Choose the Vulkan API version the instance is created with.
 ///
-/// wgpu-hal enables Vulkan 1.2/1.3 device features based on the physical
-/// device's API version even when the `VkInstance` was created with a lower
-/// version (wgpu-hal 30.0.1, gfx-rs/wgpu#10564). Until that is fixed in
-/// wgpu-hal, this bridge only accepts a target of at least Vulkan 1.3. The
-/// target is the intersection of the loader and the OpenXR runtime's maximum
-/// (`min(loader, runtime_max)`), checked against the maximum of Vulkan 1.3 and
-/// the runtime's minimum. That lets a runtime requiring e.g. `1.3.1` use a
-/// loader/runtime max of `1.4` instead of being capped to `1.3.0`.
+/// `third_party/wgpu-hal` caps the physical device's API version at
+/// `instance_api_version` (gfx-rs/wgpu#10564), so feature selection and the
+/// SPIR-V `lang_version` respect the version of the `VkInstance` OpenXR
+/// creates. The target is the intersection of the loader and the OpenXR
+/// runtime's maximum (`min(loader, runtime_max)`), checked against the maximum
+/// of Vulkan 1.1 (the floor required by this bridge/wgpu-hal; e.g. Quest
+/// runtimes report 1.0..=1.2) and the runtime's minimum. That lets Quest use
+/// 1.1/1.2 and a runtime requiring e.g. `1.3.1` use a loader/runtime max of
+/// `1.4` instead of being capped to `1.3.0`.
 fn select_vulkan_api_version(
     loader: openxr::Version,
     runtime_min: openxr::Version,
     runtime_max: openxr::Version,
 ) -> Result<openxr::Version, XrGpuError> {
-    const WGPU_MIN_VULKAN: openxr::Version = openxr::Version::new(1, 3, 0);
+    const WGPU_MIN_VULKAN: openxr::Version = openxr::Version::new(1, 1, 0);
 
     if runtime_min > runtime_max {
         return Err(XrGpuError::GraphicsUnavailable(format!(
@@ -97,15 +98,8 @@ fn select_vulkan_api_version(
     let target = loader.min(runtime_max);
     let minimum = WGPU_MIN_VULKAN.max(runtime_min);
     if target < minimum {
-        let wgpu_10564 = if target < WGPU_MIN_VULKAN {
-            format!(
-                "; targets below Vulkan {WGPU_MIN_VULKAN} are rejected because wgpu-hal enables Vulkan 1.2/1.3 device features against a lower-version VkInstance (wgpu #10564)"
-            )
-        } else {
-            String::new()
-        };
         return Err(XrGpuError::GraphicsUnavailable(format!(
-            "no usable Vulkan API version: loader is {loader}, OpenXR runtime supports {runtime_min}..={runtime_max}, chosen target min(loader, runtime_max) = {target} is below required {minimum}{wgpu_10564}"
+            "no usable Vulkan API version: loader is {loader}, OpenXR runtime supports {runtime_min}..={runtime_max}, chosen target min(loader, runtime_max) = {target} is below required {minimum} (Vulkan {WGPU_MIN_VULKAN} is the minimum supported by this bridge)"
         )));
     }
     Ok(target)
@@ -137,12 +131,13 @@ fn validate_device_limits(
 ///
 /// Calls `graphics_requirements::<Vulkan>` first (mandatory before any other
 /// Vulkan-via-OpenXR work), chooses a Vulkan API version as
-/// `min(loader, runtime_max)` and requires it to be at least Vulkan 1.3 and the
-/// runtime minimum (targets below 1.3 are rejected while wgpu-hal has
-/// gfx-rs/wgpu#10564), asks wgpu-hal which instance extensions it needs for
-/// that target, then lets OpenXR create the `VkInstance` with the loader's
-/// `vkGetInstanceProcAddr` and wraps it with
-/// `wgpu::hal::vulkan::Instance::from_raw` and `wgpu::Instance::from_hal`.
+/// `min(loader, runtime_max)` and requires it to be at least Vulkan 1.1 and the
+/// runtime minimum (Quest runtimes report 1.0..=1.2; the vendored wgpu-hal
+/// caps device features/SPIR-V to the instance version, gfx-rs/wgpu#10564),
+/// asks wgpu-hal which instance extensions it needs for that target, then lets
+/// OpenXR create the `VkInstance` with the loader's `vkGetInstanceProcAddr` and
+/// wraps it with `wgpu::hal::vulkan::Instance::from_raw` and
+/// `wgpu::Instance::from_hal`.
 ///
 /// # Safety
 ///
@@ -464,9 +459,26 @@ pub unsafe fn create_wgpu_device_for_views(
             vk::Device::from_raw(vk_device_raw as u64),
         )
     };
-    // Keep a loaded ash dispatch-table wrapper for cleanup if `device_from_raw`
-    // fails before taking ownership of the raw VkDevice.
+    // Keep a loaded ash dispatch-table wrapper so the raw VkDevice can be
+    // destroyed by wgpu-hal's drop callback. `device_from_raw` moves the raw
+    // device into `DeviceShared` before its later fallible steps
+    // (`RelaySemaphores::new(...)`, `Allocator::new(...)`), so
+    // `DeviceShared::drop` already destroys it on those errors when no
+    // drop callback is supplied; destroying it again in the `Err` arm would
+    // double-destroy the VkDevice. Passing a drop callback instead makes
+    // wgpu-hal invoke our destroy exactly once on every path: the
+    // `DropGuard` is created before the first fallible operation inside
+    // `device_from_raw` (so early errors run it too), later errors drop
+    // `DeviceShared` (whose `Drop` skips its own destroy when a callback is
+    // present), and on success it runs after wgpu-hal destroys the device's
+    // Vulkan resources when the wgpu device is dropped.
     let vk_device_cleanup = vk_device.clone();
+    let device_drop_callback: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+        // SAFETY: this callback runs exactly once, after wgpu-hal has finished
+        // with the VkDevice (all resources destroyed); the cloned ash dispatch
+        // table refers to the same live OpenXR-created VkDevice.
+        unsafe { vk_device_cleanup.destroy_device(None) };
+    });
 
     let handles = DeviceHandles {
         instance: raw_instance.handle(),
@@ -478,12 +490,13 @@ pub unsafe fn create_wgpu_device_for_views(
 
     let memory_hints = MemoryHints::default();
     // SAFETY: `vk_device` was created from this adapter with the same
-    // extensions, features and queue family/index; wgpu-hal takes ownership
-    // of the VkDevice (drop_callback None).
-    let hal_device = match unsafe {
+    // extensions, features and queue family/index. Ownership is transferred
+    // through `device_drop_callback`, which destroys the raw device exactly
+    // once after wgpu-hal finishes with it; no manual cleanup is done on Err.
+    let hal_device = unsafe {
         hal_adapter.adapter.device_from_raw(
             vk_device,
-            None,
+            Some(device_drop_callback),
             &device_extensions,
             required_features,
             &limits,
@@ -491,20 +504,8 @@ pub unsafe fn create_wgpu_device_for_views(
             queue_family_index,
             0,
         )
-    } {
-        Ok(device) => device,
-        Err(error) => {
-            // SAFETY: `device_from_raw` returned an error without taking
-            // ownership of the OpenXR-created VkDevice (drop_callback was
-            // None); destroy it through the ash Device dispatch table loaded
-            // above instead of leaking the raw handle. `ash::Device` itself
-            // has no Drop implementation.
-            unsafe { vk_device_cleanup.destroy_device(None) };
-            return Err(XrGpuError::Hal(format!(
-                "wgpu-hal device_from_raw: {error}"
-            )));
-        }
-    };
+    }
+    .map_err(|error| XrGpuError::Hal(format!("wgpu-hal device_from_raw: {error}")))?;
 
     // SAFETY: `hal_adapter` was created from `instance`'s internal hal
     // instance; converting it adopts the adapter.
@@ -570,25 +571,100 @@ mod tests {
     }
 
     #[test]
-    fn vulkan_target_rejects_below_1_3_and_checks_min_of_loader_runtime_max() {
-        let min = openxr::Version::new(1, 1, 0);
+    fn vulkan_target_accepts_quest_1_2_loader_1_3_runtime_1_4_and_1_1() {
+        let quest_min = openxr::Version::new(1, 0, 0);
 
-        // Loader below 1.3 is rejected while wgpu-hal has #10564.
-        let error = select_vulkan_api_version(
-            openxr::Version::new(1, 2, 0),
-            min,
-            openxr::Version::new(1, 4, 0),
-        )
-        .expect_err("instance targets below Vulkan 1.3 must be rejected");
-        assert!(matches!(error, XrGpuError::GraphicsUnavailable(_)));
-        assert!(error.to_string().contains("1.3.0"), "{error}");
-
-        // Runtime maximum below 1.3 is rejected even with a newer loader.
-        assert!(matches!(
+        // Quest: runtime reports 1.0..=1.2 while the loader is 1.3+; target 1.2
+        // must be accepted now that wgpu-hal caps device API version at it.
+        assert_eq!(
+            select_vulkan_api_version(
+                openxr::Version::new(1, 3, 0),
+                quest_min,
+                openxr::Version::new(1, 2, 0),
+            )
+            .unwrap(),
+            openxr::Version::new(1, 2, 0)
+        );
+        assert_eq!(
             select_vulkan_api_version(
                 openxr::Version::new(1, 4, 0),
+                quest_min,
+                openxr::Version::new(1, 2, 0),
+            )
+            .unwrap(),
+            openxr::Version::new(1, 2, 0)
+        );
+        // Vulkan 1.1 is the floor: accepted when loader or runtime caps at 1.1.
+        assert_eq!(
+            select_vulkan_api_version(
+                openxr::Version::new(1, 3, 0),
+                openxr::Version::new(1, 1, 0),
+                openxr::Version::new(1, 1, 0),
+            )
+            .unwrap(),
+            openxr::Version::new(1, 1, 0)
+        );
+        assert_eq!(
+            select_vulkan_api_version(
+                openxr::Version::new(1, 1, 0),
+                quest_min,
+                openxr::Version::new(1, 2, 0),
+            )
+            .unwrap(),
+            openxr::Version::new(1, 1, 0)
+        );
+        // Loader 1.3 caps a runtime max of 1.4 to 1.3.
+        assert_eq!(
+            select_vulkan_api_version(
+                openxr::Version::new(1, 3, 0),
+                quest_min,
+                openxr::Version::new(1, 4, 0),
+            )
+            .unwrap(),
+            openxr::Version::new(1, 3, 0)
+        );
+        // Runtime 1.4 with loader 1.4 is accepted verbatim.
+        assert_eq!(
+            select_vulkan_api_version(
+                openxr::Version::new(1, 4, 0),
+                quest_min,
+                openxr::Version::new(1, 4, 0),
+            )
+            .unwrap(),
+            openxr::Version::new(1, 4, 0)
+        );
+        // Loader 1.2 is no longer rejected on its own.
+        assert_eq!(
+            select_vulkan_api_version(
+                openxr::Version::new(1, 2, 0),
+                openxr::Version::new(1, 1, 0),
+                openxr::Version::new(1, 4, 0),
+            )
+            .unwrap(),
+            openxr::Version::new(1, 2, 0)
+        );
+    }
+
+    #[test]
+    fn vulkan_target_rejects_below_1_1_and_checks_min_of_loader_runtime_max() {
+        let min = openxr::Version::new(1, 1, 0);
+
+        // A runtime capped at Vulkan 1.0 cannot satisfy the 1.1 floor.
+        let error = select_vulkan_api_version(
+            openxr::Version::new(1, 4, 0),
+            openxr::Version::new(1, 0, 0),
+            openxr::Version::new(1, 0, 0),
+        )
+        .expect_err("Vulkan 1.0 targets are below the 1.1 minimum");
+        assert!(matches!(error, XrGpuError::GraphicsUnavailable(_)));
+        assert!(error.to_string().contains("1.1.0"), "{error}");
+
+        // Loader below 1.1 is rejected too.
+        assert!(matches!(
+            select_vulkan_api_version(
+                openxr::Version::new(1, 0, 5),
                 min,
-                openxr::Version::new(1, 2, 9)
+                openxr::Version::new(1, 4, 0),
             ),
             Err(XrGpuError::GraphicsUnavailable(_))
         ));
@@ -623,15 +699,6 @@ mod tests {
             .unwrap(),
             openxr::Version::new(1, 3, 2)
         );
-        // Loader below 1.1 is rejected (below the 1.3 floor).
-        assert!(matches!(
-            select_vulkan_api_version(
-                openxr::Version::new(1, 0, 5),
-                openxr::Version::new(1, 1, 0),
-                openxr::Version::new(1, 4, 0),
-            ),
-            Err(XrGpuError::GraphicsUnavailable(_))
-        ));
         // Inverted runtime range is rejected.
         assert!(matches!(
             select_vulkan_api_version(

@@ -8,6 +8,7 @@
 //! The no-op callback ensures wgpu never destroys an OpenXR-owned image.
 
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use ash::vk::{self, Handle as _};
 use wgpu::hal::vulkan::{Api as Vulkan, TextureMemory};
@@ -428,6 +429,19 @@ pub enum WaitImageOutcome {
     /// `XR_TIMEOUT_EXPIRED`: the image is still only acquired and
     /// `wait_image` may be called again to retry.
     TimeoutExpired,
+}
+
+/// Maximum number of consecutive `XR_TIMEOUT_EXPIRED` results accepted while
+/// waiting for one acquired swapchain image before it is marked unusable.
+/// Shared by [`XrStereoSwapchain::acquire`] and the frame driver.
+pub(crate) const MAX_WAIT_IMAGE_TIMEOUTS: u32 = 256;
+/// Wall-clock budget for retrying `XR_TIMEOUT_EXPIRED` results for one image.
+/// Shared by [`XrStereoSwapchain::acquire`] and the frame driver.
+pub(crate) const WAIT_IMAGE_TIMEOUT_BUDGET: Duration = Duration::from_secs(5);
+
+/// Pure timeout-budget decision shared by `acquire()` and the frame driver.
+pub(crate) fn wait_timeout_exhausted(attempts: u32, elapsed: Duration) -> bool {
+    attempts >= MAX_WAIT_IMAGE_TIMEOUTS || elapsed >= WAIT_IMAGE_TIMEOUT_BUDGET
 }
 
 /// Pure state transition for a raw `xrWaitSwapchainImage` result.
@@ -964,13 +978,33 @@ impl XrStereoSwapchain {
         }
     }
 
-    /// Acquire the next image and wait for it with an infinite timeout.
+    /// Acquire the next image and wait for it.
+    ///
+    /// Repeated `XR_TIMEOUT_EXPIRED` results with `Duration::INFINITE` are
+    /// bounded by [`MAX_WAIT_IMAGE_TIMEOUTS`] attempts and
+    /// [`WAIT_IMAGE_TIMEOUT_BUDGET`], yielding between retries. If the budget
+    /// is exhausted the image was never waited, so it is not released: the
+    /// swapchain is marked `Broken` and [`XrGpuError::SwapchainState`] is
+    /// returned for the caller to recreate it.
     pub fn acquire(&mut self) -> Result<u32, XrGpuError> {
         let index = self.acquire_image()?;
+        let wait_started = Instant::now();
+        let mut timeout_count = 0u32;
         loop {
             match self.wait_image(openxr::Duration::INFINITE)? {
                 WaitImageOutcome::Ready => return Ok(index),
-                WaitImageOutcome::TimeoutExpired => continue,
+                WaitImageOutcome::TimeoutExpired => {
+                    timeout_count = timeout_count.saturating_add(1);
+                    let elapsed = wait_started.elapsed();
+                    if wait_timeout_exhausted(timeout_count, elapsed) {
+                        return Err(mark_broken_after_failure(
+                            &mut self.state,
+                            "xrWaitSwapchainImage (acquire)",
+                            openxr::sys::Result::TIMEOUT_EXPIRED,
+                        ));
+                    }
+                    std::thread::yield_now();
+                }
             }
         }
     }
@@ -1333,6 +1367,30 @@ mod geometry_and_format_tests {
         assert_eq!(state, AcquireState::Broken);
         assert!(matches!(error, XrGpuError::SwapchainState(_)));
         assert!(error.to_string().contains("xrReleaseSwapchainImage"));
+    }
+
+    #[test]
+    fn acquire_timeout_budget_is_bounded_and_returns_swapchain_state() {
+        assert!(!wait_timeout_exhausted(0, Duration::ZERO));
+        assert!(!wait_timeout_exhausted(
+            MAX_WAIT_IMAGE_TIMEOUTS - 1,
+            Duration::from_millis(1)
+        ));
+        assert!(wait_timeout_exhausted(
+            MAX_WAIT_IMAGE_TIMEOUTS,
+            Duration::ZERO
+        ));
+        assert!(wait_timeout_exhausted(1, WAIT_IMAGE_TIMEOUT_BUDGET));
+
+        let mut state = AcquireState::Acquired(0);
+        let error = mark_broken_after_failure(
+            &mut state,
+            "xrWaitSwapchainImage (acquire)",
+            openxr::sys::Result::TIMEOUT_EXPIRED,
+        );
+        assert_eq!(state, AcquireState::Broken);
+        assert!(matches!(error, XrGpuError::SwapchainState(_)));
+        assert!(error.to_string().contains("acquire"));
     }
 
     #[test]
