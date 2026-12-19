@@ -36,18 +36,45 @@
 //!            wgpu::TextureFormat::Bgra8Unorm,
 //!        )
 //!    }?;
+//!    // World-anchored panel: pose is the panel centre in the driver's STAGE
+//!    // space (or LOCAL if the driver fell back), in metres.
 //!    let mut ui_layer = UiQuadLayer::from_quat_pos(
 //!        1.6,
 //!        0.9,
-//!        head_relative_orientation,
-//!        head_relative_position,
+//!        world_orientation,
+//!        world_position,
 //!    )?;
 //!    ```
 //!
 //!    `UiQuadLayer::new(width_m, height_m, pose)` also accepts an
-//!    `openxr::Posef` directly. The pose is interpreted in the driver's
-//!    reference space (`STAGE`, or `LOCAL` on [`UiQuadSpace::Local`] fallback);
-//!    [`UiQuadSpace::reference_space_type`] maps the pure choice to OpenXR.
+//!    `openxr::Posef` directly. The pose is interpreted in whichever
+//!    `openxr::Space` is passed to [`build_ui_quad_layer`]:
+//!
+//!    - [`UiQuadSpace::Stage`] / [`UiQuadSpace::Local`]: pass the driver's
+//!      `STAGE` space (or its `LOCAL` fallback) and a pose resolved in that
+//!      space (panel centre in world/stage coordinates).
+//!    - [`UiQuadSpace::View`]: head-locked quad. Create a separate `VIEW`
+//!      space with `UiQuadSpace::View.reference_space_type()` and pass a pose
+//!      **already relative to the view/head** (for example horizon-vr-ui's
+//!      `QuadSpace::View` pose `head_pose.inverse().compose(world_pose)`, or
+//!      a head-local offset such as `(0, 0, -1.5)`), never a stage/world pose:
+//!
+//!      ```ignore
+//!      let view_space = session.session.create_reference_space(
+//!          UiQuadSpace::View.reference_space_type(),
+//!          openxr::Posef::IDENTITY,
+//!      )?;
+//!      let head_locked_layer = UiQuadLayer::from_quat_pos(
+//!          1.6,
+//!          0.9,
+//!          head_relative_orientation,
+//!          head_relative_position,
+//!      )?;
+//!      let quad = build_ui_quad_layer(&head_locked_layer, &view_space, &ui_swapchain)?;
+//!      ```
+//!
+//!    [`UiQuadSpace::reference_space_type`] maps the pure space choice from
+//!    `horizon-vr-ui`'s `QuadSpace` to OpenXR's `XrReferenceSpaceType`.
 //! 2. **Frame acquisition**: on a rendered frame, after `xrWaitFrame` /
 //!    `xrBeginFrame`, acquire and wait the UI image with the same raw
 //!    timeout/outcome handling as the stereo swapchain:
@@ -129,15 +156,25 @@ pub const DEFAULT_UI_FORMAT: TextureFormat = TextureFormat::Bgra8Unorm;
 
 /// OpenXR reference space a UI quad pose is expressed in.
 ///
-/// The driver owns the actual `openxr::Space` (created as `STAGE` with a
-/// `LOCAL` fallback, see `XrFrameDriver`); this enum names the two supported
-/// choices and maps them to OpenXR's reference space type.
+/// Mirrors `horizon_vr_ui::QuadSpace` and maps each choice to its OpenXR
+/// `XrReferenceSpaceType`. The caller owns the actual `openxr::Space` and must
+/// pass one created for the matching [`Self::reference_space_type`] to
+/// [`build_ui_quad_layer`]:
+///
+/// - [`Self::Stage`] / [`Self::Local`]: the driver's `STAGE` space (or `LOCAL`
+///   fallback); the pose is the quad centre in that space.
+/// - [`Self::View`]: a `VIEW` space; the pose must already be relative to the
+///   head/view (for example `head_pose.inverse().compose(world_pose)` from
+///   `horizon-vr-ui`, or a head-local offset), not a stage/world pose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiQuadSpace {
     /// `XR_REFERENCE_SPACE_TYPE_STAGE`: floor-level, roomscale stage space.
     Stage,
     /// `XR_REFERENCE_SPACE_TYPE_LOCAL`: local origin, not floor-locked.
     Local,
+    /// `XR_REFERENCE_SPACE_TYPE_VIEW`: head/view space for a head-locked quad;
+    /// the pose must already be relative to the view origin.
+    View,
 }
 
 impl UiQuadSpace {
@@ -146,6 +183,7 @@ impl UiQuadSpace {
         match self {
             Self::Stage => openxr::ReferenceSpaceType::STAGE,
             Self::Local => openxr::ReferenceSpaceType::LOCAL,
+            Self::View => openxr::ReferenceSpaceType::VIEW,
         }
     }
 }
@@ -170,6 +208,14 @@ pub enum UiLayerError {
     /// The swapchain width or height exceeds [`MAX_UI_PIXEL_DIMENSION`].
     #[error("UI swapchain size {width}x{height} exceeds the {max}-pixel UI dimension limit")]
     ImageTooLarge { width: u32, height: u32, max: u32 },
+    /// The sub-image array layer index does not fit the swapchain's `array_size`.
+    #[error(
+        "UI sub-image array index {image_array_index} is out of range for array_size {array_size}"
+    )]
+    InvalidArrayIndex {
+        image_array_index: u32,
+        array_size: u32,
+    },
     /// The sub-image rectangle is negative, zero-sized, or extends outside the image.
     #[error(
         "UI image rect offset ({}, {}) extent {}x{} is invalid for a {width}x{height} swapchain image",
@@ -309,9 +355,7 @@ pub fn validate_ui_image_rect(
     width: u32,
     height: u32,
 ) -> Result<(), UiLayerError> {
-    if width == 0 || height == 0 {
-        return Err(UiLayerError::InvalidImageSize { width, height });
-    }
+    validate_ui_image_size(width, height)?;
     if image_rect.offset.x < 0
         || image_rect.offset.y < 0
         || image_rect.extent.width <= 0
@@ -333,6 +377,69 @@ pub fn validate_ui_image_rect(
         });
     }
     Ok(())
+}
+
+/// Source of the OpenXR reference space attached to a UI quad layer.
+///
+/// Implemented for [`openxr::Space`]; the trait is public so tests and future
+/// adapters can supply lightweight fakes without a live OpenXR session.
+pub trait UiSpaceSource {
+    /// Attach this reference space to a quad layer builder.
+    fn attach_space<'a>(
+        &'a self,
+        quad: CompositionLayerQuad<'a, openxr::Vulkan>,
+    ) -> CompositionLayerQuad<'a, openxr::Vulkan>;
+}
+
+impl UiSpaceSource for openxr::Space {
+    fn attach_space<'a>(
+        &'a self,
+        quad: CompositionLayerQuad<'a, openxr::Vulkan>,
+    ) -> CompositionLayerQuad<'a, openxr::Vulkan> {
+        quad.space(self)
+    }
+}
+
+/// Source of the OpenXR UI swapchain attached to a [`UiSubImage`].
+///
+/// Implemented for [`XrUiSwapchain`]; the trait is public so tests can supply
+/// lightweight fakes and exercise validation without a live OpenXR session.
+pub trait UiSwapchainSource {
+    /// Width of each swapchain image, in pixels.
+    fn width(&self) -> u32;
+    /// Height of each swapchain image, in pixels.
+    fn height(&self) -> u32;
+    /// Number of array layers per swapchain image.
+    fn array_size(&self) -> u32;
+    /// Build the OpenXR sub-image pointing at this swapchain's handle.
+    fn attach_sub_image<'a>(
+        &'a self,
+        sub_image: &UiSubImage,
+    ) -> openxr::SwapchainSubImage<'a, openxr::Vulkan>;
+}
+
+impl UiSwapchainSource for XrUiSwapchain {
+    fn width(&self) -> u32 {
+        XrUiSwapchain::width(self)
+    }
+
+    fn height(&self) -> u32 {
+        XrUiSwapchain::height(self)
+    }
+
+    fn array_size(&self) -> u32 {
+        XrUiSwapchain::array_size(self)
+    }
+
+    fn attach_sub_image<'a>(
+        &'a self,
+        sub_image: &UiSubImage,
+    ) -> openxr::SwapchainSubImage<'a, openxr::Vulkan> {
+        openxr::SwapchainSubImage::new()
+            .swapchain(self.handle())
+            .image_array_index(sub_image.image_array_index())
+            .image_rect(sub_image.image_rect())
+    }
 }
 
 /// The sub-image of a full 2D UI swapchain image: offset `(0, 0)`, extent
@@ -374,27 +481,54 @@ impl UiSubImage {
         self.image_array_index
     }
 
+    /// Validate this sub-image against a swapchain of `width` x `height` with
+    /// `array_size` layers: the rectangle must fit inside the image and
+    /// `image_array_index` must be below `array_size`.
+    pub fn validate_for(
+        &self,
+        width: u32,
+        height: u32,
+        array_size: u32,
+    ) -> Result<(), UiLayerError> {
+        validate_ui_image_rect(self.image_rect, width, height)?;
+        if self.image_array_index >= array_size {
+            return Err(UiLayerError::InvalidArrayIndex {
+                image_array_index: self.image_array_index,
+                array_size,
+            });
+        }
+        Ok(())
+    }
+
     /// Convert to an `openxr::SwapchainSubImage` referencing `swapchain`'s
     /// handle with array index `0` and this rectangle.
-    pub fn to_openxr<'a>(
+    ///
+    /// Validates the rectangle against `swapchain.width()`/`height()` and that
+    /// `image_array_index < swapchain.array_size()` before building the
+    /// OpenXR sub-image.
+    pub fn to_openxr<'a, S: UiSwapchainSource + ?Sized>(
         &self,
-        swapchain: &'a XrUiSwapchain,
-    ) -> openxr::SwapchainSubImage<'a, openxr::Vulkan> {
-        openxr::SwapchainSubImage::new()
-            .swapchain(swapchain.handle())
-            .image_array_index(self.image_array_index)
-            .image_rect(self.image_rect)
+        swapchain: &'a S,
+    ) -> Result<openxr::SwapchainSubImage<'a, openxr::Vulkan>, UiLayerError> {
+        self.validate_for(
+            swapchain.width(),
+            swapchain.height(),
+            swapchain.array_size(),
+        )?;
+        Ok(swapchain.attach_sub_image(self))
     }
 }
 
 /// Validated placement and physical size of one `XrCompositionLayerQuad`.
 ///
 /// `pose` is the centre of the quad in the reference space passed to
-/// [`build_ui_quad_layer`] (the driver's `STAGE` space, or `LOCAL` when it
-/// fell back). `size` is in metres. Construct with [`Self::new`] or
-/// [`Self::from_quat_pos`] so pose/size are validated and the orientation is
-/// normalised; [`Self::validate`] / [`Self::validate_for_swapchain`] can be
-/// called again after mutating the public fields.
+/// [`build_ui_quad_layer`]: the driver's `STAGE` space (or `LOCAL` fallback)
+/// for [`UiQuadSpace::Stage`]/[`UiQuadSpace::Local`], or a `VIEW` space with a
+/// pose already relative to the head/view for [`UiQuadSpace::View`]. `size` is
+/// in metres. Construct with [`Self::new`] or [`Self::from_quat_pos`] so
+/// pose/size are validated and the orientation is normalised;
+/// [`Self::validate`] / [`Self::validate_for_swapchain`] can be called again
+/// after mutating the public fields.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UiQuadLayer {
     /// Centre pose of the quad in the layer's reference space.
@@ -535,27 +669,34 @@ fn apply_quad_fields<'a>(
 /// Validates the layer size, pose and aspect against `swapchain.width()` x
 /// `swapchain.height()`, normalises the orientation, and fills:
 ///
-/// - `space`: the driver's reference space (`STAGE`, or `LOCAL` fallback);
+/// - `space`: the driver's reference space (`STAGE`, or `LOCAL` fallback, or a
+///   `VIEW` space created with [`UiQuadSpace::View::reference_space_type`]);
+///   `layer.pose` must be expressed in that space (head-relative for `VIEW`);
 /// - `pose` / `size`: centre pose and physical size in metres;
 /// - `eye_visibility` (`BOTH` by default) and `layer_flags`
 ///   (`BLEND_TEXTURE_SOURCE_ALPHA` by default);
 /// - `sub_image`: `swapchain.handle()`, `image_array_index(0)` and
-///   `image_rect` of `(0, 0, swapchain.width(), swapchain.height())`.
+///   `image_rect` of `(0, 0, swapchain.width(), swapchain.height())`,
+///   validated against the swapchain size and `array_size`.
 ///
 /// The returned value borrows `space` and `swapchain`; pass it to
 /// `FrameStream::end` next to the projection layer (after it, so the UI is
 /// drawn on top) before either borrow ends.
-pub fn build_ui_quad_layer<'a>(
+pub fn build_ui_quad_layer<'a, P, S>(
     layer: &UiQuadLayer,
-    space: &'a openxr::Space,
-    swapchain: &'a XrUiSwapchain,
-) -> Result<CompositionLayerQuad<'a, openxr::Vulkan>, UiLayerError> {
+    space: &'a P,
+    swapchain: &'a S,
+) -> Result<CompositionLayerQuad<'a, openxr::Vulkan>, UiLayerError>
+where
+    P: UiSpaceSource + ?Sized,
+    S: UiSwapchainSource + ?Sized,
+{
     let width = swapchain.width();
     let height = swapchain.height();
     layer.validate_for_swapchain(width, height)?;
-    let sub_image = UiSubImage::full_image(width, height)?.to_openxr(swapchain);
+    let sub_image = UiSubImage::full_image(width, height)?.to_openxr(swapchain)?;
     let quad = apply_quad_fields(CompositionLayerQuad::new(), layer)?;
-    Ok(quad.space(space).sub_image(sub_image))
+    Ok(space.attach_space(quad).sub_image(sub_image))
 }
 
 /// A 2D OpenXR UI swapchain (`array_size = 1`) whose images are wrapped as
@@ -760,6 +901,7 @@ impl std::fmt::Debug for XrUiSwapchain {
 mod tests {
     use super::*;
     use crate::swapchain::negotiate_vr_format;
+    use openxr::sys::Handle as _;
     use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba8Unorm, Rgba8UnormSrgb};
 
     // Raw Vulkan VkFormat values from the Vulkan specification.
@@ -767,6 +909,8 @@ mod tests {
     const VK_RGBA8_SRGB: u32 = 43;
     const VK_BGRA8_UNORM: u32 = 44;
     const VK_BGRA8_SRGB: u32 = 50;
+    const FAKE_SPACE_HANDLE: u64 = 0x1111;
+    const FAKE_SWAPCHAIN_HANDLE: u64 = 0x2222;
 
     fn pose_at(position: [f32; 3]) -> Posef {
         Posef {
@@ -776,6 +920,71 @@ mod tests {
                 y: position[1],
                 z: position[2],
             },
+        }
+    }
+
+    /// Test double for `openxr::Space` that stamps a sentinel raw handle.
+    struct FakeSpace {
+        raw_handle: u64,
+    }
+
+    impl UiSpaceSource for FakeSpace {
+        fn attach_space<'a>(
+            &'a self,
+            quad: CompositionLayerQuad<'a, openxr::Vulkan>,
+        ) -> CompositionLayerQuad<'a, openxr::Vulkan> {
+            let mut raw = *quad.as_raw();
+            raw.space = openxr::sys::Space::from_raw(self.raw_handle);
+            // SAFETY: test-only sentinel handle; the builder is only inspected
+            // through `as_raw()` and never passed to OpenXR.
+            unsafe { CompositionLayerQuad::from_raw(raw) }
+        }
+    }
+
+    /// Test double for `XrUiSwapchain` that stamps a sentinel swapchain handle.
+    struct FakeSwapchain {
+        width: u32,
+        height: u32,
+        array_size: u32,
+        raw_handle: u64,
+    }
+
+    impl FakeSwapchain {
+        fn new(width: u32, height: u32, array_size: u32, raw_handle: u64) -> Self {
+            Self {
+                width,
+                height,
+                array_size,
+                raw_handle,
+            }
+        }
+    }
+
+    impl UiSwapchainSource for FakeSwapchain {
+        fn width(&self) -> u32 {
+            self.width
+        }
+
+        fn height(&self) -> u32 {
+            self.height
+        }
+
+        fn array_size(&self) -> u32 {
+            self.array_size
+        }
+
+        fn attach_sub_image<'a>(
+            &'a self,
+            sub_image: &UiSubImage,
+        ) -> openxr::SwapchainSubImage<'a, openxr::Vulkan> {
+            let raw = openxr::sys::SwapchainSubImage {
+                swapchain: openxr::sys::Swapchain::from_raw(self.raw_handle),
+                image_rect: sub_image.image_rect(),
+                image_array_index: sub_image.image_array_index(),
+            };
+            // SAFETY: test-only sentinel handle; the sub-image is only
+            // inspected through `as_raw()` and never passed to OpenXR.
+            unsafe { openxr::SwapchainSubImage::from_raw(raw) }
         }
     }
 
@@ -813,28 +1022,64 @@ mod tests {
     fn sub_image_covers_the_full_image_at_layer_zero() {
         let sub = UiSubImage::full_image(1600, 900).unwrap();
         assert_eq!(sub.image_array_index(), 0);
-        assert_eq!(
-            sub.image_rect(),
-            Rect2Di {
-                offset: openxr::Offset2Di { x: 0, y: 0 },
-                extent: openxr::Extent2Di {
-                    width: 1600,
-                    height: 900,
-                },
-            }
-        );
-        assert_eq!(
-            openxr::SwapchainSubImage::<openxr::Vulkan>::new()
-                .image_array_index(sub.image_array_index())
-                .image_rect(sub.image_rect())
-                .as_raw()
-                .image_array_index,
-            0
-        );
+        let expected_rect = Rect2Di {
+            offset: openxr::Offset2Di { x: 0, y: 0 },
+            extent: openxr::Extent2Di {
+                width: 1600,
+                height: 900,
+            },
+        };
+        assert_eq!(sub.image_rect(), expected_rect);
+
+        let swapchain = FakeSwapchain::new(1600, 900, 1, FAKE_SWAPCHAIN_HANDLE);
+        let openxr_sub = sub.to_openxr(&swapchain).unwrap();
+        let raw = openxr_sub.as_raw();
+        assert_eq!(raw.swapchain.into_raw(), FAKE_SWAPCHAIN_HANDLE);
+        assert_eq!(raw.image_array_index, 0);
+        assert_eq!(raw.image_rect, expected_rect);
+
         assert!(matches!(
             UiSubImage::full_image(0, 900),
             Err(UiLayerError::InvalidImageSize { .. })
         ));
+    }
+
+    #[test]
+    fn to_openxr_rejects_rect_outside_swapchain_and_bad_array_index() {
+        let sub = UiSubImage::full_image(4096, 4096).unwrap();
+        let smaller = FakeSwapchain::new(1600, 900, 1, FAKE_SWAPCHAIN_HANDLE);
+        let error = match sub.to_openxr(&smaller) {
+            Ok(_) => panic!("4096x4096 sub-image must not fit a 1600x900 swapchain"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(
+                error,
+                UiLayerError::InvalidImageRect {
+                    width: 1600,
+                    height: 900,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+
+        let bad_index = UiSubImage {
+            image_rect: sub.image_rect(),
+            image_array_index: 1,
+        };
+        let swapchain = FakeSwapchain::new(4096, 4096, 1, FAKE_SWAPCHAIN_HANDLE);
+        let error = match bad_index.to_openxr(&swapchain) {
+            Ok(_) => panic!("array index 1 must not fit an array_size 1 swapchain"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error,
+            UiLayerError::InvalidArrayIndex {
+                image_array_index: 1,
+                array_size: 1,
+            }
+        );
     }
 
     #[test]
@@ -923,6 +1168,18 @@ mod tests {
             validate_ui_image_rect(full, 0, 900),
             Err(UiLayerError::InvalidImageSize { .. })
         ));
+        for (width, height) in [(u32::MAX, 900), (1600, u32::MAX), (4097, 900)] {
+            assert!(
+                matches!(
+                    validate_ui_image_rect(full, width, height),
+                    Err(UiLayerError::ImageTooLarge {
+                        max: MAX_UI_PIXEL_DIMENSION,
+                        ..
+                    })
+                ),
+                "oversized swapchain must return ImageTooLarge for {width}x{height}"
+            );
+        }
     }
 
     #[test]
@@ -1110,6 +1367,41 @@ mod tests {
         assert_eq!(raw.pose.position.z, -1.5);
         assert!((raw.pose.orientation.w - 1.0).abs() < 1e-6);
 
+        // `build_ui_quad_layer` attaches both the reference space and the
+        // validated swapchain sub-image (full image, array index 0).
+        let fake_space = FakeSpace {
+            raw_handle: FAKE_SPACE_HANDLE,
+        };
+        let fake_swapchain = FakeSwapchain::new(1600, 900, 1, FAKE_SWAPCHAIN_HANDLE);
+        let built = build_ui_quad_layer(&layer, &fake_space, &fake_swapchain).unwrap();
+        let raw = built.as_raw();
+        assert_eq!(raw.space.into_raw(), FAKE_SPACE_HANDLE);
+        assert_eq!(raw.sub_image.swapchain.into_raw(), FAKE_SWAPCHAIN_HANDLE);
+        assert_eq!(raw.sub_image.image_array_index, 0);
+        assert_eq!(
+            raw.sub_image.image_rect,
+            Rect2Di {
+                offset: openxr::Offset2Di { x: 0, y: 0 },
+                extent: openxr::Extent2Di {
+                    width: 1600,
+                    height: 900,
+                },
+            }
+        );
+        assert_eq!(
+            raw.size,
+            Extent2Df {
+                width: 1.6,
+                height: 0.9
+            }
+        );
+        assert_eq!(raw.eye_visibility, EyeVisibility::BOTH);
+        assert_eq!(
+            raw.layer_flags,
+            CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
+                | CompositionLayerFlags::UNPREMULTIPLIED_ALPHA
+        );
+
         // Fields mutated after construction are revalidated/renormalised when built.
         let mut mutated = layer;
         mutated.pose.orientation = openxr::Quaternionf {
@@ -1156,7 +1448,7 @@ mod tests {
     }
 
     #[test]
-    fn quad_space_maps_to_stage_and_local_reference_spaces() {
+    fn quad_space_maps_to_stage_local_and_view_reference_spaces() {
         assert_eq!(
             UiQuadSpace::Stage.reference_space_type(),
             openxr::ReferenceSpaceType::STAGE
@@ -1164,6 +1456,10 @@ mod tests {
         assert_eq!(
             UiQuadSpace::Local.reference_space_type(),
             openxr::ReferenceSpaceType::LOCAL
+        );
+        assert_eq!(
+            UiQuadSpace::View.reference_space_type(),
+            openxr::ReferenceSpaceType::VIEW
         );
         let error: XrGpuError = UiLayerError::InvalidPose.into();
         assert!(matches!(
