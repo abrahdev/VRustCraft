@@ -27,13 +27,14 @@ pub use comfort::{
 };
 pub use config::{
     ComfortConfig, ConfigError, SMOOTH_TURN_DEGREES_PER_SECOND, SMOOTH_TURN_DEGREES_PER_TICK,
-    SNAP_TURN_DEGREES_DEFAULT, SNAP_TURN_THRESHOLD_DEFAULT, TURN_INCREMENT_OPTIONS, VrConfig,
+    SNAP_TURN_DEGREES_DEFAULT, SNAP_TURN_THRESHOLD_DEFAULT, TELEPORT_MAX_DISTANCE_DEFAULT,
+    TURN_INCREMENT_OPTIONS, VrConfig,
 };
 pub use input::{
     ActionBindings, DEFAULT_DEADZONE, DIGITAL_AXIS_THRESHOLD, Edges, GameAction, InputConfig,
     ParseGameActionError, ResolvedInput, VrButton, VrHand, VrInputFrame, action_bits,
     apply_axis_deadzone, apply_radial_deadzone, axis_to_digital_movement, look_axes, look_delta,
-    move_vector, movement_axes, raw_movement_axes, resolve_input, snap_requested,
+    move_vector, movement_axes, raw_look_axes, raw_movement_axes, resolve_input, snap_requested,
 };
 pub use locomotion::{
     DEFAULT_ACCELERATION, DEFAULT_DECELERATION, DEFAULT_SPRINT_SPEED, DEFAULT_SPRINT_THRESHOLD,
@@ -46,7 +47,8 @@ pub use locomotion::{
     TELEPORT_LIMIT_HORIZ_DEFAULT, TELEPORT_LIMIT_UP_DEFAULT, TeleportCost, TeleportDestination,
     TeleportEnergy, TeleportError, TeleportHit, horizontal_gaze_direction, plan_teleport,
     planar_move_direction, snap_to_block_center, snap_to_block_surface, teleport_arc_vivecraft,
-    teleport_energy_cost, teleport_exhaustion, validate_teleport_destination, wants_sprint,
+    teleport_arc_vivecraft_rolled, teleport_energy_cost, teleport_exhaustion, teleport_launch_axis,
+    validate_teleport_destination, wants_sprint,
 };
 pub use math::{
     EYE_HEIGHT, Fov, Pose, SnapTurnAccumulator, StageWorld, asymmetric_projection,

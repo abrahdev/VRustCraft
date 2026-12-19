@@ -622,43 +622,69 @@ fn resolve_teleport_hit(hit: TeleportHit) -> Result<Vec3, TeleportError> {
     Ok(Vec3::new(hit.point.x, surface_y, hit.point.z))
 }
 
+/// Computes Vivecraft's roll-corrected teleport launch axis.
+///
+/// `TeleportTracker.updateTeleportArc` builds `matrix4f4 = matrix4f * rotationZ(-roll)` and
+/// takes `vector31 = matrix4f4.transform((0, 1, 0))`. With the aim rotation's local basis
+/// columns `right` (local +X) and `up` (local +Y) in world space, this equals
+/// `sin(roll) * right + cos(roll) * up`. `roll_radians` is the pose Euler roll converted to
+/// radians. Non-finite basis/roll inputs are sanitized (invalid basis returns `Vec3::ZERO`,
+/// non-finite roll acts as 0) and the result is normalized to a unit launch axis.
+pub fn teleport_launch_axis(right: Vec3, up: Vec3, roll_radians: f32) -> Vec3 {
+    if !right.is_finite() || !up.is_finite() {
+        return Vec3::ZERO;
+    }
+    let roll = if roll_radians.is_finite() {
+        roll_radians
+    } else {
+        0.0
+    };
+    let axis = right * roll.sin() + up * roll.cos();
+    let length_squared = axis.length_squared();
+    if axis.is_finite() && length_squared > f32::MIN_POSITIVE {
+        axis / length_squared.sqrt()
+    } else {
+        Vec3::ZERO
+    }
+}
+
 /// Traces the Vivecraft 1.17 teleport arc in world space.
 ///
 /// Mirrors `TeleportTracker.updateTeleportArc` (`TeleportTracker.java:278-356`):
 ///
 /// * at most 50 arc points (`origin` at index 0 plus up to 49 simulated steps),
 /// * one step per 20 Hz tick (one step represents 0.05 s),
-/// * launch velocity `direction * 0.5` per step,
-/// * gravity `0.098` blocks per step² added after every step,
-/// * step `j` is simulated only while `j * 4 <= teleport_energy`, so the arc is cut short
-///   when energy is insufficient (with zero energy the result is just `[origin]`).
+/// * launch velocity `launch_axis * 0.5` per step,
+/// * acceleration `-launch_axis * 0.098` per step² added after every step, collinear
+///   opposite to the launch axis (Vivecraft `vec32 = -vector31 * 0.098`, not world-down),
+/// * step `j` is simulated only while `j * 4 > teleport_energy` is false, so the arc is cut
+///   short when energy is insufficient (with zero energy the result is just `[origin]`).
+///   As in Java, NaN or `+inf` energy never satisfies `>` and therefore simulates all 49
+///   steps; `-inf` stops before the first step.
 ///
-/// No implicit floor is applied: the arc is traced in full world space including negative Y.
-/// Invalid or zero direction returns `[origin]`; a non-finite origin returns an empty vector.
-pub fn teleport_arc_vivecraft(origin: Vec3, direction: Vec3, teleport_energy: f32) -> Vec<Vec3> {
+/// `launch_axis` is the roll-corrected axis from [`teleport_launch_axis`]
+/// (`matrix4f4.transform((0, 1, 0))` in Vivecraft). No implicit floor is applied: the arc is
+/// traced in full world space including negative Y. Invalid or zero axis returns `[origin]`;
+/// a non-finite origin returns an empty vector.
+pub fn teleport_arc_vivecraft(origin: Vec3, launch_axis: Vec3, teleport_energy: f32) -> Vec<Vec3> {
     if !origin.is_finite() {
         return Vec::new();
     }
-    if !direction.is_finite() || direction.length_squared() <= f32::MIN_POSITIVE {
+    if !launch_axis.is_finite() || launch_axis.length_squared() <= f32::MIN_POSITIVE {
         return vec![origin];
     }
-    let length = direction.length();
-    let dir = direction / length;
-    if !dir.is_finite() {
+    let length = launch_axis.length();
+    let axis = launch_axis / length;
+    if !axis.is_finite() {
         return vec![origin];
     }
-    let energy = if teleport_energy.is_finite() {
-        teleport_energy
-    } else {
-        0.0
-    };
     let mut points = Vec::with_capacity(TELEPORT_ARC_MAX_STEPS);
     points.push(origin);
     let mut position = origin;
-    let mut velocity = dir * TELEPORT_ARC_SPEED_PER_STEP;
-    let gravity = Vec3::new(0.0, -TELEPORT_ARC_GRAVITY_PER_STEP, 0.0);
+    let mut velocity = axis * TELEPORT_ARC_SPEED_PER_STEP;
+    let acceleration = -axis * TELEPORT_ARC_GRAVITY_PER_STEP;
     for step in 1..TELEPORT_ARC_MAX_STEPS {
-        if step as f32 * TELEPORT_ARC_ENERGY_PER_STEP > energy {
+        if step as f32 * TELEPORT_ARC_ENERGY_PER_STEP > teleport_energy {
             break;
         }
         position += velocity;
@@ -666,21 +692,38 @@ pub fn teleport_arc_vivecraft(origin: Vec3, direction: Vec3, teleport_energy: f3
             break;
         }
         points.push(position);
-        velocity += gravity;
+        velocity += acceleration;
     }
     points
+}
+
+/// Convenience form of [`teleport_arc_vivecraft`] that derives the roll-corrected launch axis
+/// from the aim basis (`right`/`up`) and Euler `roll_radians` via [`teleport_launch_axis`].
+pub fn teleport_arc_vivecraft_rolled(
+    origin: Vec3,
+    right: Vec3,
+    up: Vec3,
+    roll_radians: f32,
+    teleport_energy: f32,
+) -> Vec<Vec3> {
+    teleport_arc_vivecraft(
+        origin,
+        teleport_launch_axis(right, up, roll_radians),
+        teleport_energy,
+    )
 }
 
 /// Traces the Vivecraft teleport arc and returns a validated destination at the reported surface.
 ///
 /// The arc is [`teleport_arc_vivecraft`] (fixed 20 Hz step model, 0.5 blocks/step launch
-/// velocity, 0.098 blocks/step² gravity, cut by `teleport_energy`). It is always ballistic
-/// and collision-driven: `collide` is called for each segment `(previous, next)` in order and
-/// the first `Some(hit)` ends the arc. The hit's real surface height is preserved without
-/// re-snapping: callbacks report partial-block tops through `point.y` or
-/// [`TeleportHit::surface_y`]. A hit with a non-finite point or surface returns
-/// [`TeleportError::InvalidInput`]; a hit that is not landable or whose destination AABB is
-/// not free returns [`TeleportError::NotLandable`].
+/// velocity, `-0.098 * launch_axis` collisionless acceleration collinear to the launch axis,
+/// cut by `teleport_energy`). `launch_axis` is the roll-corrected axis from
+/// [`teleport_launch_axis`]. It is always ballistic and collision-driven: `collide` is called
+/// for each segment `(previous, next)` in order and the first `Some(hit)` ends the arc. The
+/// hit's real surface height is preserved without re-snapping: callbacks report partial-block
+/// tops through `point.y` or [`TeleportHit::surface_y`]. A hit with a non-finite point or
+/// surface returns [`TeleportError::InvalidInput`]; a hit that is not landable or whose
+/// destination AABB is not free returns [`TeleportError::NotLandable`].
 ///
 /// The collision callback is authoritative: if it never reports a hit (void, End, open air)
 /// or the energy is too low for even one step, the plan returns [`TeleportError::NoSurface`].
@@ -691,7 +734,7 @@ pub fn teleport_arc_vivecraft(origin: Vec3, direction: Vec3, teleport_energy: f3
 /// roomscale movement and roomscale trackers.
 pub fn plan_teleport<F>(
     origin: Vec3,
-    direction: Vec3,
+    launch_axis: Vec3,
     max_distance: f32,
     teleport_energy: f32,
     mut collide: F,
@@ -700,14 +743,14 @@ where
     F: FnMut(Vec3, Vec3) -> Option<TeleportHit>,
 {
     if !origin.is_finite()
-        || !direction.is_finite()
-        || direction.length_squared() <= f32::MIN_POSITIVE
+        || !launch_axis.is_finite()
+        || launch_axis.length_squared() <= f32::MIN_POSITIVE
         || !max_distance.is_finite()
         || max_distance <= 0.0
     {
         return Err(TeleportError::InvalidInput);
     }
-    let samples = teleport_arc_vivecraft(origin, direction, teleport_energy);
+    let samples = teleport_arc_vivecraft(origin, launch_axis, teleport_energy);
     if samples.len() < 2 {
         return Err(TeleportError::NoSurface);
     }
@@ -794,12 +837,15 @@ impl TeleportEnergy {
         self.energy + 1e-4 >= teleport_energy_cost(distance)
     }
 
-    /// Spends the teleport cost, returning `false` (and changing nothing) if it is too costly.
+    /// Spends `distance * 4` energy for a valid distance, allowing the balance to go negative
+    /// like Vivecraft's `teleportEnergy -= movementTeleportDistance * 4` (`apply_teleport_cost`
+    /// models the same rules). Returns `false` (and changes nothing) only for a non-finite or
+    /// negative distance; use [`Self::can_afford`] for a pre-check without clamping spending.
     pub fn spend(&mut self, distance: f32) -> bool {
-        if !self.can_afford(distance) {
+        if !distance.is_finite() || distance < 0.0 {
             return false;
         }
-        self.energy = (self.energy - teleport_energy_cost(distance)).max(0.0);
+        self.energy -= teleport_energy_cost(distance);
         true
     }
 
@@ -1461,6 +1507,63 @@ mod tests {
     }
 
     #[test]
+    fn teleport_launch_axis_and_collinear_gravity_match_vivecraft() {
+        let right = Vec3::X;
+        let up = Vec3::Y;
+        // With zero roll, matrix4f * rotationZ(0) * (0,1,0) is the aim up column.
+        assert_vec_close(teleport_launch_axis(right, up, 0.0), Vec3::Y, 1e-6);
+        // rotationZ(-roll) * (0,1,0) = (sin(roll), cos(roll), 0).
+        assert_vec_close(
+            teleport_launch_axis(right, up, std::f32::consts::FRAC_PI_2),
+            Vec3::X,
+            1e-6,
+        );
+        assert_vec_close(
+            teleport_launch_axis(right, up, -std::f32::consts::FRAC_PI_2),
+            Vec3::NEG_X,
+            1e-6,
+        );
+        assert_eq!(teleport_launch_axis(Vec3::NAN, up, 0.0), Vec3::ZERO);
+        // Non-finite roll falls back to 0 (no roll correction).
+        assert_vec_close(teleport_launch_axis(right, up, f32::NAN), Vec3::Y, 1e-6);
+        // Rolled arc convenience uses the same axis.
+        let origin = Vec3::new(1.0, 2.0, 3.0);
+        let direct = teleport_arc_vivecraft(
+            origin,
+            teleport_launch_axis(right, up, std::f32::consts::FRAC_PI_2),
+            100.0,
+        );
+        let rolled =
+            teleport_arc_vivecraft_rolled(origin, right, up, std::f32::consts::FRAC_PI_2, 100.0);
+        assert_eq!(rolled, direct);
+        for (a, b) in rolled.iter().zip(direct.iter()) {
+            assert_vec_close(*a, *b, 1e-6);
+        }
+
+        // A horizontal launch axis keeps Y constant and decelerates along the launch axis
+        // (`acceleration = -axis * 0.098`), exactly like Vivecraft's `vec32 = -vector31 * f`.
+        let axis = Vec3::Z;
+        let points = teleport_arc_vivecraft(origin, axis, TELEPORT_ENERGY_MAX);
+        assert_eq!(points.len(), 26);
+        for (index, point) in points.iter().enumerate() {
+            let step = index as f32;
+            let expected = 0.5 * step - 0.098 * step * (step - 1.0) / 2.0;
+            assert_close(point.y, origin.y, 1e-5);
+            assert_close(point.x, origin.x, 1e-5);
+            assert_close(point.z, origin.z + expected, 1e-4);
+        }
+        // Tilted axis: gravity is collinear, so there is no orthogonal component.
+        let tilted = Vec3::new(0.3, 0.8, -0.5).normalize();
+        let tilted_points = teleport_arc_vivecraft(origin, tilted, 40.0);
+        for (index, point) in tilted_points.iter().enumerate() {
+            let step = index as f32;
+            let scalar = 0.5 * step - 0.098 * step * (step - 1.0) / 2.0;
+            let expected = origin + tilted * scalar;
+            assert_vec_close(*point, expected, 1e-4);
+        }
+    }
+
+    #[test]
     fn teleport_arc_vivecraft_matches_step_constants() {
         let origin = Vec3::new(1.0, 2.0, 3.0);
         let direction = Vec3::Z;
@@ -1468,17 +1571,6 @@ mod tests {
         let full = teleport_arc_vivecraft(origin, direction, TELEPORT_ENERGY_MAX);
         assert_eq!(full.len(), 26);
         assert_eq!(full[0], origin);
-        for (index, point) in full.iter().enumerate() {
-            let step = index as f32;
-            assert_close(point.z, origin.z + step * TELEPORT_ARC_SPEED_PER_STEP, 1e-4);
-            let expected_y = origin.y - TELEPORT_ARC_GRAVITY_PER_STEP * step * (step - 1.0) / 2.0;
-            assert_close(point.y, expected_y, 1e-4);
-        }
-        // Gravity is applied after each step; horizontal speed stays 0.5/step.
-        assert_close(full[1].y, origin.y, 1e-6);
-        assert_close(full[2].y, origin.y - TELEPORT_ARC_GRAVITY_PER_STEP, 1e-5);
-        assert_close(full[2].z, origin.z + 1.0, 1e-5);
-
         // Energy gates each step before it is simulated: 4/step cutoff (j * 4 > energy).
         assert_eq!(teleport_arc_vivecraft(origin, direction, 0.0).len(), 1);
         assert_eq!(teleport_arc_vivecraft(origin, direction, 3.9).len(), 1);
@@ -1489,7 +1581,23 @@ mod tests {
         let capped = teleport_arc_vivecraft(origin, direction, 10_000.0);
         assert_eq!(capped.len(), TELEPORT_ARC_MAX_STEPS);
         let last = *capped.last().expect("capped arc");
-        assert_close(last.z, origin.z + 49.0 * TELEPORT_ARC_SPEED_PER_STEP, 1e-4);
+        let expected_last = origin.z + 49.0 * 0.5 - 0.098 * 49.0 * 48.0 / 2.0;
+        assert_close(last.z, expected_last, 1e-3);
+
+        // Java's `!(j * 4 > energy)` never breaks for NaN or +inf, so all 49 steps run;
+        // -inf breaks before step 1.
+        assert_eq!(
+            teleport_arc_vivecraft(origin, direction, f32::NAN).len(),
+            TELEPORT_ARC_MAX_STEPS
+        );
+        assert_eq!(
+            teleport_arc_vivecraft(origin, direction, f32::INFINITY).len(),
+            TELEPORT_ARC_MAX_STEPS
+        );
+        assert_eq!(
+            teleport_arc_vivecraft(origin, direction, f32::NEG_INFINITY).len(),
+            1
+        );
 
         // Vertical and invalid inputs are safe.
         let up = teleport_arc_vivecraft(origin, Vec3::Y, 100.0);
@@ -1499,10 +1607,6 @@ mod tests {
             vec![origin]
         );
         assert!(teleport_arc_vivecraft(Vec3::NAN, direction, 100.0).is_empty());
-        assert_eq!(
-            teleport_arc_vivecraft(origin, direction, f32::NAN),
-            vec![origin]
-        );
     }
 
     #[test]
@@ -1512,18 +1616,18 @@ mod tests {
         let max_distance = 10.0;
         let energy = TELEPORT_ENERGY_MAX;
 
-        // A landable surface hit in the first segment at/after z = 4 keeps its real height.
+        // A landable surface hit in the first segment keeps its real height.
         let plan = plan_teleport(origin, direction, max_distance, energy, |_prev, next| {
-            (next.z >= 4.0).then_some(TeleportHit::new(Vec3::new(next.x, 0.4, next.z), true))
+            (next.z >= 0.5).then_some(TeleportHit::new(Vec3::new(next.x, 0.4, next.z), true))
         })
         .expect("landable surface");
         assert_eq!(plan.position.y, 0.4);
-        assert!(plan.position.z >= 4.0);
+        assert!(plan.position.z >= 0.5);
         assert!(plan.distance <= max_distance);
 
         // A non-landable hit (lava, cactus, ...) is rejected.
         let rejected = plan_teleport(origin, direction, max_distance, energy, |_, next| {
-            (next.z >= 2.0).then_some(TeleportHit::new(next, false))
+            (next.z >= 0.5).then_some(TeleportHit::new(next, false))
         });
         assert_eq!(rejected, Err(TeleportError::NotLandable));
 
@@ -1567,7 +1671,7 @@ mod tests {
         let origin = Vec3::new(0.0, -20.0, 0.0);
         let energy = TELEPORT_ENERGY_MAX;
         let plan = plan_teleport(origin, Vec3::Z, 10.0, energy, |_prev, next| {
-            (next.z >= 3.0).then_some(TeleportHit::new(Vec3::new(next.x, -18.5, next.z), true))
+            (next.z >= 0.5).then_some(TeleportHit::new(Vec3::new(next.x, -18.5, next.z), true))
         })
         .expect("negative origin landing");
         assert_close(plan.position.y, -18.5, 1e-5);
@@ -1579,7 +1683,7 @@ mod tests {
             5.0,
             energy,
             |_prev, next| {
-                (next.z >= 1.0).then_some(TeleportHit::new(Vec3::new(next.x, 0.0, next.z), true))
+                (next.z >= 0.5).then_some(TeleportHit::new(Vec3::new(next.x, 0.0, next.z), true))
             },
         )
         .expect("y = 0 origin");
@@ -1590,7 +1694,7 @@ mod tests {
             5.0,
             energy,
             |_prev, next| {
-                (next.z >= 1.0).then_some(TeleportHit::new(Vec3::new(next.x, -63.0, next.z), true))
+                (next.z >= 0.5).then_some(TeleportHit::new(Vec3::new(next.x, -63.0, next.z), true))
             },
         )
         .expect("negative-y bedrock landing");
@@ -1653,7 +1757,7 @@ mod tests {
         ];
         for (label, hit, expected_y) in cases {
             let plan = plan_teleport(origin, direction, max_distance, energy, |_prev, next| {
-                (next.z >= 4.0).then_some(hit)
+                (next.z >= 0.5).then_some(hit)
             })
             .unwrap_or_else(|error| panic!("{label}: {error:?}"));
             assert_close(plan.position.y, expected_y, 1e-5);
@@ -1661,22 +1765,22 @@ mod tests {
 
         // Non-finite hit points are invalid input even when the hit is not landable.
         for point in [
-            Vec3::new(f32::NAN, 0.0, 4.0),
-            Vec3::new(0.0, f32::INFINITY, 4.0),
+            Vec3::new(f32::NAN, 0.0, 0.5),
+            Vec3::new(0.0, f32::INFINITY, 0.5),
         ] {
             let result = plan_teleport(origin, direction, max_distance, energy, |_prev, next| {
-                (next.z >= 4.0).then_some(TeleportHit::new(point, false))
+                (next.z >= 0.5).then_some(TeleportHit::new(point, false))
             });
             assert_eq!(result, Err(TeleportError::InvalidInput));
         }
         // A non-finite explicit surface is also invalid input.
         let bad_surface = plan_teleport(origin, direction, max_distance, energy, |_prev, next| {
-            (next.z >= 4.0).then_some(TeleportHit::new(next, true).with_surface_y(f32::NAN))
+            (next.z >= 0.5).then_some(TeleportHit::new(next, true).with_surface_y(f32::NAN))
         });
         assert_eq!(bad_surface, Err(TeleportError::InvalidInput));
         // Blocked destination AABB is rejected instead of teleporting inside blocks.
         let blocked = plan_teleport(origin, direction, max_distance, energy, |_prev, next| {
-            (next.z >= 4.0).then_some(TeleportHit::new(next, true).with_aabb_free(false))
+            (next.z >= 0.5).then_some(TeleportHit::new(next, true).with_aabb_free(false))
         });
         assert_eq!(blocked, Err(TeleportError::NotLandable));
     }
@@ -1687,11 +1791,11 @@ mod tests {
         let mut segments = 0usize;
         let plan = plan_teleport(origin, Vec3::Z, 20.0, TELEPORT_ENERGY_MAX, |_prev, next| {
             segments += 1;
-            (next.z >= 1.5).then_some(TeleportHit::new(Vec3::new(next.x, 1.0, next.z), true))
+            (next.z >= 1.2).then_some(TeleportHit::new(Vec3::new(next.x, 1.0, next.z), true))
         })
         .expect("third arc step hits the surface");
         assert_eq!(segments, 3, "collision must stop after the first hit");
-        assert_close(plan.position.z, 1.5, 1e-5);
+        assert_close(plan.position.z, 1.206, 1e-2);
         assert_close(plan.position.y, 1.0, 1e-5);
     }
 
@@ -1714,29 +1818,21 @@ mod tests {
         });
         assert_eq!(short, Err(TeleportError::NoSurface));
         assert_eq!(segments, 2);
-        // Energy 16 allows step j=4, reaching z = 2.0 where the callback lands.
+        // Energy 16 allows step j=4 (z = 1.412) where the callback lands.
         let landed = plan_teleport(origin, Vec3::Z, 10.0, 16.0, |_prev, next| {
-            (next.z >= 2.0).then_some(TeleportHit::new(Vec3::new(next.x, origin.y, next.z), true))
+            (next.z >= 1.4).then_some(TeleportHit::new(Vec3::new(next.x, origin.y, next.z), true))
         })
         .expect("energy reaches the surface");
-        assert!(landed.position.z >= 2.0 - 1e-5);
+        assert!(landed.position.z >= 1.4 - 1e-5);
     }
 
     #[test]
     fn teleport_plan_enforces_max_distance_after_surface_resolution() {
         let origin = Vec3::new(0.0, 1.6, 0.0);
-        // Aim upward and forward; hit near the end at a high block top, pushing 3D distance
-        // past the limit.
-        let direction = Vec3::new(0.0, 1.0, 1.0);
-        let result = plan_teleport(
-            origin,
-            direction,
-            5.0,
-            TELEPORT_ENERGY_MAX,
-            |_prev, next| {
-                (next.z >= 3.5).then_some(TeleportHit::new(Vec3::new(next.x, 8.4, next.z), true))
-            },
-        );
+        // Hit the first arc segment at a high block top, pushing 3D distance past the limit.
+        let result = plan_teleport(origin, Vec3::Z, 5.0, TELEPORT_ENERGY_MAX, |_prev, next| {
+            (next.z >= 0.5).then_some(TeleportHit::new(Vec3::new(next.x, 8.4, next.z), true))
+        });
         assert!(
             matches!(result, Err(TeleportError::TooFar { .. })),
             "{result:?}"
@@ -1773,12 +1869,17 @@ mod tests {
         assert!(full.can_afford(25.0));
         assert!(!full.can_afford(25.1));
         assert!(!full.can_afford(f32::NAN));
+        // spend() deducts unconditionally and can leave a negative balance, matching
+        // Vivecraft's `teleportEnergy -= distance * 4` (no can_afford gate/clamp).
         assert!(full.spend(10.0));
         assert_close(full.energy(), 60.0, 1e-4);
-        assert!(!full.spend(20.0));
-        assert_close(full.energy(), 60.0, 1e-4);
+        assert!(full.spend(20.0));
+        assert_close(full.energy(), -20.0, 1e-4);
+        assert!(!full.spend(f32::NAN));
+        assert!(!full.spend(-1.0));
+        assert_close(full.energy(), -20.0, 1e-4);
         full.recharge_for(1.0);
-        assert_close(full.energy(), 80.0, 1e-4);
+        assert_close(full.energy(), 0.0, 1e-4);
         // A huge dt clamps the recharge amount before it can overflow to infinity.
         let mut drained = TeleportEnergy::new(10.0);
         drained.recharge_for(f32::MAX);
@@ -1918,13 +2019,13 @@ mod tests {
         let out = tracker.update(0.1, Vec3::Z, Vec3::Z, false);
         assert!(!out.active);
         assert_eq!(out.speed, 0.0);
-        // Yaw from averaged controller directions: two opposite x directions cancel to +Z.
+        // Yaw from averaged controller directions: two opposite x components cancel to +Z.
         tracker.clear();
         feed(&mut tracker, 0.0, 0.7, 0.7);
         let out = tracker.update(
             0.1,
-            Vec3::new(0.0, 0.0, 1.0),
-            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 1.0),
+            Vec3::new(-1.0, 0.0, 1.0),
             true,
         );
         assert_close(out.yaw_deg, 0.0, 1e-4);

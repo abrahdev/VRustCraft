@@ -50,7 +50,9 @@ pub struct ComfortConfig {
     /// Snap-turn step in degrees. Vivecraft's `worldRotationIncrement` default is `45`;
     /// configured presets are 10/36/45/90/180, and `0` selects smooth turn.
     pub snap_turn_degrees: f32,
-    /// Raw stick magnitude that triggers a snap turn (`0.5` in Vivecraft `MCVR.java:1066`).
+    /// Raw stick axis magnitude strictly above which a snap turn fires (`> 0.5` in Vivecraft
+    /// `MCVR.java:1066`). Read the raw axis with [`crate::input::raw_look_axes`] (or
+    /// [`crate::input::InputConfig::raw_look_axes`]) instead of the deadzoned `look_axes`.
     pub snap_turn_threshold: f32,
     /// Stick magnitude at or below which the snap detector re-arms (Quest hysteresis field).
     pub snap_turn_release: f32,
@@ -353,11 +355,12 @@ impl ComfortConfig {
 
     /// Checks Vivecraft's survival teleport limits (`TeleportTracker.java:322-341`).
     ///
-    /// `from` is the player's current position and `to` the candidate destination. Limits
-    /// apply only when not flying and `limited_survival_teleport` is on; a limit of `0` is
-    /// off. Sneaking forbids teleporting downward by more than `0.2`, and each directional
-    /// limit allows a `0.2` tolerance (up/down/horizontal multiplied by the jump/speed
-    /// factors).
+    /// `from` is the player's current position and `to` the candidate destination. Sneaking
+    /// always forbids teleporting downward by more than `0.2` (even while flying or with
+    /// limited survival off), matching the unconditional `if (isShiftKeyDown && d0 > 0.2)`
+    /// check. The directional limits apply only when not flying and
+    /// `limited_survival_teleport` is on; a limit of `0` is off. Each directional limit
+    /// allows a `0.2` tolerance (up/down/horizontal multiplied by the jump/speed factors).
     pub fn teleport_within_limits(
         &self,
         from: Vec3,
@@ -370,11 +373,14 @@ impl ComfortConfig {
         if !from.is_finite() || !to.is_finite() {
             return false;
         }
+        let delta = from - to;
+        let dy = delta.y;
+        if sneaking && dy > 0.2 {
+            return false;
+        }
         if may_fly || !self.limited_survival_teleport {
             return true;
         }
-        let delta = from - to;
-        let dy = delta.y;
         let horizontal = (delta.x * delta.x + delta.z * delta.z).sqrt();
         let jump_factor = if jump_factor.is_finite() && jump_factor > 0.0 {
             jump_factor
@@ -386,9 +392,6 @@ impl ComfortConfig {
         } else {
             1.0
         };
-        if sneaking && dy > 0.2 {
-            return false;
-        }
         if self.teleport_limit_down > 0 && dy > self.teleport_limit_down as f32 + 0.2 {
             return false;
         }
@@ -990,7 +993,7 @@ mod tests {
         let direction = Vec3::Z;
         let energy = crate::locomotion::TELEPORT_ENERGY_MAX;
         let collide = |_prev: Vec3, next: Vec3| {
-            (next.z >= 2.0).then_some(TeleportHit::new(Vec3::new(next.x, 1.45, next.z), true))
+            (next.z >= 0.5).then_some(TeleportHit::new(Vec3::new(next.x, 1.45, next.z), true))
         };
         let mut comfort = ComfortConfig::default();
         assert_eq!(
@@ -1003,7 +1006,7 @@ mod tests {
             .expect("teleport plan");
         // The reported hit surface height is preserved instead of ceil-snapped.
         assert_eq!(plan.position.y, 1.45);
-        assert!(plan.position.z >= 2.0);
+        assert!(plan.position.z >= 0.5);
         // Vivecraft's teleport arc is always ballistic: simulate_falling only controls
         // roomscale/trackers and does not flatten the arc.
         comfort.simulate_falling = false;
@@ -1047,28 +1050,31 @@ mod tests {
             comfort.teleport_plan(origin, Vec3::Z, energy, |_, _| None),
             Err(TeleportError::NoSurface)
         );
+        // Tilted launch axis: the collinear acceleration drops Y along the axis even with
+        // simulate_falling off.
+        let tilted_axis = Vec3::new(0.0, -0.5, 1.0);
         let plan = comfort
-            .teleport_plan(origin, Vec3::Z, energy, |_prev, next| {
-                (next.z >= origin.z + 3.0)
+            .teleport_plan(origin, tilted_axis, energy, |_prev, next| {
+                (next.z >= origin.z + 0.3)
                     .then_some(TeleportHit::new(Vec3::new(next.x, next.y, next.z), true))
             })
             .expect("arc collision");
-        assert!(plan.position.z >= origin.z + 3.0);
+        assert!(plan.position.z >= origin.z + 0.3);
         assert!(
             plan.position.y < origin.y,
-            "ballistic arc must drop even with simulate_falling off: {plan:?}"
+            "ballistic arc must move along its angled axis: {plan:?}"
         );
         // Negative origins remain valid in the world-space arc.
         let low_origin = Vec3::new(0.0, -20.0, 0.0);
         let low = comfort
-            .teleport_plan(low_origin, Vec3::Z, energy, |_prev, next| {
-                (next.z >= 1.0).then_some(TeleportHit::new(next, true))
+            .teleport_plan(low_origin, tilted_axis, energy, |_prev, next| {
+                (next.z >= low_origin.z + 0.3).then_some(TeleportHit::new(next, true))
             })
             .expect("negative-y arc");
         assert!(low.position.y < -20.0);
         // Invalid hit data is rejected as invalid input.
         let invalid = comfort.teleport_plan(origin, Vec3::Z, energy, |_prev, next| {
-            (next.z >= origin.z + 1.0)
+            (next.z >= origin.z + 0.5)
                 .then_some(TeleportHit::new(Vec3::new(f32::NAN, 0.0, next.z), true))
         });
         assert_eq!(invalid, Err(TeleportError::InvalidInput));
@@ -1142,10 +1148,43 @@ mod tests {
             1.0,
             1.0
         ));
-        // Flying bypasses survival limits, as does turning limited survival off.
+        // Flying and limited-survival-off bypass the directional limits, but the sneak
+        // downward block (`TeleportTracker.java:322-325`) applies unconditionally.
         assert!(comfort.teleport_within_limits(
             from,
-            Vec3::new(100.0, 0.0, 0.0),
+            Vec3::new(100.0, 64.0, 0.0),
+            true,
+            false,
+            1.0,
+            1.0
+        ));
+        assert!(!comfort.teleport_within_limits(
+            from,
+            Vec3::new(100.0, 64.0, 0.0),
+            false,
+            false,
+            1.0,
+            1.0
+        ));
+        assert!(!comfort.teleport_within_limits(
+            from,
+            Vec3::new(0.0, 63.7, 0.0),
+            true,
+            true,
+            1.0,
+            1.0
+        ));
+        assert!(!comfort.teleport_within_limits(
+            from,
+            Vec3::new(0.0, 63.7, 0.0),
+            false,
+            true,
+            1.0,
+            1.0
+        ));
+        assert!(comfort.teleport_within_limits(
+            from,
+            Vec3::new(100.0, 64.0, 0.0),
             true,
             true,
             1.0,
@@ -1154,7 +1193,23 @@ mod tests {
         comfort.limited_survival_teleport = false;
         assert!(comfort.teleport_within_limits(
             from,
-            Vec3::new(100.0, 0.0, 0.0),
+            Vec3::new(100.0, 64.0, 0.0),
+            false,
+            false,
+            1.0,
+            1.0
+        ));
+        assert!(!comfort.teleport_within_limits(
+            from,
+            Vec3::new(0.0, 63.7, 0.0),
+            false,
+            true,
+            1.0,
+            1.0
+        ));
+        assert!(comfort.teleport_within_limits(
+            from,
+            Vec3::new(100.0, 64.0, 0.0),
             false,
             true,
             1.0,

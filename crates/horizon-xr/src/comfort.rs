@@ -329,9 +329,9 @@ impl SnapTurnState {
     /// Returns `Some(1.0)` for a right snap, `Some(-1.0)` for a left snap, or `None`.
     ///
     /// `stick_x > 0` is a right push and `stick_x < 0` a left push. `threshold` is the
-    /// magnitude at which a snap fires; `release` is the magnitude at or below which the
-    /// detector re-arms. Multiply the returned direction by the configured snap step in
-    /// radians.
+    /// magnitude strictly above which a snap fires (Vivecraft `Math.abs(axis) > 0.5` on the
+    /// raw axis); `release` is the magnitude at or below which the detector re-arms.
+    /// Multiply the returned direction by the configured snap step in radians.
     pub fn snap_turn_direction(
         &mut self,
         stick_x: f32,
@@ -354,10 +354,10 @@ impl SnapTurnState {
             }
             return None;
         }
-        if stick_x >= threshold {
+        if stick_x > threshold {
             self.disarmed = true;
             Some(1.0)
-        } else if stick_x <= -threshold {
+        } else if stick_x < -threshold {
             self.disarmed = true;
             Some(-1.0)
         } else {
@@ -603,11 +603,12 @@ mod tests {
     #[test]
     fn snap_turn_fires_once_per_push_until_released() {
         let mut state = SnapTurnState::new();
-        // Below threshold: nothing.
+        // At or below threshold: nothing (Vivecraft uses strict `> 0.5` on the raw axis).
         assert_eq!(state.snap_turn_direction(0.2, 0.6, 0.25), None);
         assert_eq!(state.snap_turn_direction(0.59, 0.6, 0.25), None);
-        // Threshold crossing fires once.
-        assert_eq!(state.snap_turn_direction(0.6, 0.6, 0.25), Some(1.0));
+        assert_eq!(state.snap_turn_direction(0.6, 0.6, 0.25), None);
+        // Strictly above threshold fires once.
+        assert_eq!(state.snap_turn_direction(0.61, 0.6, 0.25), Some(1.0));
         assert!(state.is_disarmed());
         assert_eq!(state.snap_turn_direction(0.95, 0.6, 0.25), None);
         // Still disarmed while above the release threshold, even on the other side.
@@ -618,7 +619,8 @@ mod tests {
         // Releasing at or below the release threshold re-arms without firing.
         assert_eq!(state.snap_turn_direction(0.1, 0.6, 0.25), None);
         assert!(!state.is_disarmed());
-        // A fresh left push gives the correct sign.
+        // A fresh left push gives the correct sign; exactly -threshold does not fire.
+        assert_eq!(state.snap_turn_direction(-0.6, 0.6, 0.25), None);
         assert_eq!(state.snap_turn_direction(-0.65, 0.6, 0.25), Some(-1.0));
         assert_eq!(state.snap_turn_direction(-0.8, 0.6, 0.25), None);
         // Free function drives the same state: release re-arms, then snap.

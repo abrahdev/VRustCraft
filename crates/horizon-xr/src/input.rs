@@ -385,6 +385,15 @@ impl InputConfig {
         look_axes(self, frame)
     }
 
+    /// Raw look axes `[yaw right, pitch up]` before applying `deadzone`.
+    ///
+    /// Snap turning compares the raw horizontal axis with a strict `> 0.5` test
+    /// (`MCVR.java:1066`) and smooth turning scales `10 * axis` from the raw axis
+    /// (`MCVR.java:1052`), so camera turning uses these raw axes instead of [`Self::look_axes`].
+    pub fn raw_look_axes(&self, frame: &VrInputFrame) -> [f32; 2] {
+        raw_look_axes(self, frame)
+    }
+
     pub fn look_delta(&self, frame: &VrInputFrame, speed_rad_s: f32, dt: f32) -> [f32; 2] {
         if !speed_rad_s.is_finite() || !dt.is_finite() || speed_rad_s <= 0.0 || dt <= 0.0 {
             return [0.0, 0.0];
@@ -718,9 +727,22 @@ pub fn movement_axes(config: &InputConfig, frame: &VrInputFrame) -> [f32; 2] {
 /// [`GameAction::Turn`].
 ///
 /// Follows the same combined-stick rule as [`movement_axes`]. Returns `[0.0, 0.0]` when
-/// neither stick is bound to Turn.
+/// neither stick is bound to Turn. Camera turning should use [`raw_look_axes`] so the
+/// deadzone rescale does not shift Vivecraft's strict `> 0.5` snap threshold or smooth
+/// `10 * axis` scale.
 pub fn look_axes(config: &InputConfig, frame: &VrInputFrame) -> [f32; 2] {
     bound_stick(config, frame, GameAction::Turn).unwrap_or([0.0, 0.0])
+}
+
+/// Raw look axes `[yaw right, pitch up]` for the stick(s) bound to [`GameAction::Turn`]
+/// before applying the deadzone.
+///
+/// Both sticks bound to Turn are combined and clamped to the unit circle exactly like
+/// [`look_axes`]. Returns `[0.0, 0.0]` when neither stick is bound to Turn. Use
+/// `raw_look_axes(config, frame)[0]` for the raw horizontal turn axis consumed by
+/// [`crate::comfort::SnapTurnState`] and [`crate::math::smooth_turn`].
+pub fn raw_look_axes(config: &InputConfig, frame: &VrInputFrame) -> [f32; 2] {
+    bound_stick_raw(config, frame, GameAction::Turn).unwrap_or([0.0, 0.0])
 }
 
 /// Actions and axes resolved from one [`VrInputFrame`].
@@ -1111,13 +1133,22 @@ mod tests {
         let raw = config.raw_movement_axes(&frame);
         assert_close(raw[1], 0.9, 1e-6);
         assert_eq!(raw, raw_movement_axes(&config, &frame));
-        // Full 1.0 raw forward equals the threshold exactly after no deadzone shift.
-        assert_close(raw[1], 0.9, 1e-6);
-        assert!(crate::locomotion::wants_sprint(
-            raw,
-            false,
-            &crate::locomotion::LocomotionConfig::default()
-        ));
+        // The raw forward axis at the threshold drives a real full sprint through
+        // step_from_input (forwardImpulse=1.0, not 0.9 * sprint speed).
+        let locomotion = crate::locomotion::LocomotionConfig::default();
+        let mut state = crate::locomotion::LocomotionState::new();
+        let mut last = crate::locomotion::LocomotionStep::default();
+        for _ in 0..60 {
+            last = state.step_from_input(&config, &frame, glam::Vec3::Z, false, &locomotion, 0.05);
+        }
+        assert!(last.sprinting);
+        assert_close(state.speed(), locomotion.max_speed(true), 1e-3);
+        // A full 1.0 raw forward still reaches full sprint speed.
+        let full_frame = VrInputFrame {
+            left_stick: [0.0, 1.0],
+            ..Default::default()
+        };
+        assert_eq!(config.raw_movement_axes(&full_frame), [0.0, 1.0]);
         // Raw values are clamped component-wise (no radial normalize before threshold compare).
         let diagonal = VrInputFrame {
             left_stick: [0.9, 0.9],
@@ -1153,6 +1184,65 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(config.raw_movement_axes(&invalid), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn raw_look_axes_ignore_deadzone_and_use_strict_snap_threshold() {
+        let config = InputConfig {
+            deadzone: 0.15,
+            ..InputConfig::default()
+        };
+        let frame = VrInputFrame {
+            right_stick: [0.5, 0.0],
+            ..Default::default()
+        };
+        // Deadzoned look axis is rescaled to 0.41/0.85, while the raw turn axis stays 0.5.
+        let deadzoned = config.look_axes(&frame);
+        assert_close(deadzoned[0], (0.5 - 0.15) / 0.85, 1e-6);
+        let raw = config.raw_look_axes(&frame);
+        assert_close(raw[0], 0.5, 1e-6);
+        assert_eq!(raw, raw_look_axes(&config, &frame));
+        // Vivecraft's strict > 0.5 snap test: exactly 0.5 does not snap, 0.51 does.
+        let mut snap = SnapTurnState::new();
+        assert_eq!(
+            snap_requested(&mut snap, raw[0], 0.5, 0.25),
+            None,
+            "exactly 0.5 must not snap"
+        );
+        let pushed = VrInputFrame {
+            right_stick: [0.51, 0.0],
+            ..Default::default()
+        };
+        let raw_pushed = config.raw_look_axes(&pushed);
+        assert_close(raw_pushed[0], 0.51, 1e-6);
+        assert_eq!(
+            snap_requested(&mut snap, raw_pushed[0], 0.5, 0.25),
+            Some(1.0)
+        );
+        // Negative exact threshold also does not snap after re-arming.
+        snap.reset();
+        assert_eq!(snap_requested(&mut snap, -0.5, 0.5, 0.25), None);
+        assert_eq!(snap_requested(&mut snap, -0.51, 0.5, 0.25), Some(-1.0));
+        // Analog magnitude on the raw axis is not radially normalized/shifted.
+        let diagonal = VrInputFrame {
+            right_stick: [0.5, 0.9],
+            ..Default::default()
+        };
+        assert_eq!(config.raw_look_axes(&diagonal), [0.5, 0.9]);
+        // Unbound turn returns zero; combined sticks match look_axes rules.
+        let unbound = InputConfig {
+            bindings: ActionBindings {
+                right_stick: None,
+                ..ActionBindings::default()
+            },
+            ..InputConfig::default()
+        };
+        assert_eq!(unbound.raw_look_axes(&frame), [0.0, 0.0]);
+        let invalid = VrInputFrame {
+            right_stick: [f32::INFINITY, f32::NAN],
+            ..Default::default()
+        };
+        assert_eq!(config.raw_look_axes(&invalid), [0.0, 0.0]);
     }
 
     #[test]
@@ -1377,6 +1467,7 @@ mod tests {
     fn snap_requested_fires_once_per_push_until_released() {
         let mut state = SnapTurnState::new();
         assert_eq!(snap_requested(&mut state, 0.3, 0.6, 0.25), None);
+        assert_eq!(snap_requested(&mut state, 0.6, 0.6, 0.25), None);
         assert_eq!(snap_requested(&mut state, 0.7, 0.6, 0.25), Some(1.0));
         // Holding or pushing harder does not repeat the snap.
         assert_eq!(snap_requested(&mut state, 0.9, 0.6, 0.25), None);
