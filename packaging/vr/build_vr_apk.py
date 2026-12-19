@@ -607,6 +607,13 @@ def emutls_runtime(ndk: Path) -> str:
 def build_library(variant: str, profile: str, ndk: Path, sdk: Path):
     settings = variant_settings(variant)
     env = build_env(ndk, sdk)
+    # Starling's VR-first entrypoint (T1b) keys off HORIZON_VR_BUILD so the VR app starts in
+    # VR-first mode even if the launcher does not add com.oculus.intent.category.VR. Probe never
+    # gets this variable, even if it leaked from the caller's environment.
+    if variant == "starling":
+        env["HORIZON_VR_BUILD"] = "1"
+    else:
+        env.pop("HORIZON_VR_BUILD", None)
     if shutil.which("cargo-ndk", path=env["PATH"]) is None:
         sys.exit("build_vr_apk: cargo-ndk is required (cargo install cargo-ndk --locked)")
     build_args = []

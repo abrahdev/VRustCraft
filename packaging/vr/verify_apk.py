@@ -786,7 +786,12 @@ def main():
         "org.khronos.openxr.permission.OPENXR_SYSTEM",
     }
     if variant["require_internet"]:
-        expected_permissions.add("android.permission.INTERNET")
+        expected_permissions.update(
+            {
+                "android.permission.INTERNET",
+                "android.permission.ACCESS_NETWORK_STATE",
+            }
+        )
     check("OpenXR permission", "org.khronos.openxr.permission.OPENXR" in permissions)
     check(
         "OpenXR system permission",
@@ -794,6 +799,10 @@ def main():
     )
     if variant["require_internet"]:
         check("Internet permission", "android.permission.INTERNET" in permissions)
+        check(
+            "Network state permission (DNS/SRV via ConnectivityManager)",
+            "android.permission.ACCESS_NETWORK_STATE" in permissions,
+        )
     check(
         "permissions exact (no extra permissions)",
         permissions == expected_permissions

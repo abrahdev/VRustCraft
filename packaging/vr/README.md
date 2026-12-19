@@ -43,13 +43,19 @@ python3 packaging/vr/build_vr_apk.py --variant starling --install
 characters) and XML-escaped with `xml.sax.saxutils` in a single substitution pass, so they cannot
 inject manifest elements or accidentally re-expand another placeholder.
 
+When compiling the library (not with `--no-build`), `build_library` exports
+`HORIZON_VR_BUILD=1` for `--variant starling` only (it is removed from the probe environment). The
+T1b Starling entrypoint uses it to default to VR-first mode even when a launcher starts the
+activity without `com.oculus.intent.category.VR`; `install_quest.sh` still passes that category
+explicitly for Starling.
+
 Outputs:
 
 - Probe: `target/vr/VRustCraft-0.1.0-probe-arm64-v8a.apk` (unchanged release `0.1.0-probe`,
   3 494 387 bytes, SHA-256 `2c89d5721567c0e8b77310655bdc2057727843c23abc72c6ce14084395974f44`).
 - Starling: `target/vr/VRustCraft-0.2.0-vr-dev-arm64-v8a.apk` (provisional repackaging before the
-  final T1b rebuild: 148 816 681 bytes, SHA-256
-  `c38fc76451f6d1528d05e2e7807714eaaa3788dae3f20d40c8001d53f0734357`). The final APK after the T1b
+  final T1b rebuild, including `ACCESS_NETWORK_STATE`: 148 816 681 bytes, SHA-256
+  `b54bc57ce288ce269b4956ebbd47fd4946e99483e23040c684dfff3607183154`). The final APK after the T1b
   rebuild will have a new hash and size; use the value printed by the final build
   (`build_vr_apk: wrote ... sha256 ...`) and update this line then.
 
@@ -119,7 +125,8 @@ python3 packaging/vr/verify_apk.py --variant starling target/vr/VRustCraft-0.2.0
   (targetSdk 34 would otherwise default to backup enabled); `dataExtractionRules` is not declared
   (and must be absent in verify) because backups are off. `android:debuggable` is absent, the single
   `NativeActivity` is `exported="true"` with `extractNativeLibs="true"`, and permissions are limited
-  to `INTERNET`, `OPENXR` and `OPENXR_SYSTEM`.
+  to `INTERNET`, `ACCESS_NETWORK_STATE` (needed for DNS/SRV resolution through
+  `ConnectivityManager`), `OPENXR` and `OPENXR_SYSTEM`.
 - Prepare-kit provenance: `verify_apk.py` does not trust the kit's own manifest. It pins
   `research-lock.json` SHA-256 `aa017053e406df8428676b17da8196f7d31cf75046c15b2d1377276625d68942`,
   `exporters/manifest.json` SHA-256 `1bfbf75e8d4782cf83d206e4528980ac9ae4ca4d8094d5133701b076f337a01c`
@@ -142,7 +149,7 @@ python3 packaging/vr/verify_apk.py --variant starling target/vr/VRustCraft-0.2.0
   are reproducible with NDK `28.2.13676358`, build-tools `35.0.0`, and the current
   `packaging/android/native/java_launcher.c`; `libc++_shared.so` is the NDK sysroot copy
   (`ab4e6c71...`). Two consecutive `--variant starling --no-build` builds from the same inputs
-  produced identical APK bytes (`c38fc764...`). However **zlib/Python and the JDK/`apksigner` are not
+  produced identical APK bytes (`b54bc57c...`). However **zlib/Python and the JDK/`apksigner` are not
   pinned by the repo**: the compressed bytes of `prepare-kit.zip` (and thus its whole-file SHA-256)
   can vary across host zlib versions, and `apksigner`/`aapt2`/JDK versions must match for cross-host
   byte identity; entry contents are anchored by pinned per-file hashes/repo comparison instead.
@@ -173,7 +180,11 @@ python3 packaging/vr/verify_apk.py --variant starling target/vr/VRustCraft-0.2.0
    ```
    (`install_quest.sh` accepts `--variant probe|starling` or `--probe`/`--starling`, a positional APK
    or `--apk PATH`, and `--logs`; it only installs with `adb install -r`, clears logcat, force-stops
-   and starts the activity, with no destructive commands.)
+   and starts the activity, with no destructive commands. For Starling it launches with
+   `am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -c
+   com.oculus.intent.category.VR -n dev.vrustcraft/android.app.NativeActivity` so it selects the VR
+   intent-filter instead of falling back to the flat path; the probe keeps its plain
+   `am start -n dev.vrustcraft.probe/android.app.NativeActivity`.)
 4. In the headset: **Library → Unknown Sources → VRustCraft VR** (probe) or **VRustCraft** (Starling)
    (labels may be localized by Horizon OS). The OpenXR runtime is started by the
    `org.khronos.openxr.intent.category.IMMERSIVE_HMD` + `com.oculus.intent.category.VR` categories;

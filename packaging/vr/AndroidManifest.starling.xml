@@ -1,11 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- VRustCraft Starling VR-first (NativeActivity, no dex). Same OpenXR requirements as the F1
-     probe manifest, plus INTERNET for downloads and sign-in; @APPLICATION_ID@, @LABEL@ and
-     @LIB_NAME@ are filled by the build script. -->
+     probe manifest, plus INTERNET and ACCESS_NETWORK_STATE for downloads, sign-in and DNS/SRV
+     resolution through ConnectivityManager; @APPLICATION_ID@, @LABEL@ and @LIB_NAME@ are filled
+     by the build script. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="@APPLICATION_ID@">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!-- Khronos OpenXR loader on Android (see vendor/openxr). -->
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR" />

@@ -95,11 +95,19 @@ case "$VARIANT" in
     PKG="dev.vrustcraft.probe"
     DEFAULT_APK="$ROOT/target/vr/VRustCraft-0.1.0-probe-arm64-v8a.apk"
     LOG_TAGS="VRustCraftProbe:V VRustCraftProbe:E AndroidRuntime:E OpenXR:V"
+    START_FILTER_ARGS=()
     ;;
   starling)
     PKG="dev.vrustcraft"
     DEFAULT_APK="$ROOT/target/vr/VRustCraft-0.2.0-vr-dev-arm64-v8a.apk"
     LOG_TAGS="VRustCraftProbe:V VRustCraftProbe:E AndroidRuntime:E OpenXR:V"
+    # Explicitly select the VR/OpenXR intent-filter: a bare `am start -n` without the VR
+    # category can fall back to Android's non-VR/plain launch path.
+    START_FILTER_ARGS=(
+      -a android.intent.action.MAIN
+      -c android.intent.category.LAUNCHER
+      -c com.oculus.intent.category.VR
+    )
     ;;
   *)
     echo "Unknown variant: $VARIANT (expected probe or starling)" >&2
@@ -133,5 +141,5 @@ fi
 adb install -r "$APK"
 adb logcat -c || true
 adb shell am force-stop "$PKG" || true
-adb shell am start -n "$ACTIVITY"
+adb shell am start "${START_FILTER_ARGS[@]}" -n "$ACTIVITY"
 echo "Started $ACTIVITY ($VARIANT). Follow logs with: $0 --variant $VARIANT --logs"
