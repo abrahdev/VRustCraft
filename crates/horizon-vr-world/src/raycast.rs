@@ -293,9 +293,10 @@ pub enum AimSource {
 pub enum AimPriority {
     /// Pick the hit with the smallest actual distance along its ray; exact ties prefer
     /// the hand ray.
-    #[default]
     Nearest,
-    /// Always prefer a hand-ray hit within reach, regardless of the head hit's distance.
+    /// Prefer a hand-ray hit within reach (the default), regardless of the head hit's
+    /// distance; fall back to the head ray only when the hand ray misses.
+    #[default]
     Hand,
     /// Always prefer a head-ray hit within reach, regardless of the hand hit's distance.
     Head,
@@ -304,9 +305,11 @@ pub enum AimPriority {
 /// Reach and click-cooldown configuration for [`TargetSelector`].
 ///
 /// Defaults follow vanilla survival reach: 4.5 blocks for block targeting (both the
-/// hand aim ray and the head/eye fallback) and 3.0 blocks for entities. Set the fields
-/// explicitly to override them (for example creative mode reach or a server-specific
-/// limit).
+/// hand aim ray and the head/eye fallback) and 3.0 blocks for entities. By default the
+/// hand aim ray wins when both rays hit (`AimPriority::Hand`) so HMD gaze cannot steal
+/// manual aim; set `aim_priority` to `Nearest` or `Head` to override. Set the reach
+/// fields explicitly to override survival reach (for example creative mode reach or a
+/// server-specific limit).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TargetConfig {
@@ -329,7 +332,7 @@ impl Default for TargetConfig {
             head_reach: DEFAULT_HEAD_REACH,
             entity_reach: DEFAULT_ENTITY_REACH,
             click_cooldown: DEFAULT_CLICK_COOLDOWN,
-            aim_priority: AimPriority::Nearest,
+            aim_priority: AimPriority::Hand,
         }
     }
 }
@@ -360,10 +363,12 @@ pub struct SelectedTarget {
 /// Selects a target block from the hand ray and the head ray.
 ///
 /// Each ray is clipped to its configured reach (`hand_reach` / `head_reach`, and also
-/// to the ray's own `max_distance`). With [`AimPriority::Nearest`] (the default), the
-/// hit with the smallest actual distance along its ray wins and exact distance ties
-/// prefer the hand ray. [`AimPriority::Hand`] and [`AimPriority::Head`] force the
-/// configured ray to win whenever it hits within reach.
+/// to the ray's own `max_distance`). With [`AimPriority::Hand`] (the default), a
+/// hand-ray hit within reach wins even when the head ray hits something closer, and
+/// the head ray is a fallback only when the hand ray misses. [`AimPriority::Nearest`]
+/// picks the hit with the smallest actual distance along its ray and prefers the hand
+/// ray on exact distance ties. [`AimPriority::Head`] forces a head hit to win when in
+/// reach.
 pub fn select_target(
     hand_ray: Option<VoxelRay>,
     head_ray: Option<VoxelRay>,
@@ -410,7 +415,7 @@ pub fn select_target(
 
 /// Hand/head target selector with a click cooldown.
 ///
-/// Selection picks the nearest in-reach hit by default (see [`select_target`] and
+/// Selection prefers a hand-ray hit in reach by default (see [`select_target`] and
 /// [`TargetConfig::aim_priority`]). Call [`TargetSelector::advance`] with the frame
 /// delta every update, then [`TargetSelector::select`] for the current highlight target
 /// or [`TargetSelector::try_click`] to act on a click. A successful click arms the
@@ -856,6 +861,25 @@ mod tests {
     fn target_config_defaults_match_vanilla_survival_and_stay_configurable() {
         let config = TargetConfig::default();
 
+        // Default aim priority is Hand: manual aim wins even when the head ray hits a
+        // closer block at the same origin. Nearest remains available as an override.
+        let priority_origin = Vec3::new(0.5, 0.5, 0.5);
+        let hand = VoxelRay::new(priority_origin, Vec3::X, 10.0);
+        let head = VoxelRay::new(priority_origin, Vec3::Z, 10.0);
+        let both = solid_at(&[[2, 0, 0], [0, 0, 1]]);
+        let selected = select_target(Some(hand), Some(head), config, both)
+            .expect("default hand priority target");
+        assert_eq!(selected.source, AimSource::Hand);
+        assert_eq!(selected.hit.block, [2, 0, 0]);
+        let nearest = TargetConfig {
+            aim_priority: AimPriority::Nearest,
+            ..config
+        };
+        let selected =
+            select_target(Some(hand), Some(head), nearest, both).expect("nearest override");
+        assert_eq!(selected.source, AimSource::Head);
+        assert_eq!(selected.hit.block, [0, 0, 1]);
+
         // Survival block reach: a block at 4.3 blocks is reachable by both default rays.
         let in_reach_origin = Vec3::new(0.7, 0.5, 0.5);
         let in_reach_solid = solid_at(&[[5, 0, 0]]);
@@ -1003,7 +1027,7 @@ mod tests {
             head_reach: f32::NAN,
             entity_reach: f32::INFINITY,
             click_cooldown: -5.0,
-            aim_priority: AimPriority::Nearest,
+            aim_priority: AimPriority::Hand,
         };
         assert_eq!(bad.sanitized(), TargetConfig::default());
     }

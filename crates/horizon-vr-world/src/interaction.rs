@@ -509,6 +509,17 @@ impl InteractMachine {
         match self.state {
             InteractState::Idle => self.start_from_idle(dt, trigger, grip, frame),
             InteractState::Breaking => {
+                // The mined block is locked while holding trigger: abort to Idle if the
+                // target disappears or changes to another block before the break fires.
+                let target_matches = matches!(
+                    (self.active_block, frame.target),
+                    (Some(block), Some(target)) if block == target.block
+                );
+                if !target_matches {
+                    self.clear_active();
+                    self.pending_grip = false;
+                    return None;
+                }
                 if grip.pressed {
                     self.pending_grip = true;
                 }
@@ -1810,6 +1821,85 @@ mod tests {
             })
         );
         assert_eq!(machine.state(), InteractState::Placing);
+    }
+
+    #[test]
+    fn breaking_aborts_when_target_disappears_or_changes_block() {
+        let mut machine = InteractMachine::new(InteractConfig {
+            break_hold_time: 0.25,
+            ..Default::default()
+        });
+        let target = hit([4, 64, -1], [0, 0, 1]);
+        let other = hit([5, 64, -1], [0, 0, 1]);
+        let frame = InteractionFrame::new(Some(target), false, &[]);
+        let other_frame = InteractionFrame::new(Some(other), false, &[]);
+        let empty = InteractionFrame::default();
+
+        // The target vanishes mid-hold: abort without emitting Break.
+        assert_eq!(
+            machine.update(0.10, GestureInput::new(1.0, 0.0), frame),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Breaking);
+        assert_eq!(
+            machine.update(0.10, GestureInput::new(1.0, 0.0), empty),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Idle);
+        assert_eq!(machine.active_block(), None);
+        // Continuing to hold trigger does not restart or emit a late Break.
+        assert_eq!(
+            machine.update(0.20, GestureInput::new(1.0, 0.0), frame),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Idle);
+        assert_eq!(machine.break_cooldown_remaining(), 0.0);
+        assert_eq!(
+            machine.update(0.0, GestureInput::new(0.0, 0.0), frame),
+            None
+        );
+
+        // The target changes to another block mid-hold: abort without Break.
+        assert_eq!(
+            machine.update(0.10, GestureInput::new(1.0, 0.0), frame),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Breaking);
+        assert_eq!(
+            machine.update(0.15, GestureInput::new(1.0, 0.0), other_frame),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Idle);
+        assert_eq!(machine.active_block(), None);
+        assert_eq!(machine.break_cooldown_remaining(), 0.0);
+        assert_eq!(
+            machine.update(0.10, GestureInput::new(1.0, 0.0), other_frame),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Idle);
+
+        // Release and press again on a valid target still breaks normally.
+        assert_eq!(
+            machine.update(0.0, GestureInput::new(0.0, 0.0), frame),
+            None
+        );
+        assert_eq!(
+            machine.update(0.10, GestureInput::new(1.0, 0.0), frame),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Breaking);
+        assert_eq!(
+            machine.update(0.15, GestureInput::new(1.0, 0.0), frame),
+            Some(WorldAction::Break([4, 64, -1]))
+        );
+        assert_eq!(machine.state(), InteractState::Breaking);
+        // Changing target after the break still releases the stale Breaking lock.
+        assert_eq!(
+            machine.update(0.05, GestureInput::new(1.0, 0.0), other_frame),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Idle);
+        assert_eq!(machine.active_block(), None);
     }
 
     #[test]

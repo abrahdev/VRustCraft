@@ -29,8 +29,8 @@
 //!    (vanilla survival block reach), and entity targeting uses
 //!    [`DEFAULT_ENTITY_REACH`](raycast::DEFAULT_ENTITY_REACH) (3.0 blocks). All are
 //!    configurable via [`TargetConfig`] for creative/override reach. [`TargetSelector`]
-//!    picks the nearest in-reach hit by default (configurable via
-//!    [`AimPriority`]) and gates clicks with its cooldown.
+//!    prefers the hand hit in reach by default (configurable via [`AimPriority`] for
+//!    nearest-distance or head priority) and gates clicks with its cooldown.
 //! 2. **World lookup.** [`VoxelRay::raycast`] / [`raycast_voxels`] take a
 //!    `FnMut([i32; 3]) -> bool` closure, so the adapter queries Starling's `World` /
 //!    chunk storage for the block state at the integer block position and returns whether
