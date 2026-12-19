@@ -1,6 +1,10 @@
 # Revisión triple — VRustCraft F1 + núcleo VR
 
 Fecha: 2026-12-18. Base: Starling `1541394` + rama `vr/mvp`.
+Nota: las cifras y estados de las rondas anteriores a la del 2026-12-19 son históricos de su fecha
+(por ejemplo, 24 tests de `horizon-xr`, 19 de `horizon-xr-gpu`, 33/26 de UI/mundo o el keystore debug
+generado en `target/vr/`). El estado y las cifras vigentes están en la última ronda y en la sección
+«Auditoría ampliada».
 
 ## Revisión 1 — automática y compilación
 
@@ -80,8 +84,10 @@ corregidos antes de cerrar:
   vr_probe`, `android.app.NativeActivity` lanzable, `hasCode=false`.
 - `AndroidManifest` incluye los `<queries>` del broker del loader Khronos (provider authorities e
   intents de runtime/layer) copiados del manifiesto del AAR 1.1.65.
-- APK 100 % nativo: `lib/arm64-v8a/libvr_probe.so` y `lib/arm64-v8a/libopenxr_loader.so`; sin
-  `classes.dex`, sin Java/Kotlin, sin jars, `.hmod` ni assets de Mojang. `check_public_tree.py
+- APK 100 % nativo (probe): `lib/arm64-v8a/libvr_probe.so` y `lib/arm64-v8a/libopenxr_loader.so`; sin
+  `classes.dex`, sin Java/Kotlin de Android, sin jars, `.hmod` ni assets de Mojang. (El APK Starling
+  VR-first posterior sí añade `prepare-kit.zip` propio y lanzadores nativos, sin dex ni JVM embebida;
+  ver «Auditoría ampliada».) `check_public_tree.py
   --history` pasa tras eliminar el shim Java (el validador rechaza cualquier `.java` nuevo). Loader con SHA-256
   `49a3cb45…b96d0f`, Apache-2.0, LOAD alineados a 0x4000; `libvr_probe.so` también a 16 KiB.
 - `zipalign -c -P 16 4` OK; `apksigner verify` OK con esquema v3 (el script acepta v2 o v3;
@@ -103,19 +109,24 @@ corregidos antes de cerrar:
 - El fallback `arraySize=1` es monoscópico; en Quest se espera `arraySize=2`.
 - No hay FFR (`VK_EXT_fragment_density_map` no está en `wgpu-hal`), ni MSAA, ni passthrough, ni HUD/
   quad layer en el probe. Los mandos se dibujan como cubos en la pose `grip`.
-- **F2 no está completado**: el probe no renderiza Minecraft/Starling. Existen ya piezas F2:
+- **F2 no está completado** (estado al 2026-12-18; ver la ronda 2026-12-19 para T1b y el APK Starling):
+  el probe no renderiza Minecraft/Starling. Existen ya piezas F2:
   `crates/horizon-xr-gpu` (puente OpenXR↔wgpu con `XrFrameDriver`, `create_vr`/UNORM y
   `starling_eye_matrices`; compilado host/Android, sin probar en visor), `ViewSet::stereo` y la
-  costura `VrGpuInit` + `Renderer::render_eye` en el renderer. `docs/vr/INTEGRATION.md` describe el
-  estado y el pegamento que falta en `horizon-client` (arranque VR-first, UI, cámara e input).
-- El APK está firmado con clave de debug generada en `target/vr/debug.keystore`; para publicar
-  hay que usar una clave propia y conservarla entre actualizaciones.
+  costura `VrGpuInit` + `Renderer::render_eye`/`render_eye_to_view` en el renderer.
+  `docs/vr/INTEGRATION.md` describe el estado y lo que falta en `horizon-client`.
+- El APK estaba firmado con una clave de debug generada en `target/vr/debug.keystore` (histórico de
+  esta ronda); desde `15be3a3` se usa el keystore público versionado
+  `packaging/vr/vrustcraft-debug.keystore` y `verify_apk.py` fija su certificado debug
+  (`--signer-sha256` permite otra clave). Para publicar hay que usar una clave propia y conservarla
+  entre actualizaciones.
 
 ## Veredicto
 
 F1 (probe OpenXR multiview con seguimiento de cabeza y controles básicos), el núcleo VR puro y el
 empaquetado APK instalable pasan la revisión triple estática. La integración del juego Starling
-en VR (F2) y la UI VR (F3) quedan documentadas y planificadas, no completadas.
+en VR (F2) y la UI VR (F3) quedan documentadas y planificadas, no completadas. (Veredicto al
+2026-12-18; ver la ronda 2026-12-19 para el estado de T1b, Starling y licencias.)
 
 ## Revisión adicional — feature de bloques y puente `horizon-xr-gpu` (2026-12-18)
 
@@ -147,7 +158,8 @@ ciclo OpenXR/Vulkan completo y el empaquetado/upstream. Fallos encontrados y cor
    cubos de mando y el README raíz renombrado a “VRustCraft (basado en Starling)”. Notices de
    `openxr`/`ash` añadidos.
 
-Código F2 (sin probar en visor): `crates/horizon-xr-gpu` tiene **2.469 líneas** reales en `src/`
+Código F2 (sin probar en visor; cifra histórica de esta ronda, tras `2bfd90b` y T1b son 22 tests):
+`crates/horizon-xr-gpu` tiene **2.469 líneas** reales en `src/`
 (~2.470; eran ~1.800 antes de `cbb43de`), 19 tests unitarios, `cargo check` OK en host y
 `aarch64-linux-android`, `cargo fmt --check`/clippy OK: creación de `VkInstance`/`VkDevice` por
 OpenXR envueltos en wgpu con `wgpu-hal`, `XrRuntime`/`XrSession`, `XrStereoSwapchain` con texturas
@@ -207,3 +219,142 @@ check -p vr-probe --target aarch64-linux-android` OK. APK reconstruido con
 `python3 packaging/vr/build_vr_apk.py --profile quick`, `verify_apk.py` con todas las
 comprobaciones OK, copiado a `releases/0.1.0-probe/` con `SHA256SUMS.txt` y README actualizados:
 `2c89d5721567c0e8b77310655bdc2057727843c23abc72c6ce14084395974f44`, 3 494 387 bytes.
+
+## Ronda de revisión 2026-12-19 — T1–T4, empaquetado, licencias y T1b
+
+### Estado verificado y commits
+
+- `da4fdeb` / `2130693`: `crates/vr-vivecraft-options` (92 tests, LGPL-3.0-or-later con textos
+  canónicos LGPLv3/GPLv3, atribución Pete Tabram/Mark Browning/StellaArtois, paridad de overrides,
+  perfiles, codec y serialización NaN/Infinity; derivado/portado, no clean-room) + avisos Helio/indite
+  con textos MIT/Apache en `LICENSES/` y `LICENSES/IMPORTS` + bundle de licencias del probe.
+- `ebffc0a`: 86 documentos de referencia en `docs/vr/references/` (≈ 1,3 MB; incluye `LICENSE-1.17`,
+  LGPL/GPL canónicos, comentarios de issue/PR, release 4.0.0 y licencias Pojlib/QCXR) + `AGENT-BRIEF.md`.
+- `15be3a3`: keystore debug público versionado `packaging/vr/vrustcraft-debug.keystore`,
+  `verify_apk.py` con `--signer-sha256` estricto, duplicados ZIP/CRC/allowlist exacta.
+- `e333e32`: `horizon-xr` T2 (61 tests; locomoción, teletransporte, FOV, walk-in-place,
+  Standing/Seated, bindings).
+- `7c04891`: `horizon-vr-ui` (36 tests) y `horizon-vr-world` (29 tests), con 7 fallos corregidos
+  por revisión y re-revisados.
+- `2bfd90b`: endurecimiento de `horizon-xr-gpu` (22 tests) — raw wait con `TIMEOUT_EXPIRED`,
+  versión Vulkan ≥1.3, `MULTIVIEW` opcional, swapchain rota/reemplazo, `create_vr` unsafe con
+  validación real de formato/límites, Drop con espera GPU, `run_frame_with_hook` (VISIBLE
+  renderiza con `focused=false`, huecos sin hook).
+- `57927f3`: probe F1 (9 tests) con sondeo Android durante esperas, raw wait/release,
+  `session.end()`, latches por epoch de pausa/resume, cortocircuito tras Destroy.
+- `8d039ac`: renderer VR — `new_vr`, `window: Option`, `render_eye_to_view` por capa, formatos
+  `Bgra8Unorm`/`Rgba8Unorm`, readback/screenshot por vista de capa con abandono en error, poll
+  único; tests `vr_eye_tests` (1 GPU `#[ignore="daily"]` con fila en `ignored-tests`).
+- `7b66cf6` + `4a63cb3`: `--variant starling` en build/verify y empaquetado de `assets/prepare-kit.zip`
+  (fuentes/clases propias de exportadores Horizon/Starling) y lanzadores nativos
+  `libstarling_java.so`/`libstarling_javac.so` + `libc++_shared.so`. APK VR-first de Starling actual:
+  `target/vr/VRustCraft-0.2.0-vr-dev-arm64-v8a.apk` (148 816 681 bytes, SHA-256
+  `c38fc76451f6d1528d05e2e7807714eaaa3788dae3f20d40c8001d53f0734357`, `dev.vrustcraft`, `hasCode=false`,
+  `libhorizon_android.so`, `libopenxr_loader.so`, `assets/prepare-kit.zip`, `libstarling_java.so`,
+  `libstarling_javac.so`, `libc++_shared.so` y `META-INF` del firmante; sin `classes.dex`, sin Java/Kotlin
+  de Android ni JVM embebida, sin jars/assets de Mojang); verificado estáticamente con `verify_apk.py
+  --variant starling`; se reconstruirá otra vez tras los cambios en curso y no se ha probado en visor
+  físico. El APK del probe sigue pasando sin cambios.
+
+### Verificación independiente ejecutada (host)
+
+- `cargo fmt --check` de `horizon-xr`, `horizon-vr-ui`, `horizon-vr-world`,
+  `vr-vivecraft-options`: OK; T1b también queda formateado (`cargo fmt --check` OK).
+- Tests puros/probe: 61 (`horizon-xr`) + 36 (`horizon-vr-ui`) + 29 (`horizon-vr-world`) +
+  92 (`vr-vivecraft-options`) + 9 (`vr-probe`) = 227 tests OK, 0 fallos; `horizon-xr-gpu` **22
+  tests** OK.
+- Clippy `-D warnings --all-targets` de los cuatro crates puros: OK.
+- T1b compila host (`cargo check -p horizon-client --profile quick`) y Android
+  (`cargo ndk -t arm64-v8a --platform 32 check --profile quick -p horizon-android`); tests `vr::` =
+  **11** OK. Tests del renderer `gfx::vr_eye_tests`: 2 normales OK + 1 GPU `#[ignore = "daily"]`
+  con fila en `tools/ci/ignored-tests/daily-horizon-client-render.txt`. **No probado en visor físico**
+  (sin Quest conectada).
+- Las cifras intermedias de esta misma ronda (`vr::` 6 tests, «corrigiéndose») eran una foto previa a
+  cerrar las dos revisiones de T1b; quedan como históricas. Las cifras vigentes son las de arriba.
+
+### Empaquetado, keystore y licencias
+
+- Keystore real: `packaging/vr/vrustcraft-debug.keystore` (clave **debug pública** versionada, alias
+  `vrustcraft`, contraseña `android`; no usar para release). `build_vr_apk.py` lo exige (no ejecuta
+  `keytool` ni genera `target/vr/debug.keystore`) y `verify_apk.py` fija el SHA-256 de su certificado
+  (`--signer-sha256 HEX` permite comprobar otra clave). Verificación estricta: sin duplicados ZIP,
+  CRC, allowlist exacta de `META-INF`, loader y LOAD alineados.
+- APK probe F1: release `0.1.0-probe` sin cambios (`2c89d572…f44`, 3 494 387 bytes), verificado.
+- APK Starling VR-first: `target/vr/VRustCraft-0.2.0-vr-dev-arm64-v8a.apk`, 148 816 681 bytes,
+  SHA-256 `c38fc76451f6d1528d05e2e7807714eaaa3788dae3f20d40c8001d53f0734357`, paquete
+  `dev.vrustcraft`, `minSdk 32`/`targetSdk 34`, `hasCode=false` (sin `classes.dex`),
+  `libhorizon_android.so`, `libopenxr_loader.so`, `assets/prepare-kit.zip` (fuentes/clases propias de
+  exportadores Horizon/Starling), `libstarling_java.so`, `libstarling_javac.so`, `libc++_shared.so` y
+  `META-INF` del firmante; sin Java/Kotlin de Android, sin JVM embebida y sin jars/assets de Mojang;
+  verificado estáticamente con `verify_apk.py --variant starling`. Es el repackaging provisional de
+  `4d8d24f` (build previo `7f65c4a8…c4b2b`), anterior al rebuild final con los cambios en curso;
+  **se reconstruirá otra vez tras ellos** y **no se ha probado en visor físico**.
+- Licencias: `vr-vivecraft-options` es derivado/portado LGPL-3.0-or-later aislado (no clean-room) con
+  textos LGPLv3/GPLv3, aviso en `THIRD_PARTY_NOTICES.md` y registro en `LICENSES/IMPORTS`; los avisos
+  Helio/indite tienen textos en `LICENSES/` (`MIT-Helio.txt`, `MIT-indite.txt`,
+  `Apache-2.0-indite.txt`) y commits en `LICENSES/IMPORTS` (`cf11946…`, `a9d4e01…`).
+
+### T1b final y pendientes
+
+- T1b (commiteado en `e6d8220`; base de esta ronda `ec56744`; hay cambios posteriores en curso sin
+  commit en el árbol de trabajo) implementa: preámbulo Android común
+  (`android::process_preamble`/`game_preamble`/`finish_process`/`finish_activity`/`activity_destroyed`),
+  entrada VR en `vr/android.rs` + `android_lib.rs`/`entry.rs`, `VrPlatformState` en `vr/runtime.rs`
+  (orden de drop, `recreate_swapchain`, Touch Plus habilitada), `Renderer::new_vr` real con el pack
+  cargado (`build_vr_renderer`), carga de recursos sin winit mostrando boot/progreso/error en estéreo,
+  `start_game` real con `window=None`/`windowless_vr`, `Game::idle` dentro de
+  `XrFrameDriver::run_frame_multi`, un `Frame` por frame XR dibujado a ambos ojos con
+  `render_eye_to_view`, cámara f64 (`place_head_at`/`eye_view`) relativa a `Frame.camera`, FOV de
+  culling conservador sin contaminar `Frame.fov_degrees`, `frame.depth_far`, input VR por el pipeline
+  interno de `Game`/`InputOrigin::Agent`, sneak con dueño único, pausa/back, `pending_save` en
+  estéreo, hooks de cierre (`narrator::stop`/`write_report`/`native_client_stopped`/
+  `native_game_shutting_down`), `display_mode` flat/fallback y `HORIZON_VR` leído de
+  `horizon-args.txt`.
+- Las dos revisiones de T1b detectaron y dejaron corregidos: input Shift/Ctrl cancelado, pipeline de
+  pantallas/título omitido, doble toggle de sneak, `VR_FRAME` sin limpiar en error, frames en
+  `pending_save` sin dibujar, skinning GPU roto en ojo derecho, hooks de cierre ausentes, handoff de
+  carga incompleto, duplicación de `run_frame_multi`, cierre/diagnóstico en Destroy, Touch Plus sin
+  habilitar, drenaje de Pause/Resume/Stop, `display_mode`/fallback, FOV/profundidad coherentes con XR,
+  `HORIZON_VR` en `horizon-args.txt` y binding de Back/Oculus.
+- Pendiente de fases posteriores: integración de UI espacial quad layer + láser (T3b; las primitivas
+  quad OpenXR ya están commiteadas en `horizon-xr-gpu/src/ui_layer.rs`, `5968efe`/`ec56744`, pero la
+  integración de driver/UI/láser sigue pendiente), interacción de mundo con `horizon-vr-world` (T4b;
+  lógica alineada en `56de8e3`), setup/login/descarga de recursos en VR sobre NativeActivity sin dex
+  (T6; el APK ya incluye `prepare-kit.zip` y lanzadores nativos, sin JVM embebida), rendimiento estéreo
+  (multiview real/una espera GPU, FFR), 72↔90 Hz, cableado completo de locomoción/confort, pruebas en
+  Quest 3 (**no hay prueba en visor físico**), `FOVEATION`/passthrough y limpieza de crates no usados.
+
+## Auditoría ampliada (17 revisores + seguridad/legal/empaquetado) — 2026-12-19
+
+- **Revisiones entregadas:** auditoría ampliada con 17 revisores sobre paridad de comportamiento
+  Vivecraft/QuestCraft, seguridad, legal/licencias y empaquetado, más una revisión específica de
+  seguridad/legal/empaquetado. Al redactar, HEAD ya avanzó tras `ec56744` con commits de otros
+  agentes (`c53a426`, `6c3f05c`, `4d8d24f`, `e4c50f5`, entre otros) y cambios sin commit. Detectó
+  errores y desactualizaciones: `CONTRIBUTING.md` decía «Starling
+  is MIT» y prohibía genéricamente LGPL cuando el fork es PolyForm Shield 1.0.0 + Starling Additional
+  Terms y ya existe `crates/vr-vivecraft-options` como derivado LGPL-3.0-or-later aislado; hashes,
+  tamaño y contenido obsoletos del APK Starling; enlaces rotos a `roadmap/starling.md` en `README.md`;
+  ausencia de commits de importación de Helio/indite en `LICENSES/IMPORTS`; y notas de estado que
+  situaban T1b sin commit o la capa quad sin primitivas. Esta pasada de documentación/legal corrige
+  esos puntos (licencias reconciliadas, APK actual descrito con `prepare-kit.zip` y lanzadores nativos,
+  enlaces y commits actualizados, sin tocar `LICENSE` ni código).
+- **Correcciones en marcha (no dadas por cerradas):** hay cambios de otros agentes en el árbol de
+  trabajo y commits recientes (`c53a426`, `6c3f05c` y otros en curso) sobre integración T3b/confort/
+  input y paridad Vivecraft. No se afirma que esos cambios estén completos, revisados ni probados en
+  visor; comprobar `git status`/`git log`, tests y revisión antes de darlos por buenos.
+- **APK Starling verificado estáticamente:** `target/vr/VRustCraft-0.2.0-vr-dev-arm64-v8a.apk`,
+  148 816 681 bytes, SHA-256 `c38fc76451f6d1528d05e2e7807714eaaa3788dae3f20d40c8001d53f0734357`,
+  `dev.vrustcraft`, `minSdk 32`/`targetSdk 34`, `hasCode=false`. Contiene
+  `lib/arm64-v8a/{libhorizon_android.so,libopenxr_loader.so,libstarling_java.so,libstarling_javac.so,libc++_shared.so}`,
+  `assets/prepare-kit.zip` (fuentes/clases propias de exportadores Horizon/Starling), `META-INF`
+  del firmante (`MANIFEST.MF`, `VRUSTCRA.SF`, `VRUSTCRA.RSA`), `AndroidManifest.xml` y
+  `resources.arsc`; sin `classes.dex`, sin Java/Kotlin de Android ni runtime Java embebido, y sin
+  jars/assets de Mojang. Es el repackaging provisional de `4d8d24f` (el build previo
+  `7f65c4a8b3ced7a756d9e0fdb59453497d5142b0df78ec181b496bc7377c4b2b` tenía el mismo tamaño);
+  **se reconstruirá otra vez tras los cambios en curso**: hash y tamaño son volátiles hasta el
+  rebuild final.
+- **Pendientes clave:** integración de driver/UI/láser quad (T3b; primitivas commiteadas en
+  `5968efe`/`ec56744`), consumo de `horizon-vr-world` (T4b; alineado en `56de8e3`), setup/login/
+  recursos en VR (T6; kit y lanzadores ya empaquetados), rendimiento (multiview real/una espera
+  GPU/FFR/72↔90 Hz), cableado completo de locomoción/confort, revisión final de los cambios en curso
+  y **prueba en visor físico: no hay ninguna todavía** (ver `DEVICE_TEST.md`).

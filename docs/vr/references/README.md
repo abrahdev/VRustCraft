@@ -7,7 +7,8 @@ para diseñar e integrar VR sin depender de la red. **No contiene código fuente
 Vivecraft ni de QuestCraft, ni binarios, ni imágenes, ni assets de Mojang. Los HTML se
 convirtieron a Markdown con `html2text`; los SVG inline en base64 del documento del
 loader de Khronos se sustituyeron por un marcador textual. Los bloques de código de
-issues/PR/releases de GitHub se omitieron si existían. Tamaño total ≈ 1,3 MB (86 archivos, incluido este índice y `wgpu/OPENXR-NOTES.md`).
+issues/PR/releases de GitHub se omitieron si existían. Tamaño total: 86 archivos, ≈ 1,3 MB
+(≈ 1,25 MiB), incluido este índice y `wgpu/OPENXR-NOTES.md`.
 
 Punteros al resto de la documentación VR del repo: `../ARCHITECTURE.md`,
 `../INTEGRATION.md`, `../PORTING-PLAN.md`, `../REVIEW.md`, `../VIVECRAFT-REFERENCE.md`,
@@ -162,6 +163,13 @@ Pin: tag `v30.0.1` (objeto `2b453fca8cdd03f3e24d3d0bb0f591373ac01d7a`, commit
   archivo; Meta: documentación © Meta Platforms; Vivecraft: documentación y
   `LICENSE.md` LGPLv3; QuestCraft/Pojlib/wrapper: solo README y docs públicos;
   wgpu: MIT/Apache-2.0.
-- Estas referencias son material de consulta para reimplementación clean-room. Si
-  alguna vez se traduce código fuente de Vivecraft (LGPLv3) hay que aislarlo con aviso
-  y fuente; de QuestCraft no se reutiliza código. Ver `../PORTING-PLAN.md`.
+- Estas referencias son material de consulta para reimplementación clean-room. La única
+  excepción deliberada es `crates/vr-vivecraft-options`, ya existente como derivado/portado
+  LGPL-3.0-or-later aislado (no clean-room) con aviso en `THIRD_PARTY_NOTICES.md`, fuente y textos
+  de licencia en el crate y registro en `LICENSES/IMPORTS` (ver `../PORTING-PLAN.md` y
+  `../../../LICENSES/IMPORTS`); cualquier traducción nueva de código fuente de Vivecraft (LGPLv3)
+  debe seguir esa misma regla. De QuestCraft/Pojlib/QCXR-XR-Wrapper no se reutiliza código sin
+  resolver su licencia. Los avisos de Helio/indite del puente `horizon-xr-gpu` están en
+  `../../../LICENSES/` y `../../../LICENSES/IMPORTS` con sus commits.
+- Estado de las builds VRustCraft: **no hay prueba en visor físico**; ver `../DEVICE_TEST.md` y
+  `../REVIEW.md`.

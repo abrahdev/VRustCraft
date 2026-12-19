@@ -625,6 +625,21 @@ Copyright (c) 2026 Ludovic Marie and the Horizon contributors.
 - Shadow maps of at most 4096 on Android (`shadow_side_limit` in `gfx/pack_shadow.rs`), from
   `max_shadow` in its `gfx/pack_shadow.rs` and `gfx/native_shadow.rs`.
 
+## Starling VR-first APK (prepare-kit and native Java/JavaC launchers)
+
+The Starling VR-first APK (`packaging/vr/build_vr_apk.py --variant starling`) carries no
+`classes.dex`, no Android Java/Kotlin app code and no embedded Java runtime, and no Minecraft jars,
+assets or data. Its `assets/prepare-kit.zip` contains Horizon/Starling's own preparation sources and
+compiled exporter classes (`crates/horizon-prepare/src/exporters.rs`, `research-lock.json`, the
+`dev.horizonlab.parity` Java sources under `mods/horizon/src/test/java/` and the corresponding
+`exporters/{client,server}/dev/horizonlab/parity/*.class` plus `exporters/manifest.json`), under the
+project's own licence and checked by `verify_apk.py` to contain no Mojang files, jars or classes
+outside those packages. `lib/arm64-v8a/libstarling_java.so` and `libstarling_javac.so` are native
+launchers compiled from `packaging/android/native/java_launcher.c` (MIT), accompanied by the NDK
+r28c `libc++_shared.so` they load; they start the OpenJDK 25 runtime fetched for preparation (see
+the OpenJDK section above), not a JVM embedded in the APK. `META-INF/` holds only the public debug
+signer's `MANIFEST.MF`, `VRUSTCRA.SF` and `VRUSTCRA.RSA` (not a release key).
+
 ## Khronos OpenXR loader (VRustCraft VR builds)
 
 `packaging/vr/vendor/openxr/libopenxr_loader.so` is the Android arm64-v8a loader from the Khronos
@@ -685,16 +700,17 @@ través de OpenXR con `XR_KHR_vulkan_enable2`, adoptarlos con `wgpu-hal`/wgpu 30
 imágenes de la swapchain) está adaptado del puente XR de **Helio**, que a su vez es un portado del
 `context.rs` de **indite**:
 
-- **Helio** — <https://github.com/Far-Beyond-Pulsar/Helio>, Copyright (c) 2026 Tristan Poland
-  (Trident_For_U), licencia **MIT** (texto completo en `LICENSES/MIT-Helio.txt`).
-- **indite** — <https://github.com/celphase/indite>, Copyright (c) 2025 CELPHASE, doble licencia
-  **Apache-2.0 OR MIT** (textos completos en `LICENSES/MIT-indite.txt` y
-  `LICENSES/Apache-2.0-indite.txt`).
+- **Helio** — <https://github.com/Far-Beyond-Pulsar/Helio> @ `cf11946b30e2d70e1e395ff4da7c2d28845d3b4d`
+  (consultado 2026-12-19), Copyright (c) 2026 Tristan Poland (Trident_For_U), licencia **MIT**
+  (texto completo en `LICENSES/MIT-Helio.txt`).
+- **indite** — <https://github.com/celphase/indite> @ `a9d4e01788378e1e1f122379af0719f8f14b89ea`
+  (consultado 2026-12-19), Copyright (c) 2025 CELPHASE, doble licencia **Apache-2.0 OR MIT**
+  (textos completos en `LICENSES/MIT-indite.txt` y `LICENSES/Apache-2.0-indite.txt`).
 
 Las adaptaciones a wgpu 30.0.1 y al renderer de Starling son propias de VRustCraft; el código y la
 estructura derivados de Helio/indite se distribuyen bajo los términos MIT (Helio/indite) y
 Apache-2.0 (indite), conservando estos avisos de copyright, y se registran en
-`LICENSES/IMPORTS`.
+`LICENSES/IMPORTS` con sus commits.
 
 ## LGPLv3 (Vivecraft)
 

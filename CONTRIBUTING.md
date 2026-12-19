@@ -32,16 +32,59 @@ Say what you checked on a real device, and on which one. A `horizon-args.txt` in
 
 ## Only original code, or code whose license allows it
 
-Starling is MIT, as Horizon is. Its code is written from Minecraft 26.3 itself and from public documentation. Another project's source may also be read and used, **only when that project's license allows it**:
+Starling, including this VR fork (VRustCraft), is published under the [PolyForm Shield License 1.0.0
+with the Starling Additional Terms 1.0](LICENSE). Code that was already in the repository at commit
+`97dd36553a67cbd7af3038603464f7725b9efaa0`, Horizon's included, stays under the MIT license it had
+there ([LICENSES/MIT-Horizon.txt](LICENSES/MIT-Horizon.txt)); third-party parts stay under their own
+licences ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). Horizon's code is written from Minecraft
+26.3 itself and from public documentation. Another project's source may also be read and used,
+**only when that project's license allows it** and the terms below are met:
 
-- **Allowed:** MIT, MIT-0, BSD-2-Clause, BSD-3-Clause, 0BSD, ISC, zlib, Apache-2.0, Unlicense, and the CC0-1.0 public-domain dedication. That code may be read, copied or adapted.
-- **Java's own library is GPL too.** OpenJDK's source (`java.lang.Math`, `StrictMath`, `FdLibm`, `HashMap`, the sorts, `Double.toString`, HotSpot's intrinsics...) is GPL-2.0, so it is off limits like the rest. Reproduce Java's behaviour from its API documentation (the Javadoc) and from what a JVM returns, or from a permissive original such as Sun's fdlibm C sources (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)); see #6741.
-- **Everything else is off limits, even to read:** GPL, LGPL (Iris), AGPL, MPL, EPL, Polyform (Sodium), the Creative Commons licenses (CC BY, CC BY-SA, CC BY-NC and the others; CC0 is a public-domain dedication, not one of them), custom or "source available" licenses, all rights reserved (OptiFine), and any project with no license or an unclear one. Don't read, copy, translate or paraphrase their source, and don't send code an AI tool wrote from it. Being able to download a mod or a pack does not give you the right to read its files.
-- **Check the license yourself.** Read the LICENSE file at the commit you use and the header of each file you take: some repositories mix licenses, and a file under another license is off limits. A license that changed: the one at your commit counts. In doubt, don't: ask in an issue first.
-- **Say it in the pull request:** the project, a link to the commit, its license, and what you read or copied.
-- **Copied or adapted code** keeps its copyright line and license notice at the top of the file, and gets an entry in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Apache-2.0 code also keeps its NOTICE text and says what was changed.
+- **Permissive licences:** MIT, MIT-0, BSD-2-Clause, BSD-3-Clause, 0BSD, ISC, zlib, Apache-2.0,
+  Unlicense, and the CC0-1.0 public-domain dedication. That code may be read, copied or adapted.
+  Copied or adapted code keeps its copyright line and licence notice at the top of the file, gets an
+  entry in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (Apache-2.0 code also keeps its NOTICE
+  text and says what was changed), and, when taken after commit `97dd36553a67cbd7af3038603464f7725b9efaa0`,
+  is registered in [LICENSES/IMPORTS](LICENSES/IMPORTS) with path, source repository, commit and
+  licence, as the Starling Additional Terms section 1b requires.
+- **Java's own library is GPL too.** OpenJDK's source (`java.lang.Math`, `StrictMath`, `FdLibm`,
+  `HashMap`, the sorts, `Double.toString`, HotSpot's intrinsics...) is GPL-2.0 (with the Classpath
+  Exception), so it is off limits like the rest. Reproduce Java's behaviour from its API
+  documentation (the Javadoc) and from what a JVM returns, or from a permissive original such as
+  Sun's fdlibm C sources (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)); see #6741.
+- **LGPL and other copyleft code needs isolation and compliance.** This fork's licence (PolyForm
+  Shield 1.0.0 + Starling Additional Terms 1.0) is not a GPL-compatible licence, so LGPL code is an
+  exception, not a normal import. LGPL-3.0-or-later code may only be taken in as a separate,
+  clearly identified crate or module under **LGPL-3.0-or-later** — as `crates/vr-vivecraft-options`
+  already is: an isolated Rust derivative/port of Vivecraft 1.17's VR settings (not a clean-room
+  rewrite), with SPDX headers, copyright and attribution (Pete Tabram, Mark Browning, StellaArtois
+  and contributors), the complete LGPLv3 and GPLv3 texts in the crate (`LICENSE`/`COPYING`), its
+  source available and relinking allowed, a notice in
+  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and an entry in
+  [LICENSES/IMPORTS](LICENSES/IMPORTS). Adding another LGPL component needs the same isolation and
+  compliance and legal review first. GPL, AGPL, other LGPL components (such as Iris), MPL, EPL,
+  PolyForm-licensed code (such as Sodium), custom or "source available" licences (such as
+  LightThinWrapper), the Creative Commons licences (CC BY, CC BY-SA, CC BY-NC and the others; CC0 is
+  a public-domain dedication, not one of them), all rights reserved (OptiFine), and any project with
+  no licence or an unclear one are off limits, even to read: don't read, copy, translate or
+  paraphrase their source, and don't send code an AI tool wrote from it. Being able to download a
+  mod or a pack does not give you the right to read its files.
+- **QuestCraft and its components are not reused.** `QuestCraftPlusPlus/QuestCraft` has no `LICENSE`
+  file; Pojlib is LGPL-3.0 mixed with LightThinWrapper (PolyForm Shield), OpenJDK and LWJGLX
+  without a clear licence; and `QCXR-XR-Wrapper`'s `LICENSE` (LGPL-3.0) contradicts its README
+  (GPLv3). The Unity wrapper is not compatible either. No code, assets, jars or APKs from
+  QuestCraft, Pojlib, QCXR-XR-Wrapper or Unity are reused until the licence is resolved; only
+  documented behaviour and public documentation are followed (see
+  [docs/vr/PORTING-PLAN.md](docs/vr/PORTING-PLAN.md) and
+  [docs/vr/QUESTCRAFT-REFERENCE.md](docs/vr/QUESTCRAFT-REFERENCE.md)).
+- **Check the license yourself.** Read the LICENSE file at the commit you use and the header of each
+  file you take: some repositories mix licenses, and a file under another license is off limits. A
+  license that changed: the one at your commit counts. In doubt, don't: ask in an issue first.
+- **Say it in the pull request:** the project, a link to the commit, its license, and what you read
+  or copied.
 
-User documentation and file formats are fine to read, and packs and mods are fine to run and observe, whatever their license.
+User documentation and file formats are fine to read, and packs and mods are fine to run and observe,
+whatever their license.
 
 ## Before a pull request
 

@@ -11,7 +11,7 @@
   <a href="#download"><b>Download</b></a> ·
   <a href="https://discord.gg/7xcp8Y5nkv"><b>Discord</b></a> ·
   <a href="#android-status"><b>Android status</b></a> ·
-  <a href="roadmap/starling.md"><b>Roadmap</b></a> ·
+  <a href="docs/vr/ARCHITECTURE.md"><b>VR docs</b></a> ·
   <a href="#mods"><b>Mods</b></a> ·
   <a href="#build-from-source"><b>Build from source</b></a> ·
   <a href="CONTRIBUTING.md"><b>Contributing</b></a> ·
@@ -23,7 +23,8 @@
 > (see [docs/vr/ARCHITECTURE.md](docs/vr/ARCHITECTURE.md) and
 > [packaging/vr/README.md](packaging/vr/README.md)). It is not affiliated with, sponsored or
 > endorsed by the Starling project, Horizon, Mojang or Microsoft. It ships no Minecraft code, assets
-> or data; use your own legally obtained copy of Minecraft: Java Edition.
+> or data; use your own legally obtained copy of Minecraft: Java Edition. **No VR build has been
+> tested on a physical headset yet** ([docs/vr/DEVICE_TEST.md](docs/vr/DEVICE_TEST.md)).
 
 # VRustCraft (basado en Starling)
 
@@ -59,13 +60,13 @@ Development happens in [starling-client/starling](https://github.com/starling-cl
 - **Horizon's own extras:** new menus (vanilla's are one setting away), graphics presets and more, all off by default where they would change the vanilla look. See [Settings](https://playhorizon.dev/docs/settings).
 - **Resource packs and data packs:** resource packs work, and data packs load functions, predicates and item modifiers.
 - **Servers:** offline-mode servers, behind a proxy such as Velocity too, with their resource packs, coloured chat, boss bars, signs, workstation menus (enchanting, anvil, smithing...), flight and the attributes they set. Plugin servers' dialogs, chat buttons, custom armour (ItemsAdder, Nexo), models riding their mobs (ModelEngine, BetterModel) and clickable furniture work, and the touch stick moves in a way each server's anticheat (GrimAC and the like) accepts: Free Direction, D-pad or Analog, remembered per server.
-- **Shader packs:** Iris and OptiFine packs such as Complementary, MakeUp, BSL, Photon and Bliss run on the phone, translated when they load: put them in `Starling/shaderpacks` and pick one in **Video Settings > Shader Packs**, where the **Auto** profile fits it to the phone, beside **Shader Options**, **Resolution** and **FPS Limit**. On Auto on a Snapdragon 8 Gen 2: MakeUp 87 fps, Complementary Reimagined 59, BSL 54, Complementary Unbound 39, Photon 27 to 39. See the [roadmap](roadmap/starling.md).
+- **Shader packs:** Iris and OptiFine packs such as Complementary, MakeUp, BSL, Photon and Bliss run on the phone, translated when they load: put them in `Starling/shaderpacks` and pick one in **Video Settings > Shader Packs**, where the **Auto** profile fits it to the phone, beside **Shader Options**, **Resolution** and **FPS Limit**. On Auto on a Snapdragon 8 Gen 2: MakeUp 87 fps, Complementary Reimagined 59, BSL 54, Complementary Unbound 39, Photon 27 to 39. See [graphics and shader packs](docs/graphics.md).
 - **Starling Visuals:** Starling's own shader pack, made for phones, which comes with the app: pick it in **Video Settings > Shader Packs** ([packaging/shaderpacks/starling-visuals](packaging/shaderpacks/starling-visuals), also `StarlingVisuals.zip` on the releases page). Sunlight and shadows, water with waves and depth, haze thicker down low and at dawn, sun rays through the trees and clouds, bloom, and light from a torch in your hand.
 - **Mods:** Horizon's mods, on its newest mod API: content mods (`.hmod`), and native mods with a library built for your exact Starling, downloaded from the phone. See [Mods](#mods).
 
 ## Android status
 
-What the Android port covers so far; what is being done now and next is in the [roadmap](roadmap/starling.md). The game itself is Horizon's: its parity audit, measured on the desktop, is in [Horizon's project status](https://github.com/ludovic111/horizon#project-status) ([as of Starling's base](docs/horizon-parity.md)).
+What the Android port covers so far; the VR fork's status, review and pending work are in [docs/vr/REVIEW.md](docs/vr/REVIEW.md), [docs/vr/ARCHITECTURE.md](docs/vr/ARCHITECTURE.md) and [docs/vr/PORTING-PLAN.md](docs/vr/PORTING-PLAN.md). The game itself is Horizon's: its parity audit, measured on the desktop, is in [Horizon's project status](https://github.com/ludovic111/horizon#project-status) ([as of Starling's base](docs/horizon-parity.md)).
 
 | Part | Progress | Notes |
 | --- | --- | --- |
@@ -146,7 +147,7 @@ Issues and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Ch
 
 ## Licence
 
-The [PolyForm Shield licence with the Starling Additional Terms](LICENSE), adapted from Sunrise's. Code published before the change, Horizon's included, stays under its [MIT licence](LICENSES/MIT-Horizon.txt). Dependencies keep their own licences. Minecraft is a trademark of Mojang Synergies AB; Minecraft code and assets belong to Mojang and Microsoft and are covered by the [Minecraft EULA](https://www.minecraft.net/en-us/eula). Prepared resources stay on your devices and are never published.
+The [PolyForm Shield licence with the Starling Additional Terms](LICENSE), adapted from Sunrise's, covers this fork (VRustCraft). Code published before the change, Horizon's included, stays under its [MIT licence](LICENSES/MIT-Horizon.txt). Dependencies keep their own licences; the isolated `crates/vr-vivecraft-options` crate is **LGPL-3.0-or-later** (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [LICENSES/IMPORTS](LICENSES/IMPORTS)). No QuestCraft/Pojlib/Unity code is used. Minecraft is a trademark of Mojang Synergies AB; Minecraft code and assets belong to Mojang and Microsoft and are covered by the [Minecraft EULA](https://www.minecraft.net/en-us/eula). Prepared resources stay on your devices and are never published.
 
 Third-party credits and licenses: [Third-party notices](THIRD_PARTY_NOTICES.md).
 

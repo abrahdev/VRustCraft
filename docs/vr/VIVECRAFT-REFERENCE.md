@@ -3,6 +3,8 @@
 > **Naturaleza del documento.** Especificación de comportamiento elaborada únicamente a partir de documentación pública de Vivecraft (sitio oficial, README, wiki, notas de versión, issues y pull requests públicos). No se ha copiado, traducido ni parafraseado código fuente, y no se describe implementación interna. Es una referencia de producto, no una especificación oficial de Vivecraft.
 >
 > **Fecha de consulta:** 18 de diciembre de 2026. **Versión de referencia:** Vivecraft `26.3-1.3.19` (mod Fabric/Quilt/Forge/NeoForge); las notas históricas se marcan como tales. La wiki oficial es un stub que remite a la documentación del sitio [21]. Las URLs consultadas están al final.
+>
+> **Estado de VRustCraft:** ninguna build VR se ha probado en visor físico (ver `DEVICE_TEST.md` y `REVIEW.md`). El único código derivado de Vivecraft es el crate aislado `crates/vr-vivecraft-options`, **LGPL-3.0-or-later** y derivado/portado (no clean-room; ver `PORTING-PLAN.md`, `THIRD_PARTY_NOTICES.md` y `LICENSES/IMPORTS`), que no forma parte de este informe de comportamiento.
 
 ## 1. Arranque VR: qué ve el usuario
 
@@ -128,7 +130,7 @@
 
 - **Licencia de Vivecraft:** el `LICENSE.md` de 1.17 atribuye el código Minecrift/Vivecraft a Pete Tabram y Mark Browning 2013 bajo **LGPL 3.0 or later**, confirmado por las cabeceras Java (`VRSettings.java`: «Licensed under the LGPL 3.0 or later»); el `LICENSE.md` de 26.3 dice «Vivecraft itself is licenced under LGPLv3» y Modrinth lo lista como LGPL-3.0-only; `crates/vr-vivecraft-options` usa el más permisivo de las fuentes portadas (LGPL-3.0-or-later). [13][14]
 - **Minecraft no se incluye:** el código de Minecraft es de Mojang y está sujeto a su EULA; la licencia de Vivecraft no concede derechos sobre él. Otros componentes (JNA, LWJGL, NightConfig, etc.) tienen sus propias licencias. [13]
-- **Uso de este informe:** es una especificación de comportamiento para diseño independiente. No contiene código, nombres de clases, firmas, estructuras de datos ni detalles de implementación de Vivecraft; cualquier implementación debe escribir su propio código a partir de estas reglas y de la especificación vanilla de Minecraft.
+- **Uso de este informe:** es una especificación de comportamiento para diseño independiente. No contiene código, firmas, estructuras de datos ni detalles de implementación de Vivecraft; la única mención a un nombre de archivo/clase fuente (`VRSettings.java`, en la sección 11) sirve para citar la cabecera de licencia, no para describir su implementación. Cualquier implementación debe escribir su propio código a partir de estas reglas y de la especificación vanilla de Minecraft. (La excepción deliberada es `crates/vr-vivecraft-options`, un derivado/portado LGPL-3.0-or-later aislado y documentado en `PORTING-PLAN.md`, que no forma parte de este informe clean-room.)
 
 ## Fuentes consultadas
 
