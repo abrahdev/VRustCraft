@@ -482,12 +482,12 @@ def stage_starling_assets(out: Path) -> Path:
 
 
 def stage_java_launchers(ndk: Path, out: Path, staged: Path) -> None:
-    """Build java_launcher.c as libstarling_java.so / libstarling_javac.so + libc++_shared.so."""
+    """Build java_launcher.c as libhorizon_java.so / libhorizon_javac.so + libc++_shared.so."""
     folder = out / "launchers"
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(parents=True)
     built = android_builder().build_launchers(ndk, folder)
-    expected = {"libstarling_java.so", "libstarling_javac.so", "libc++_shared.so"}
+    expected = {"libhorizon_java.so", "libhorizon_javac.so", "libc++_shared.so"}
     if set(built) != expected:
         sys.exit(
             f"build_vr_apk: build_launchers returned {sorted(built)}, expected {sorted(expected)}"
@@ -775,7 +775,7 @@ def package_apk(profile: str, out: Path, sdk: Path, ndk: Path, env: dict,
             sys.exit("build_vr_apk: libc++_shared.so missing after building Starling launchers")
         print(
             "build_vr_apk: lib/arm64-v8a/libc++_shared.so is always packaged in Starling "
-            "for libstarling_java.so/libstarling_javac.so (dlopen at runtime), even though "
+            "for libhorizon_java.so/libhorizon_javac.so (dlopen at runtime), even though "
             f"lib{lib_name}.so does not declare it NEEDED",
             flush=True,
         )

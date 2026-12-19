@@ -82,7 +82,7 @@ entrada con commit en `LICENSES/IMPORTS` (`cf11946…`, `a9d4e01…`).
    (`target/vr/VRustCraft-0.2.0-vr-dev-arm64-v8a.apk`, 148 816 681 bytes, SHA-256
    `c38fc76451f6d1528d05e2e7807714eaaa3788dae3f20d40c8001d53f0734357`, `hasCode=false`) incluye
    `libhorizon_android.so`, `libopenxr_loader.so`, `assets/prepare-kit.zip` (fuentes/clases propias de exportadores
-   Horizon/Starling), `libstarling_java.so`, `libstarling_javac.so`, `libc++_shared.so` y `META-INF` del firmante; sin
+   Horizon/Starling), `libhorizon_java.so`, `libhorizon_javac.so`, `libc++_shared.so` y `META-INF` del firmante; sin
    `classes.dex`, sin Java/Kotlin de Android, sin JVM embebida y sin jars/assets de Mojang; **se reconstruirá otra vez tras los
    cambios en curso**. **Pendiente**: prueba en Quest, multiview real/una espera GPU y 72↔90 Hz.
    *Aceptación:* compila host y `aarch64-linux-android`; tests puros de pose/proyección/signo de pitch; en Quest (documentado en
@@ -111,6 +111,6 @@ entrada con commit en `LICENSES/IMPORTS` (`cf11946…`, `a9d4e01…`).
    documentadas en el PR.
 5. **T6 — Setup/login/recursos en VR.** Pendiente: importación de la copia legal de Minecraft, inicio de sesión y descarga de recursos
    dentro del visor sobre NativeActivity sin dex (sin ventana 2D ni actividad oculta). El APK Starling ya empaqueta
-   `assets/prepare-kit.zip` (fuentes/clases propias de exportadores) y los lanzadores nativos `libstarling_java.so`/
-   `libstarling_javac.so` + `libc++_shared.so` para arrancar el JDK 25 descargado al preparar (sin JVM embebida). No bloquea
+   `assets/prepare-kit.zip` (fuentes/clases propias de exportadores) y los lanzadores nativos `libhorizon_java.so`/
+   `libhorizon_javac.so` + `libc++_shared.so` para arrancar el JDK 25 descargado al preparar (sin JVM embebida). No bloquea
    T3b/T4b, pero es necesario para una experiencia VR-first completa en Quest.

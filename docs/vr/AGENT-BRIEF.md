@@ -92,7 +92,7 @@ aquí). Fuentes: `ARCHITECTURE.md`, `INTEGRATION.md`, `REVIEW.md`, `PORTING-PLAN
   provisional tras `4d8d24f`; el build previo era `7f65c4a8b3ced7a756d9e0fdb59453497d5142b0df78ec181b496bc7377c4b2b`,
   mismo tamaño; paquete `dev.vrustcraft`,
   `minSdk 32`/`targetSdk 34`, `hasCode=false`): `libhorizon_android.so`, `libopenxr_loader.so`,
-  `libstarling_java.so`, `libstarling_javac.so`, `libc++_shared.so`, `assets/prepare-kit.zip`
+  `libhorizon_java.so`, `libhorizon_javac.so`, `libc++_shared.so`, `assets/prepare-kit.zip`
   (fuentes/clases propias de exportadores Horizon/Starling) y `META-INF` del firmante; sin
   `classes.dex`, sin runtime Java embebido y sin jars/assets de Mojang. Verificado estáticamente con
   `verify_apk.py --variant starling`; **se reconstruirá otra vez tras los cambios en curso** y **sin
@@ -116,7 +116,7 @@ aquí). Fuentes: `ARCHITECTURE.md`, `INTEGRATION.md`, `REVIEW.md`, `PORTING-PLAN
   (`hasCode=false`) ni runtime Java embebido; Python/Java solo para herramientas de
   `packaging/`/`tools/`. El APK Starling sí empaqueta código propio de preparación:
   `assets/prepare-kit.zip` (fuentes y clases Java propias de exportadores Horizon/Starling) y los
-  lanzadores nativos `libstarling_java.so`/`libstarling_javac.so` + `libc++_shared.so`, que arrancan
+  lanzadores nativos `libhorizon_java.so`/`libhorizon_javac.so` + `libc++_shared.so`, que arrancan
   el JDK 25 descargado al preparar (no embebido). El FFI (`ash`/`openxr`/`wgpu-hal`) vive aislado en
   `horizon-xr-gpu`; `horizon-client-render` no puede usar `unsafe`.
 - **Cero assets/código de Mojang**: nunca commitear jars, assets, fuentes descompiladas ni `.local/`; el

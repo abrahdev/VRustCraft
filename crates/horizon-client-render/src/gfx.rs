@@ -1262,6 +1262,8 @@ pub struct Renderer {
     /// Depth target for a VR eye target whose size differs from `config`, cached by size
     /// across `render_eye` calls instead of made anew for every eye of every frame.
     vr_depth: Option<([u32; 2], wgpu::TextureView)>,
+    /// Depth target for `render_hud_to_view` into the flat VR UI quad, cached by UI size.
+    ui_hud_depth: Option<([u32; 2], wgpu::TextureView)>,
     /// Offscreen submissions still on the GPU: at most two frames run ahead.
     in_flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
     /// Splitscreen: the caller waits for the GPU once every player has submitted
@@ -5675,6 +5677,7 @@ impl Renderer {
             vr_eye: None,
             vr_eye_view: None,
             vr_depth: None,
+            ui_hud_depth: None,
             in_flight: std::collections::VecDeque::new(),
             paced_elsewhere: false,
             first_frame: if previous.is_none() {
@@ -8889,6 +8892,157 @@ impl Renderer {
             ..Default::default()
         });
         self.render_eye_inner(frame, target, Some(&target_view), view)
+    }
+
+    /// Draws a captured HUD/screen batch into a flat VR UI target (for example the OpenXR
+    /// 2D UI swapchain image of `UiTarget`): clears `target_view` to transparent, draws the
+    /// batch's HUD runs with the HUD pipelines and waits for the GPU to finish so the caller
+    /// may release the swapchain image. Only a renderer made with `VrGpuInit` and no window
+    /// surface can draw; `batch` must already be scaled/fitted for `size` with `hud.zoom == 1`
+    /// (the VR UI snapshot in `game/runtime/vr.rs` does this from the frame's HUD batch).
+    ///
+    /// Unlike [`Self::render_eye`], this does not change the renderer's eye size/config, eye
+    /// view state, depth target or offscreen target; it only saves/restores `hud.zoom`,
+    /// caches a UI-sized depth target when the batch has GUI depth runs, and leaves the
+    /// submitted UI work complete before returning.
+    pub fn render_hud_to_view(
+        &mut self,
+        batch: &HudBatch,
+        target_view: &wgpu::TextureView,
+        size: [u32; 2],
+        ticks: u64,
+    ) -> Result<()> {
+        if !self.vr {
+            return Err("render_hud_to_view requires a renderer made with VrGpuInit".into());
+        }
+        if self.surface.is_some() {
+            return Err("render_hud_to_view cannot draw to a window surface".into());
+        }
+        if self.device_lost() {
+            return Err("the graphics device was lost".into());
+        }
+        if size.contains(&0) {
+            return Err(format!("VR UI target is empty ({}x{})", size[0], size[1]).into());
+        }
+        let texture = target_view.texture();
+        if texture.dimension() != wgpu::TextureDimension::D2 || texture.depth_or_array_layers() != 1
+        {
+            return Err(
+                "VR UI target view must be a single-layer 2D view of the UI swapchain image".into(),
+            );
+        }
+        if [texture.width(), texture.height()] != size {
+            return Err(format!(
+                "VR UI target view is {}x{} but size is {}x{}",
+                texture.width(),
+                texture.height(),
+                size[0],
+                size[1]
+            )
+            .into());
+        }
+        let format = self.output.frame.format;
+        if texture.format() != format {
+            return Err(format!(
+                "VR UI target format {:?} does not match the HUD format {format:?}",
+                texture.format()
+            )
+            .into());
+        }
+        let needs_depth = batch.blends.iter().any(|(_, blend)| {
+            matches!(
+                blend,
+                crate::hud::Blend::Depth(_) | crate::hud::Blend::DepthGlint(_)
+            )
+        });
+        if needs_depth
+            && !self
+                .ui_hud_depth
+                .as_ref()
+                .is_some_and(|(cached, _)| *cached == size)
+        {
+            let depth = self
+                .device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Horizon VR UI depth"),
+                    size: wgpu::Extent3d {
+                        width: size[0],
+                        height: size[1],
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Depth32Float,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default());
+            self.ui_hud_depth = Some((size, depth));
+        }
+        let depth = if needs_depth {
+            self.ui_hud_depth
+                .as_ref()
+                .expect("UI depth created above")
+                .1
+                .clone()
+        } else {
+            self.depth.clone()
+        };
+        let saved_zoom = std::mem::replace(&mut self.hud.zoom, 1.0);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Horizon VR UI"),
+            });
+        if self.animated_textures {
+            self.hud
+                .animate(&mut self.uploads, &mut encoder, ticks, &self.animations);
+        }
+        self.hud
+            .prepare(&self.device, &mut self.uploads, &mut encoder, batch, size);
+        // Clear the UI image to transparent: the OpenXR quad blends the HUD/screen over the
+        // world using its source alpha.
+        {
+            let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Horizon VR UI clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+        }
+        self.hud.draw_range(
+            &mut encoder,
+            target_view,
+            None,
+            &depth,
+            batch,
+            size,
+            0..batch.vertices.len() as u32,
+            None,
+        );
+        self.uploads.finish(&encoder);
+        let submission = self.queue.submit([encoder.finish()]);
+        let waited = self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: None,
+        });
+        self.hud.zoom = saved_zoom;
+        waited
+            .map(|_| ())
+            .map_err(|error| format!("the VR UI frame didn't finish on the GPU: {error}").into())
     }
 
     /// Checks that a VR eye target's format is the renderer's frame/output format before
@@ -17332,6 +17486,89 @@ mod vr_eye_tests {
         assert_eq!(renderer.eye_size(), Some(unannounced));
         assert_eq!([renderer.config.width, renderer.config.height], unannounced);
         assert!(renderer.offscreen.is_none());
+
+        // Flat UI target (single-layer 2D): render_hud_to_view clears to transparent, draws
+        // the fitted HUD/screen batch (including a GUI depth run), waits for the GPU and
+        // leaves the eye/config/HUD state untouched.
+        let ui_size = [32u32, 24u32];
+        let ui_target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("VR UI test target"),
+            size: wgpu::Extent3d {
+                width: ui_size[0],
+                height: ui_size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        });
+        let ui_view = ui_target.create_view(&Default::default());
+        let mut ui_batch = HudBatch::scratch(ui_size);
+        assert_eq!(ui_batch.scale, 1.0);
+        let assert_ui_restored = |renderer: &Renderer| {
+            assert_eq!([renderer.config.width, renderer.config.height], unannounced);
+            assert!(renderer.offscreen.is_none());
+            assert!(renderer.vr_eye.is_none());
+            assert!(renderer.vr_eye_view.is_none());
+            assert_eq!(renderer.hud.zoom, 1.0);
+            assert_eq!(renderer.world_post.scale, 1.0);
+            assert!(!renderer.paced_elsewhere);
+        };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        renderer
+            .render_hud_to_view(&ui_batch, &ui_view, ui_size, 0)
+            .expect("empty UI clears");
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            panic!("UI clear validation error: {error}");
+        }
+        assert_ui_restored(&renderer);
+        let cleared = read_vr_layer(&device, &queue, &ui_target, 0, ui_size);
+        assert!(
+            cleared
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&pixel| pixel == [0, 0, 0, 0]),
+            "the UI target did not clear to transparent"
+        );
+
+        ui_batch.quad(
+            [[0.0, 0.0], [32.0, 0.0], [32.0, 24.0], [0.0, 24.0]],
+            [[0.5, 0.5]; 4],
+            0xffff_ffff,
+        );
+        ui_batch
+            .blends
+            .push((0..6, crate::hud::Blend::Depth([0, 0, 32, 24])));
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        renderer
+            .render_hud_to_view(&ui_batch, &ui_view, ui_size, 1)
+            .expect("UI draws");
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            panic!("UI draw validation error: {error}");
+        }
+        assert_ui_restored(&renderer);
+        let drawn = read_vr_layer(&device, &queue, &ui_target, 0, ui_size);
+        assert!(
+            drawn
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&pixel| pixel == [255, 255, 255, 255]),
+            "the UI target did not draw the white HUD quad"
+        );
+        let error = renderer
+            .render_hud_to_view(&ui_batch, &ui_view, [31, 24], 2)
+            .expect_err("wrong UI size must be rejected")
+            .to_string();
+        assert!(
+            error.contains("32x24") && error.contains("31x24"),
+            "{error}"
+        );
+        assert_ui_restored(&renderer);
     }
 }
 

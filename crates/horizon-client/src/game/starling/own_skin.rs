@@ -461,11 +461,11 @@ impl Game<'_> {
     /// Skin Customization's upload: the chosen skin, written anew, to the playing Microsoft
     /// account's profile (`accounts::upload_skin`), for every server to show.
     pub(in crate::game) fn upload_own_skin(&mut self, choice: SkinChoice) -> Result<(), String> {
-        let key = horizon_client::accounts::player_key().ok_or("starling.skin.error.signed_out")?;
-        let file = choice.file.ok_or("starling.skin.upload_choose")?;
+        let key = horizon_client::accounts::player_key().ok_or("horizon.skin.error.signed_out")?;
+        let file = choice.file.ok_or("horizon.skin.upload_choose")?;
         let png = own_skin::upload_png(&Self::skins_dir(), &file)?;
         if !horizon_client::accounts::upload_skin(key, png, choice.slim) {
-            return Err("starling.skin.error.busy".into());
+            return Err("horizon.skin.error.busy".into());
         }
         Ok(())
     }

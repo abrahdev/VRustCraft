@@ -1727,8 +1727,8 @@ fn the_account_screen_offers_signing_in_and_goes_back() {
         .into_iter()
         .map(|b| b.label)
         .collect();
-    assert!(labels.contains(&lang::get("starling.account.add")));
-    assert_eq!(f.click(&lang::get("starling.account.add")), Action::None);
+    assert!(labels.contains(&lang::get("horizon.account.add")));
+    assert_eq!(f.click(&lang::get("horizon.account.add")), Action::None);
     let labels: Vec<String> = f
         .title
         .buttons(480.0, 262.0)
@@ -1737,10 +1737,10 @@ fn the_account_screen_offers_signing_in_and_goes_back() {
         .collect();
     assert!(labels.contains(&"Microsoft".to_owned()));
     assert!(labels.contains(&"Ely.by".to_owned()));
-    assert!(labels.contains(&lang::get("starling.account.offline")));
+    assert!(labels.contains(&lang::get("horizon.account.offline")));
     f.title.escape();
     assert_eq!(
-        f.click_with_sound(&lang::get("starling.account.done")),
+        f.click_with_sound(&lang::get("horizon.account.done")),
         (Action::None, true)
     );
     assert!(matches!(f.title.mode, Mode::Main));
@@ -3081,7 +3081,7 @@ fn account_secret_fields_accept_credentials_without_chat_filtering_or_debug_disc
     use winit::keyboard::KeyCode;
     let mut f = Fixture::new();
     f.title.mode = Mode::Account(account::Screen::default());
-    f.click(&lang::get("starling.account.add"));
+    f.click(&lang::get("horizon.account.add"));
     f.click("Ely.by");
     f.title.type_text("player@example.test");
     f.title.tab_dir(false, (480.0, 262.0));

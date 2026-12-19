@@ -703,7 +703,7 @@ impl OptionsUi {
                     top = 33.0;
                     let center = (top + bottom) * 0.5;
                     for (key, y) in [
-                        ("starling.wardrobe.syncing", center - 23.0),
+                        ("horizon.wardrobe.syncing", center - 23.0),
                         (self.wardrobe_sync_stage(), center - 8.0),
                     ] {
                         out.push(Widget {
@@ -722,7 +722,7 @@ impl OptionsUi {
                     }
                 } else if let Some((left, preview, _)) = wardrobe {
                     top = 58.0;
-                    for (i, key) in ["starling.wardrobe.skins_tab", "starling.wardrobe.capes_tab"]
+                    for (i, key) in ["horizon.wardrobe.skins_tab", "horizon.wardrobe.capes_tab"]
                         .into_iter()
                         .enumerate()
                     {
@@ -745,7 +745,7 @@ impl OptionsUi {
                         h - 55.0,
                         preview,
                         generic(
-                            "starling.wardrobe.rotate",
+                            "horizon.wardrobe.rotate",
                             on_off(self.skin.auto_rotate_since.is_some()),
                         ),
                         Act::AutoRotateWardrobe,
@@ -939,14 +939,14 @@ impl OptionsUi {
                     // Starling's Mods page.
                     Page::NativeGame => Some(("horizon.mods.open_folder", Act::OpenModFolder)),
                     Page::Skin if self.viewing_wardrobe_capes() => {
-                        Some(("starling.wardrobe.open_folder", Act::OpenWardrobeFolder))
+                        Some(("horizon.wardrobe.open_folder", Act::OpenWardrobeFolder))
                     }
                     Page::Skin if self.skin_page => Some(("Open Skin Folder", Act::OpenSkinFolder)),
                     _ => None,
                 };
                 let wardrobe_pending = wardrobe.is_some() && self.wardrobe_sync_pending();
                 let done_label = if wardrobe_pending && !self.wardrobe_sync_failed {
-                    "starling.wardrobe.sync_and_done"
+                    "horizon.wardrobe.sync_and_done"
                 } else {
                     "gui.done"
                 };
@@ -957,7 +957,7 @@ impl OptionsUi {
                         cx - 154.0,
                         h - 27.0,
                         150.0,
-                        tr("starling.wardrobe.retry_sync"),
+                        tr("horizon.wardrobe.retry_sync"),
                         Act::RetryWardrobeSync,
                     ));
                     out.push(button(cx + 4.0, h - 27.0, 150.0, tr("gui.done"), Act::Done));

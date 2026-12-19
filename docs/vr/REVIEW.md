@@ -247,11 +247,11 @@ comprobaciones OK, copiado a `releases/0.1.0-probe/` con `SHA256SUMS.txt` y READ
   único; tests `vr_eye_tests` (1 GPU `#[ignore="daily"]` con fila en `ignored-tests`).
 - `7b66cf6` + `4a63cb3`: `--variant starling` en build/verify y empaquetado de `assets/prepare-kit.zip`
   (fuentes/clases propias de exportadores Horizon/Starling) y lanzadores nativos
-  `libstarling_java.so`/`libstarling_javac.so` + `libc++_shared.so`. APK VR-first de Starling actual:
+  `libhorizon_java.so`/`libhorizon_javac.so` + `libc++_shared.so`. APK VR-first de Starling actual:
   `target/vr/VRustCraft-0.2.0-vr-dev-arm64-v8a.apk` (148 816 681 bytes, SHA-256
   `c38fc76451f6d1528d05e2e7807714eaaa3788dae3f20d40c8001d53f0734357`, `dev.vrustcraft`, `hasCode=false`,
-  `libhorizon_android.so`, `libopenxr_loader.so`, `assets/prepare-kit.zip`, `libstarling_java.so`,
-  `libstarling_javac.so`, `libc++_shared.so` y `META-INF` del firmante; sin `classes.dex`, sin Java/Kotlin
+  `libhorizon_android.so`, `libopenxr_loader.so`, `assets/prepare-kit.zip`, `libhorizon_java.so`,
+  `libhorizon_javac.so`, `libc++_shared.so` y `META-INF` del firmante; sin `classes.dex`, sin Java/Kotlin
   de Android ni JVM embebida, sin jars/assets de Mojang); verificado estáticamente con `verify_apk.py
   --variant starling`; se reconstruirá otra vez tras los cambios en curso y no se ha probado en visor
   físico. El APK del probe sigue pasando sin cambios.
@@ -284,7 +284,7 @@ comprobaciones OK, copiado a `releases/0.1.0-probe/` con `SHA256SUMS.txt` y READ
   SHA-256 `c38fc76451f6d1528d05e2e7807714eaaa3788dae3f20d40c8001d53f0734357`, paquete
   `dev.vrustcraft`, `minSdk 32`/`targetSdk 34`, `hasCode=false` (sin `classes.dex`),
   `libhorizon_android.so`, `libopenxr_loader.so`, `assets/prepare-kit.zip` (fuentes/clases propias de
-  exportadores Horizon/Starling), `libstarling_java.so`, `libstarling_javac.so`, `libc++_shared.so` y
+  exportadores Horizon/Starling), `libhorizon_java.so`, `libhorizon_javac.so`, `libc++_shared.so` y
   `META-INF` del firmante; sin Java/Kotlin de Android, sin JVM embebida y sin jars/assets de Mojang;
   verificado estáticamente con `verify_apk.py --variant starling`. Es el repackaging provisional de
   `4d8d24f` (build previo `7f65c4a8…c4b2b`), anterior al rebuild final con los cambios en curso;
@@ -345,7 +345,7 @@ comprobaciones OK, copiado a `releases/0.1.0-probe/` con `SHA256SUMS.txt` y READ
 - **APK Starling verificado estáticamente:** `target/vr/VRustCraft-0.2.0-vr-dev-arm64-v8a.apk`,
   148 816 681 bytes, SHA-256 `c38fc76451f6d1528d05e2e7807714eaaa3788dae3f20d40c8001d53f0734357`,
   `dev.vrustcraft`, `minSdk 32`/`targetSdk 34`, `hasCode=false`. Contiene
-  `lib/arm64-v8a/{libhorizon_android.so,libopenxr_loader.so,libstarling_java.so,libstarling_javac.so,libc++_shared.so}`,
+  `lib/arm64-v8a/{libhorizon_android.so,libopenxr_loader.so,libhorizon_java.so,libhorizon_javac.so,libc++_shared.so}`,
   `assets/prepare-kit.zip` (fuentes/clases propias de exportadores Horizon/Starling), `META-INF`
   del firmante (`MANIFEST.MF`, `VRUSTCRA.SF`, `VRUSTCRA.RSA`), `AndroidManifest.xml` y
   `resources.arsc`; sin `classes.dex`, sin Java/Kotlin de Android ni runtime Java embebido, y sin

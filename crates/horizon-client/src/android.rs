@@ -1,26 +1,27 @@
-//! Android hooks of the game (Starling): what `game` reaches through `crate::android::`, and the
-//! process's start-up on a NativeActivity.
+//! Android hooks of the game (Horizon on Android / VRustCraft): what `game` reaches through
+//! `crate::android::`, and the process's start-up on a NativeActivity.
 //!
-//! The cdylib (horizon-android, `android_lib.rs`) is only the entry points Android and the JVM look
-//! up by name (`android_main`, `starling_on_create`, the `Java_...` native methods): they call the
-//! functions here. `main` gives the process what the desktop binary gets from its launcher (the
-//! game folder as the current directory and `HORIZON_HOME`, the command line) and then starts the
-//! game as `entry::main` does.
+//! The cdylib (horizon-android, `android_lib.rs`) exposes only NativeActivity's entry points
+//! (`ANativeActivity_onCreate`/`android_main`): the VR-first OpenXR activity or the flat start
+//! call the functions here. `main` gives the process what the desktop binary gets from its
+//! launcher (the game folder as the current directory and `HORIZON_HOME`, the command line) and
+//! then starts the game as `entry::main` does.
 //!
-//! The game folder is `Starling` in shared storage once the player allows it (StarlingActivity
-//! says so before this starts), else the app's own files. The prepared resources, the caches,
-//! the import inbox and the test arguments always stay in the app's own files
+//! The VR-first NativeActivity APK (`android:hasCode="false"`) has no Java launcher or
+//! `StarlingActivity`: its activity starts directly in the app's own files, and the platform
+//! hooks in this file use framework JNI directly (`vr::jni_hooks`: clipboard, browser Intent,
+//! Android Keystore AES-GCM, screen-on flag, `ApplicationInfo.nativeLibraryDir`, DNS servers,
+//! package version, refresh modes) or safe defaults where the feature needs Java UI/Activity
+//! plumbing (SAF file picker/folder, shared storage settings, Horizon Android import, Java
+//! `TextMirror` IME, restart/update provider, diagnostics activity, Java services for
+//! gyroscope/haptics/mouse capture). Those defaults log at most once and never leave a pending
+//! Java exception or flood logcat per frame; the VR setup part 2 replaces import from the
+//! private folder and the IME with VR equivalents.
+//!
+//! On the flat Java APK the game folder can be `Starling` in shared storage once the player
+//! allows it (legacy Java launcher callback), else the app's own files. The prepared resources,
+//! the caches, the import inbox and the test arguments always stay in the app's own files
 //! (`HORIZON_PRIVATE`).
-//!
-//! On the NativeActivity APK without dex (`android:hasCode="false"`) there is no
-//! `StarlingActivity` class: the platform hooks in this file use framework JNI directly
-//! (`vr::jni_hooks`: clipboard, browser Intent, Android Keystore AES-GCM, screen-on flag,
-//! `ApplicationInfo.nativeLibraryDir`, DNS servers, package version, refresh modes) or safe
-//! defaults where the feature needs Java UI/Activity plumbing (SAF file picker/folder, shared
-//! storage settings, Horizon Android import, Java `TextMirror` IME, restart/update provider,
-//! diagnostics activity, Java services for gyroscope/haptics/mouse capture). Those defaults log
-//! at most once and never leave a pending Java exception or flood logcat per frame; the VR
-//! setup part 2 replaces import from the private folder and the IME with VR equivalents.
 use crate::logging;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -56,7 +57,9 @@ pub(crate) fn warn_once(slot: &OnceLock<()>, message: &str) {
     }
 }
 
-/// `StarlingActivity.onStorage`, called on the UI thread before the game's thread starts.
+/// Legacy flat Java APK's `StarlingActivity.onStorage`, called on the UI thread before the
+/// game's thread starts. Not used by the VR-first NativeActivity, which stays in the app's
+/// private files.
 pub fn set_shared_folder(folder: PathBuf) {
     *SHARED_FOLDER
         .lock()
@@ -83,57 +86,6 @@ pub fn native_libs_opened() -> &'static [&'static str] {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .unwrap_or(&[])
-}
-
-/// NativeActivity's entry point (the manifest's `android.app.func_name`, through the cdylib's
-/// `starling_on_create`): the game of this library, or of the build with native mods
-/// StarlingActivity loaded in its place (`STARLING_GAME_LIBRARY`, NativeMods.java). The activity
-/// loaded that build first, for its Java native methods; dlopen finds it loaded, so the activity
-/// and the game share one library.
-///
-/// # Safety
-///
-/// NativeActivity's call: an `ANativeActivity` and its saved state.
-pub unsafe fn on_create(
-    activity: *mut std::ffi::c_void,
-    saved: *mut std::ffi::c_void,
-    saved_size: usize,
-) {
-    unsafe extern "C" {
-        /// android-activity's entry point, which runs `android_main`.
-        fn ANativeActivity_onCreate(
-            activity: *mut std::ffi::c_void,
-            saved: *mut std::ffi::c_void,
-            saved_size: usize,
-        );
-    }
-    type OnCreate = unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, usize);
-    let own: OnCreate = ANativeActivity_onCreate;
-    if let Some(path) = std::env::var_os("STARLING_GAME_LIBRARY") {
-        use std::os::unix::ffi::OsStrExt;
-        let path = std::ffi::CString::new(path.as_bytes()).unwrap_or_default();
-        // SAFETY: NUL-terminated names; RTLD_NOW (2). The symbol is android-activity's entry
-        // point in a build of this same source, so it has the signature declared above.
-        let entry = unsafe {
-            let build = dlopen(path.as_ptr(), 2);
-            if build.is_null() {
-                std::ptr::null_mut()
-            } else {
-                dlsym(build, c"ANativeActivity_onCreate".as_ptr())
-            }
-        };
-        if !entry.is_null() && entry != own as *mut std::ffi::c_void {
-            // SAFETY: see above.
-            let entry = unsafe { std::mem::transmute::<*mut std::ffi::c_void, OnCreate>(entry) };
-            return unsafe { entry(activity, saved, saved_size) };
-        }
-        logcat(
-            log::Level::Error,
-            "the build with native mods has no entry point: playing the APK's own game",
-        );
-    }
-    // SAFETY: NativeActivity's own arguments, passed on.
-    unsafe { own(activity, saved, saved_size) }
 }
 
 /// Run `f` with the activity, on the calling thread (attached to the VM for the call). None
@@ -361,7 +313,7 @@ fn load_custom_driver() -> Vec<(log::Level, String)> {
     notes
 }
 
-/// `data` sealed with the Android Keystore AES-256-GCM key (`starling-account` alias, same key
+/// `data` sealed with the Android Keystore AES-256-GCM key (`horizon-account` alias, same key
 /// the Java helper used) in the versioned envelope from [`crate::vr::jni_hooks`]. Returns
 /// `None` and logs a clear reason once when the Keystore or activity is unavailable; never a
 /// fake success.
@@ -492,9 +444,13 @@ pub fn open_file_access_settings() {
 /// The game drew its first frame: the Java activity used this to reveal its startup window
 /// (`StartupRecovery`/`NativeMods`); without dex there is no startup window or Java state to
 /// update, so only the Rust-side play acknowledgement and GPU driver liveness note remain.
+/// The VR-first start acknowledges nothing to Horizon Android's launcher.
 pub fn first_frame_shown() {
     use std::sync::atomic::Ordering;
-    if IN_GAME.load(Ordering::Relaxed) && !SHOWN_GAME.swap(true, Ordering::Relaxed) {
+    if IN_GAME.load(Ordering::Relaxed)
+        && !SHOWN_GAME.swap(true, Ordering::Relaxed)
+        && uses_launcher_state(VR_FIRST.load(Ordering::Relaxed))
+    {
         // Use the same directory as `main` did when selecting the startup route,
         // even when a test overrides HORIZON_PRIVATE for its resources and logs.
         let private = current_app()
@@ -525,15 +481,19 @@ pub fn hide_keyboard() {}
 pub fn restart_app() {
     restart_app_saying(&horizon_client::lang::get_or(
         "starling.restart.again",
-        "Starting Starling again…",
+        "Starting VRustCraft again…",
     ));
 }
 
 /// `restart_app`, with what the restart screen says meanwhile: why the game starts again.
 /// The Java launcher (`StarlingActivity.restart` / `LauncherActivity`) is absent in the no-dex
-/// APK, so [`call_restart`] refuses cleanly and no stale play marker is written.
+/// APK, so [`call_restart`] refuses cleanly and no stale play marker is written. The VR-first
+/// start keeps no launcher state.
 pub fn restart_app_saying(message: &str) {
-    if call_restart(message) && IN_GAME.load(std::sync::atomic::Ordering::Relaxed) {
+    if call_restart(message)
+        && IN_GAME.load(std::sync::atomic::Ordering::Relaxed)
+        && uses_launcher_state(VR_FIRST.load(std::sync::atomic::Ordering::Relaxed))
+    {
         crate::ha_launcher::restart_into_game();
     }
 }
@@ -546,11 +506,20 @@ pub(crate) fn call_restart(_message: &str) -> bool {
     static WARNED: OnceLock<()> = OnceLock::new();
     warn_once(
         &WARNED,
-        "Starling: restarting the app needs the Java launcher, which this NativeActivity APK does not include",
+        "VRustCraft: restarting the app needs the Java launcher, which this NativeActivity APK does not include",
     );
     false
 }
 
+/// Whether this start uses Horizon Android's launcher state (`ha_launcher`): the flat path
+/// does, the VR-first activity starts directly in the game folder and never enters or returns
+/// to the launcher.
+fn uses_launcher_state(vr_first: bool) -> bool {
+    !vr_first
+}
+
+/// Whether this activity start is the VR-first NativeActivity (`process_preamble(_, true)`).
+static VR_FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Whether this process runs the game, not Horizon Android's launcher (ha_launcher).
 static IN_GAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set once per game start by `first_frame_shown` (reset by `process_preamble`).
@@ -1394,8 +1363,9 @@ pub fn frame_hint(cpu: std::time::Duration, fps_limit: i32) {
 }
 
 /// Whether a flat/winit start (`android::main`: launcher or flat game) ran in this process.
-/// winit's event loop can only be created once per process, so another start ends the process.
-/// VR-first starts use no winit loop and may run again in a cached process after Destroy.
+/// winit's event loop can only be created once per process, so a second flat start ends the
+/// process. VR-first starts use no winit loop, neither read nor set this marker, and may run
+/// again in a cached process after Destroy.
 static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Process-wide start-up state shared by the flat game and the VR-first activity.
@@ -1407,6 +1377,8 @@ pub(crate) struct StartContext {
     pub(crate) env: Vec<(String, String)>,
     pub(crate) notes: Vec<String>,
     pub(crate) in_game: bool,
+    /// The VR-first activity start (`process_preamble(_, true)`), not the flat launcher path.
+    pub(crate) vr: bool,
 }
 
 /// The process preamble: the game folder, the environment (`HORIZON_HOME`, `HORIZON_PRIVATE`,
@@ -1416,19 +1388,11 @@ pub(crate) fn process_preamble(app: AndroidApp, force_game: bool) -> StartContex
     // winit's event loop is made once a process. Android can start a new activity in a process
     // the game is ending (a restart into a world with other mods did: "EventLoop can't be
     // recreated", reported as a crash): end it at once, and the activity's next start is fresh.
-    // A VR-first start (`force_game`) creates no winit loop and may restart in a cached process
-    // after Destroy, so only a previous flat/winit start or a second flat start is refused.
+    // Only the flat/winit start uses this marker; a VR-first start creates no winit loop and
+    // may restart in a cached process after Destroy.
+    let vr = force_game;
     let ordering = std::sync::atomic::Ordering::SeqCst;
-    if force_game {
-        if STARTED.load(ordering) {
-            logcat(
-                log::Level::Info,
-                "a VR start in a process that already ran a flat winit loop: ending it",
-            );
-            // SAFETY: ends the process at once, as the end of the first run does.
-            unsafe { _exit(0) }
-        }
-    } else if STARTED.swap(true, ordering) {
+    if !vr && STARTED.swap(true, ordering) {
         logcat(
             log::Level::Info,
             "a second flat start in a process the game ran in: ending it",
@@ -1436,6 +1400,7 @@ pub(crate) fn process_preamble(app: AndroidApp, force_game: bool) -> StartContex
         // SAFETY: ends the process at once, as the end of the first run does.
         unsafe { _exit(0) }
     }
+    VR_FIRST.store(vr, std::sync::atomic::Ordering::Relaxed);
     // A new activity in a cached process starts from clean per-activity state: the previous
     // activity's Destroy flag, mouse/key queues, app handle and args must not leak into it.
     *ACTIVITY_LIFECYCLE
@@ -1529,14 +1494,18 @@ pub(crate) fn process_preamble(app: AndroidApp, force_game: bool) -> StartContex
         env,
         notes,
         in_game,
+        vr,
     }
 }
 
 /// The game side of the Android preamble, shared by the flat game and the VR-first activity:
 /// diagnostics, the chosen GPU driver, the after-log hooks (`put_shader_pack`, `accounts::resume`),
-/// the platform install and the wasm std removal.
+/// the platform install and the wasm std removal. The VR-first start does not read Horizon
+/// Android's launcher state or install Starling Visuals.
 pub(crate) fn game_preamble(ctx: &StartContext, platform: fn() -> Result<(), String>) {
-    crate::ha_launcher::game_started(&ctx.folder, &ctx.home);
+    if uses_launcher_state(ctx.vr) {
+        crate::ha_launcher::game_started(&ctx.folder, &ctx.home);
+    }
     if let Err(error) = crate::diagnostics::initialize(
         &ctx.private,
         serde_json::json!({"abi":std::env::consts::ARCH}),
@@ -1553,6 +1522,7 @@ pub(crate) fn game_preamble(ctx: &StartContext, platform: fn() -> Result<(), Str
     let notes = ctx.notes.clone();
     let home = ctx.home.clone();
     let private = ctx.private.clone();
+    let vr = ctx.vr;
     crate::entry::set_after_log(move || {
         for (level, message) in &driver_notes {
             log::log!(*level, "{message}");
@@ -1565,8 +1535,11 @@ pub(crate) fn game_preamble(ctx: &StartContext, platform: fn() -> Result<(), Str
         for note in notes {
             log::info!("{note}");
         }
-        // Read from the APK's assets, which the app above opens.
-        crate::preparer::put_shader_pack(&home);
+        // Read from the APK's assets, which the app above opens. Starling Visuals is the flat
+        // app's shader pack; the VR-first route leaves it out.
+        if !vr {
+            crate::preparer::put_shader_pack(&home);
+        }
         // The saved Microsoft sign-in renews while the game loads.
         crate::accounts::resume();
         winit::platform::android::set_input_hook(input::hook);
@@ -1593,7 +1566,7 @@ pub fn main(
         // The launcher's log is its own, so the game's last one stays for the diagnostics.
         logging::init(&ctx.private.join("launcher"), "Launcher");
         log::info!(
-            "Starling's launcher: game folder {}, private files {}",
+            "Horizon Android launcher: game folder {}, private files {}",
             ctx.folder.display(),
             ctx.private.display()
         );
@@ -1761,6 +1734,7 @@ pub(crate) fn clear_activity_state() {
     *ACTIVITY_LIFECYCLE
         .lock()
         .unwrap_or_else(|poison| poison.into_inner()) = ActivityLifecycle::new();
+    VR_FIRST.store(false, std::sync::atomic::Ordering::Relaxed);
     IN_GAME.store(false, std::sync::atomic::Ordering::Relaxed);
     SHOWN_GAME.store(false, std::sync::atomic::Ordering::Relaxed);
     input::reset();
@@ -1781,13 +1755,17 @@ pub fn finish_process() {
 
 /// Ends the activity without sleeping or ending the process: used by the VR activity on a
 /// normal exit/error, whose `android_main` returns instead so `android-activity` and
-/// `onDestroy` can run normally. Calls [`finish_process`] first, then Activity.finish (or a
-/// launcher restart); if the launcher restart is unavailable in the no-dex APK, finish the
-/// activity anyway so `android_main` does not return with a live activity.
+/// `onDestroy` can run normally. Calls [`finish_process`] first, then Activity.finish (or, on
+/// the flat path only, a launcher restart); if the launcher restart is unavailable in the
+/// no-dex APK, finish the activity anyway so `android_main` does not return with a live
+/// activity.
 pub fn finish_activity() {
     finish_process();
-    // The Launcher button: the app starts again into the launcher once this process is gone.
-    if crate::ha_launcher::launcher_next() {
+    // The flat launcher's button: the app starts again into the launcher once this process is
+    // gone. The VR-first activity never returns to Horizon Android's launcher.
+    if uses_launcher_state(VR_FIRST.load(std::sync::atomic::Ordering::Relaxed))
+        && crate::ha_launcher::launcher_next()
+    {
         let message =
             horizon_client::lang::get_or("starling.restart.launcher", "Opening the launcher…");
         if call_restart(&message) {
@@ -1884,4 +1862,15 @@ pub fn open_recovery() {
         &WARNED,
         "Horizon: the diagnostics screen needs the Java activity, unavailable in this NativeActivity build",
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uses_launcher_state;
+
+    #[test]
+    fn vr_first_start_skips_launcher_state() {
+        assert!(uses_launcher_state(false));
+        assert!(!uses_launcher_state(true));
+    }
 }

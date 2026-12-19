@@ -33,7 +33,7 @@ pub(super) fn activate(made: &Path, destination: &Path) -> Result<(), String> {
         .file_name()
         .ok_or("Resource folder has no name")?
         .to_string_lossy();
-    let backup = parent.join(format!(".{name}.starling-previous"));
+    let backup = parent.join(format!(".{name}.horizon-previous"));
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     // Recover a stop between moving the old folder and publishing the new one.
     if backup.exists() && !destination.exists() {
@@ -71,7 +71,7 @@ mod tests {
     use super::*;
     fn root() -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "starling-resource-swap-{}-{}",
+            "horizon-resource-swap-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -116,14 +116,14 @@ mod tests {
             "new resources"
         );
         assert!(!made.exists());
-        assert!(!dir.join(".resources.starling-previous").exists());
+        assert!(!dir.join(".resources.horizon-previous").exists());
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn interrupted_swap_restores_before_a_failed_retry() {
         let dir = root();
         let target = dir.join("resources");
-        let backup = dir.join(".resources.starling-previous");
+        let backup = dir.join(".resources.horizon-previous");
         fs::create_dir(&backup).unwrap();
         fs::write(backup.join("kept"), "last working resources").unwrap();
         assert!(activate(&dir.join("missing"), &target).is_err());

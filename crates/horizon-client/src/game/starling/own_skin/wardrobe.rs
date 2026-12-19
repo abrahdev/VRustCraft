@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
 const LOCAL_CAPE: &str = "capes/starling-local";
-const ACCOUNT_CAPE: &str = "capes/starling-account";
+const ACCOUNT_CAPE: &str = "capes/horizon-account";
 struct AccountCapes {
     rows: Vec<AccountCape>,
     equipped_image: Option<Vec<u8>>,
@@ -133,7 +133,7 @@ impl Game<'_> {
                 Cloud::Microsoft(Upload::Sending) => None,
                 Cloud::Microsoft(Upload::Sent) => Some(Ok(())),
                 Cloud::Microsoft(Upload::Failed(error)) => Some(Err(error.clone())),
-                _ => Some(Err("starling.skin.error.signed_out".into())),
+                _ => Some(Err("horizon.skin.error.signed_out".into())),
             };
             if let Some(result) = result {
                 self.own_skin.wardrobe.saving_skin = false;
@@ -242,18 +242,18 @@ impl Game<'_> {
     ) -> Result<(), String> {
         self.ensure_wardrobe_profile();
         if self.own_skin.wardrobe.account_worker.is_some() {
-            return Err("starling.skin.error.busy".into());
+            return Err("horizon.skin.error.busy".into());
         }
         let key = crate::accounts::player_key();
         if key.is_none() {
-            return Err("starling.skin.error.signed_out".into());
+            return Err("horizon.skin.error.signed_out".into());
         }
         match (&change, &self.ui.options.wardrobe_account_capes) {
             (None, None) => {}
             (Some(Some(id)), Some(rows))
                 if rows.iter().any(|cape| cape.id == *id && !cape.active) => {}
             (Some(None), Some(rows)) if rows.iter().any(|cape| cape.active) => {}
-            _ => return Err("starling.wardrobe.capes_changed".into()),
+            _ => return Err("horizon.wardrobe.capes_changed".into()),
         }
         let root = Self::wardrobe_root();
         let (send, receive) = mpsc::channel();
@@ -292,7 +292,7 @@ impl Game<'_> {
                         .map(|cape| &cape.id)
                         != id.as_ref()
                     {
-                        return Err("starling.wardrobe.capes_changed".into());
+                        return Err("horizon.wardrobe.capes_changed".into());
                     }
                 }
                 let (capes, image) = snapshot;
@@ -301,7 +301,7 @@ impl Game<'_> {
                         .iter()
                         .find(|cape| cape.active)
                         .map(|cape| cape.url.clone());
-                    starling_account::skins::remember_cape(
+                    horizon_account::skins::remember_cape(
                         &crate::accounts::dir(),
                         &account.key(),
                         url,
@@ -398,7 +398,7 @@ impl Game<'_> {
         self.own_skin.wardrobe.account_image = None;
         self.own_skin.wardrobe.account_uploaded = false;
         self.own_skin.wardrobe.account_cape_url = match crate::accounts::profiles().player() {
-            Some(starling_account::Player::Account(account)) => account.cape,
+            Some(horizon_account::Player::Account(account)) => account.cape,
             _ => None,
         };
         self.own_skin.wardrobe.account_error = None;

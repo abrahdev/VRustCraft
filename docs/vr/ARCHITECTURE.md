@@ -85,14 +85,14 @@ auditados aquí. **Ninguna build VR se ha probado en visor físico.**
   `android.hardware.vr.headtracking`), `android.app.NativeActivity` directa (`hasCode=false`, sin dex
   ni Java/Kotlin de Android; el APK Starling sí lleva código propio de preparación: `prepare-kit.zip`
   con fuentes/clases Java de exportadores Horizon/Starling y lanzadores nativos
-  `libstarling_java.so`/`libstarling_javac.so` + `libc++_shared.so`, sin JVM embebida), scripts
+  `libhorizon_java.so`/`libhorizon_javac.so` + `libc++_shared.so`, sin JVM embebida), scripts
   `build_vr_apk.py` (`--variant probe|starling`, cargo-ndk, aapt2, zipalign, apksigner con el keystore
   debug público `vrustcraft-debug.keystore`) y `verify_apk.py` (`--variant`, `--signer-sha256`,
   comprobación estática). El APK probe F1 es `dev.vrustcraft.probe` `0.1.0-probe`;
   el APK Starling VR-first es `dev.vrustcraft` `0.2.0-vr-dev`
   (`target/vr/VRustCraft-0.2.0-vr-dev-arm64-v8a.apk`, 148 816 681 bytes, SHA-256
   `c38fc76451f6d1528d05e2e7807714eaaa3788dae3f20d40c8001d53f0734357`): `libhorizon_android.so`,
-  `libopenxr_loader.so`, `libstarling_java.so`, `libstarling_javac.so`, `libc++_shared.so`,
+  `libopenxr_loader.so`, `libhorizon_java.so`, `libhorizon_javac.so`, `libc++_shared.so`,
   `assets/prepare-kit.zip` y `META-INF` del firmante, sin `classes.dex` ni jars/assets de Mojang;
   verificado estáticamente con `verify_apk.py --variant starling`, **se reconstruirá otra vez tras los
   cambios en curso** y **no se ha probado en visor físico**.

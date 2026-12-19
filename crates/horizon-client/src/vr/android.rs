@@ -3,7 +3,7 @@
 //! `android_main` in `android_lib.rs` asks [`requested`] whether this activity is the VR
 //! activity (the `com.oculus.intent.category.VR` / `org.khronos.openxr.intent.category.IMMERSIVE_HMD`
 //! categories, or `HORIZON_VR=1`); if so it calls [`android_main`] here instead of the flat
-//! Starling start, keeping the flat path untouched.
+//! start, keeping the flat path untouched.
 //!
 //! The VR entry shares the Android process preamble (`android::process_preamble` /
 //! `android::game_preamble`) with the flat game — folders, `APP`/`ARGS`, platform hooks,
@@ -24,16 +24,14 @@ const VR_CATEGORIES: [&str; 2] = [
 /// The last `HORIZON_VR=...` line of the app's private `horizon-args.txt` (the same file the
 /// Android preamble later turns into environment variables). The decision runs before the
 /// preamble, so it has to read the file itself to see a test override written over adb.
-fn horizon_vr_from_args_file(app: &AndroidApp) -> Option<String> {
-    let private = app.internal_data_path()?;
-    let text = std::fs::read_to_string(private.join("horizon-args.txt")).ok()?;
+fn horizon_vr_from_args_text(text: &str) -> Option<String> {
     let mut value = None;
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if let Some((name, setting)) = line.split_once('=')
-            && name == "HORIZON_VR"
+            && name.trim() == "HORIZON_VR"
         {
             value = Some(setting.trim().to_owned());
         }
@@ -41,11 +39,17 @@ fn horizon_vr_from_args_file(app: &AndroidApp) -> Option<String> {
     value
 }
 
+fn horizon_vr_from_args_file(app: &AndroidApp) -> Option<String> {
+    let private = app.internal_data_path()?;
+    let text = std::fs::read_to_string(private.join("horizon-args.txt")).ok()?;
+    horizon_vr_from_args_text(&text)
+}
+
 /// Pure VR-first decision used by [`requested`]:
 ///
 /// 1. runtime `HORIZON_VR` override (`1`/`true`/`vr` forces VR, `0`/`false`/`flat`/`2d` forces
 ///    flat); an unrecognised value falls through;
-/// 2. a Starling VR build (`HORIZON_VR_BUILD=1` at compile time) starts VR-first even when
+/// 2. a VRustCraft VR build (`HORIZON_VR_BUILD=1` at compile time) starts VR-first even when
 ///    Android's launcher intent omits the VR category;
 /// 3. otherwise the activity's intent categories decide.
 fn requested_vr(
@@ -73,7 +77,7 @@ fn requested_vr(
 /// the app's `horizon-args.txt` setting wins (it is applied over the process environment by
 /// the preamble), then the process environment. Without it, a `HORIZON_VR_BUILD=1` build
 /// starts VR-first (the Quest library intent may not carry the VR category), and otherwise
-/// the activity's intent categories decide. The triggers of a plain Starling activity
+/// the activity's intent categories decide. The triggers of a plain flat activity
 /// (LAUNCHER only) are never in the VR categories, so the flat start is unchanged.
 pub fn requested(app: &AndroidApp) -> bool {
     let override_value =
@@ -147,7 +151,7 @@ pub fn android_main(
     let vm = app.vm_as_ptr();
     let activity = app.activity_as_ptr();
     if vm.is_null() || activity.is_null() {
-        log::error!("Starling VR: the activity has no JVM/activity pointer");
+        log::error!("VRustCraft: the activity has no JVM/activity pointer");
         crate::android::finish_activity();
         crate::android::clear_activity_state();
         return;
@@ -180,9 +184,7 @@ pub fn android_main(
     drop(app);
     if flat_path {
         if destroyed {
-            log::info!(
-                "Starling VR: flat path finished after activity destroy; ending the process"
-            );
+            log::info!("VRustCraft: flat path finished after activity destroy; ending the process");
             crate::android::finish_process();
             crate::android::end_process();
         }
@@ -196,7 +198,7 @@ pub fn android_main(
         // Returning from android_main lets android-activity finish the destroyed activity; the
         // process may be cached and a later VR activity can start again in it.
         log::info!(
-            "Starling VR: activity destroyed; resources released, returning from android_main"
+            "VRustCraft: activity destroyed; resources released, returning from android_main"
         );
         crate::android::finish_process();
     } else {
@@ -208,7 +210,24 @@ pub fn android_main(
 
 #[cfg(test)]
 mod tests {
-    use super::requested_vr;
+    use super::{horizon_vr_from_args_text, requested_vr};
+
+    #[test]
+    fn vr_override_reads_the_last_non_comment_line() {
+        let text = "# HORIZON_VR=0\nHORIZON_VR=1\nHORIZON_OTHER=yes\nHORIZON_VR = flat \n";
+        assert_eq!(horizon_vr_from_args_text(text).as_deref(), Some("flat"));
+        assert_eq!(
+            horizon_vr_from_args_text("HORIZON_VR=vr\n"),
+            Some("vr".into())
+        );
+        assert_eq!(horizon_vr_from_args_text("# HORIZON_VR=1\n\n"), None);
+        assert_eq!(horizon_vr_from_args_text("HORIZON_VRX=1\n"), None);
+        // The value is trimmed here and normalised by requested_vr.
+        assert_eq!(
+            horizon_vr_from_args_text(" HORIZON_VR =  VR \n"),
+            Some("VR".into())
+        );
+    }
 
     #[test]
     fn runtime_override_wins_and_invalid_values_fall_through() {

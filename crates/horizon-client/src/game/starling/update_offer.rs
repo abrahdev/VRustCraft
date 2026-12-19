@@ -170,6 +170,9 @@ fn density(w: f32, h: f32) -> f32 {
 impl Game<'_> {
     /// Once at start (the check, in the background), then the download while it runs.
     pub(super) fn poll_update_offer(&mut self) {
+        if self.windowless_vr_active() {
+            return;
+        }
         let offer = &mut self.update_offer;
         if !offer.started {
             offer.started = true;
@@ -229,6 +232,9 @@ impl Game<'_> {
 
     /// Over the title only, and not over the offer of the Starling folder.
     fn update_offer_shown(&self) -> Option<Stage> {
+        if self.windowless_vr_active() {
+            return None;
+        }
         if self.title.is_none() || self.files_offer_shown().is_some() {
             return None;
         }

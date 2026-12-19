@@ -4,10 +4,20 @@
 //! The OpenXR action adapter (`vr/actions.rs`, Android) produces a [`VrInputFrame`]; this
 //! type applies the `InputConfig` mapping and analog hysteresis once per frame.
 
-use glam::{Quat, Vec3};
-use horizon_xr::input::{Edges, InputConfig, VrHand, VrInputFrame, apply_radial_deadzone};
+use glam::{Quat, Vec2, Vec3};
+use horizon_vr_ui::{
+    LaserInput, PointerButton, PointerEvent, PointerModifiers, Pose as UiPose, StarlingScreen,
+};
+use horizon_xr::input::{
+    Edges, InputConfig, VrButton, VrHand, VrInputFrame, apply_radial_deadzone,
+};
 use horizon_xr::math::Pose as XrPose;
 use horizon_xr::{GameAction, VrConfig};
+use winit::dpi::PhysicalPosition;
+use winit::event::{
+    DeviceId, ElementState, Modifiers, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
+};
+use winit::keyboard::ModifiersState;
 
 /// One controller pose (aim or grip) with an explicit tracking-validity flag.
 ///
@@ -146,6 +156,143 @@ impl HandPoses {
     pub fn grip(&self, hand: VrHand) -> HandPose {
         self.grip[hand.index()]
     }
+}
+
+/// An invalid [`UiPose`] (non-finite position) for a frame without a tracked aim hand.
+/// `LaserPointer::update` treats it as a lost ray: hover clears and captured buttons release.
+pub fn invalid_ui_pose() -> UiPose {
+    UiPose {
+        position: Vec3::splat(f32::NAN),
+        orientation: Quat::IDENTITY,
+    }
+}
+
+/// The active UI laser hand's aim pose: prefers the right hand when tracked, falls back to
+/// the left, and returns `None` when neither aim pose is valid.
+pub fn active_aim_pose(poses: &HandPoses) -> Option<(VrHand, UiPose)> {
+    for hand in [VrHand::Right, VrHand::Left] {
+        let aim = poses.aim(hand);
+        if aim.valid {
+            let pose = UiPose::new(aim.position, aim.orientation);
+            return Some((hand, pose));
+        }
+    }
+    None
+}
+
+/// Build the [`LaserInput`] for one frame's VR UI laser from the active hand's aim pose and
+/// the hand's trigger/grip/stick controls (right stick scroll passed sparingly as fractional
+/// wheel detents; the laser accumulates them).
+pub fn ui_laser_input(
+    frame: &VrInputFrame,
+    poses: &HandPoses,
+    modifiers: PointerModifiers,
+) -> LaserInput {
+    let active = active_aim_pose(poses);
+    let hand = active.map_or(VrHand::Right, |(hand, _)| hand);
+    let aim = active.map_or_else(invalid_ui_pose, |(_, pose)| pose);
+    let analog = |value: f32, pressed: bool| if pressed { value.max(1.0) } else { value };
+    let trigger = analog(
+        frame.trigger(hand),
+        frame.is_pressed(hand, VrButton::Trigger),
+    );
+    let secondary = analog(frame.grip(hand), frame.is_pressed(hand, VrButton::Grip));
+    let middle = if frame.is_pressed(hand, VrButton::StickClick) {
+        1.0
+    } else {
+        0.0
+    };
+    let stick_y = if frame.right_stick[1].is_finite() {
+        frame.right_stick[1]
+    } else {
+        0.0
+    };
+    let scroll = if stick_y.abs() > 0.5 {
+        stick_y.signum() * 0.1
+    } else {
+        0.0
+    };
+    LaserInput {
+        aim,
+        trigger,
+        secondary,
+        middle,
+        modifiers,
+        scroll,
+    }
+}
+
+/// Convert one laser [`PointerEvent`] (Starling GUI coordinates) into the equivalent
+/// synthetic window event for `Game::handle_window_event(..., InputOrigin::Agent)`.
+///
+/// `Move` uses [`StarlingScreen::gui_to_window`] so the game's `interface_point` recovers the
+/// same GUI cursor position. Non-finite or zero-effect events return `None`.
+pub fn pointer_event_to_window_event(
+    event: PointerEvent,
+    screen: &StarlingScreen,
+) -> Option<WindowEvent> {
+    let device_id = DeviceId::dummy();
+    match event {
+        PointerEvent::Move { x, y } => {
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            let position = screen.gui_to_window(Vec2::new(x, y));
+            if !position.is_finite() {
+                return None;
+            }
+            Some(WindowEvent::CursorMoved {
+                device_id,
+                position: PhysicalPosition::new(f64::from(position.x), f64::from(position.y)),
+            })
+        }
+        PointerEvent::Down { button } => Some(WindowEvent::MouseInput {
+            device_id,
+            state: ElementState::Pressed,
+            button: pointer_mouse_button(button),
+        }),
+        PointerEvent::Up { button } => Some(WindowEvent::MouseInput {
+            device_id,
+            state: ElementState::Released,
+            button: pointer_mouse_button(button),
+        }),
+        PointerEvent::Scroll { delta } => {
+            if !delta.is_finite() || delta == 0.0 {
+                return None;
+            }
+            Some(WindowEvent::MouseWheel {
+                device_id,
+                delta: MouseScrollDelta::LineDelta(0.0, delta),
+                phase: TouchPhase::Moved,
+            })
+        }
+        PointerEvent::ModifiersChanged(modifiers) => {
+            let mut state = ModifiersState::empty();
+            state.set(ModifiersState::SHIFT, modifiers.shift);
+            state.set(ModifiersState::CONTROL, modifiers.ctrl);
+            state.set(ModifiersState::ALT, modifiers.alt);
+            Some(WindowEvent::ModifiersChanged(Modifiers::from(state)))
+        }
+    }
+}
+
+fn pointer_mouse_button(button: PointerButton) -> MouseButton {
+    match button {
+        PointerButton::Primary => MouseButton::Left,
+        PointerButton::Secondary => MouseButton::Right,
+        PointerButton::Middle => MouseButton::Middle,
+    }
+}
+
+/// Convert a sequence of laser pointer events into synthetic window events in order.
+pub fn pointer_events_to_window_events(
+    events: impl IntoIterator<Item = PointerEvent>,
+    screen: &StarlingScreen,
+) -> Vec<WindowEvent> {
+    events
+        .into_iter()
+        .filter_map(|event| pointer_event_to_window_event(event, screen))
+        .collect()
 }
 
 /// Per-frame input state mapped through `InputConfig`.
@@ -894,5 +1041,250 @@ mod tests {
         assert_eq!(retained.take(), fresh);
         retained.begin_sample();
         assert_eq!(retained.take(), fresh);
+    }
+
+    #[test]
+    fn ui_laser_input_uses_active_hand_and_controls() {
+        let left_aim = HandPose::new(Vec3::new(-0.2, 1.0, -0.5), Quat::IDENTITY);
+        let right_aim = HandPose::new(Vec3::new(0.2, 1.0, -0.5), Quat::IDENTITY);
+        let poses = HandPoses {
+            aim: [left_aim, right_aim],
+            grip: [HandPose::INVALID, HandPose::INVALID],
+        };
+        let mut frame = VrInputFrame {
+            right_trigger: 0.75,
+            right_grip: 0.5,
+            right_stick: [0.0, 1.0],
+            ..Default::default()
+        }
+        .with_pressed(VrHand::Right, VrButton::StickClick);
+        let input = ui_laser_input(&frame, &poses, PointerModifiers::CTRL);
+        assert_eq!(input.aim.position, right_aim.position);
+        assert!((input.trigger - 0.75).abs() < 1e-6);
+        assert!((input.secondary - 0.5).abs() < 1e-6);
+        assert_eq!(input.middle, 1.0);
+        assert!(input.scroll > 0.0 && input.scroll <= 0.1);
+        assert_eq!(input.modifiers, PointerModifiers::CTRL);
+
+        // A digital button press counts as full analog even with zero analog value.
+        frame.set_pressed(VrHand::Right, VrButton::Trigger, true);
+        let input = ui_laser_input(&frame, &poses, PointerModifiers::NONE);
+        assert_eq!(input.trigger, 1.0);
+
+        // Right aim lost falls back to left; both lost give an invalid (non-finite) ray.
+        let left_only = HandPoses {
+            aim: [left_aim, HandPose::INVALID],
+            grip: [HandPose::INVALID, HandPose::INVALID],
+        };
+        frame.right_trigger = 0.9;
+        frame.left_trigger = 0.2;
+        let input = ui_laser_input(&frame, &left_only, PointerModifiers::NONE);
+        assert_eq!(input.aim.position, left_aim.position);
+        assert!((input.trigger - 0.2).abs() < 1e-6);
+        let none = HandPoses::EMPTY;
+        let input = ui_laser_input(&VrInputFrame::default(), &none, PointerModifiers::NONE);
+        assert!(!input.aim.position.is_finite());
+        assert!(active_aim_pose(&none).is_none());
+    }
+
+    #[test]
+    fn pointer_events_convert_to_window_events_with_screen_mapping() {
+        let screen = StarlingScreen::from_gui_size([400.0, 300.0], 2.0, [10.0, 5.0]);
+        let move_event =
+            pointer_event_to_window_event(PointerEvent::Move { x: 50.0, y: 40.0 }, &screen)
+                .expect("move event");
+        match move_event {
+            WindowEvent::CursorMoved { position, .. } => {
+                assert!((position.x - 120.0).abs() < 1e-6);
+                assert!((position.y - 90.0).abs() < 1e-6);
+                assert!(
+                    (screen.window_to_gui(Vec2::new(position.x as f32, position.y as f32))
+                        - Vec2::new(50.0, 40.0))
+                    .length()
+                        < 1e-4
+                );
+            }
+            other => panic!("expected CursorMoved, got {other:?}"),
+        }
+        assert!(matches!(
+            pointer_event_to_window_event(
+                PointerEvent::Down {
+                    button: PointerButton::Primary
+                },
+                &screen
+            ),
+            Some(WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            })
+        ));
+        assert!(matches!(
+            pointer_event_to_window_event(
+                PointerEvent::Up {
+                    button: PointerButton::Secondary
+                },
+                &screen
+            ),
+            Some(WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Right,
+                ..
+            })
+        ));
+        assert!(matches!(
+            pointer_event_to_window_event(
+                PointerEvent::Down {
+                    button: PointerButton::Middle
+                },
+                &screen
+            ),
+            Some(WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Middle,
+                ..
+            })
+        ));
+        match pointer_event_to_window_event(PointerEvent::Scroll { delta: 2.5 }, &screen) {
+            Some(WindowEvent::MouseWheel {
+                delta: MouseScrollDelta::LineDelta(x, y),
+                phase: TouchPhase::Moved,
+                ..
+            }) => {
+                assert_eq!(x, 0.0);
+                assert_eq!(y, 2.5);
+            }
+            other => panic!("expected MouseWheel, got {other:?}"),
+        }
+        match pointer_event_to_window_event(
+            PointerEvent::ModifiersChanged(PointerModifiers::new(true, false, true)),
+            &screen,
+        ) {
+            Some(WindowEvent::ModifiersChanged(modifiers)) => {
+                let state = modifiers.state();
+                assert!(state.shift_key());
+                assert!(!state.control_key());
+                assert!(state.alt_key());
+            }
+            other => panic!("expected ModifiersChanged, got {other:?}"),
+        }
+        assert!(
+            pointer_event_to_window_event(
+                PointerEvent::Move {
+                    x: f32::NAN,
+                    y: 0.0
+                },
+                &screen
+            )
+            .is_none()
+        );
+        assert!(
+            pointer_event_to_window_event(PointerEvent::Scroll { delta: 0.0 }, &screen).is_none()
+        );
+        let events = pointer_events_to_window_events(
+            [
+                PointerEvent::Move { x: 50.0, y: 40.0 },
+                PointerEvent::Down {
+                    button: PointerButton::Primary,
+                },
+                PointerEvent::Move {
+                    x: f32::INFINITY,
+                    y: 0.0,
+                },
+            ],
+            &screen,
+        );
+        assert_eq!(events.len(), 2);
+    }
+
+    #[test]
+    fn laser_pointer_hits_the_ui_layer_panel_and_cancel_releases_captured_buttons() {
+        use crate::vr::frame::VrUiLayout;
+        use horizon_vr_ui::{LaserConfig, LaserPointer, Pose as UiPanelPose};
+
+        let layout = VrUiLayout::new([400.0, 300.0], 2.0);
+        let head = UiPanelPose::new(Vec3::new(0.0, 1.6, 0.0), Quat::IDENTITY);
+        let mut panel = layout.panel_for_head(head).unwrap();
+        let screen = layout.starling_screen([10.0, 5.0]);
+        let mut laser = LaserPointer::new(LaserConfig {
+            cursor_smoothing: 1.0,
+            ..LaserConfig::default()
+        })
+        .unwrap();
+        // Aim from the head origin along -Z at the head-locked panel 1.5 m ahead.
+        let poses = HandPoses {
+            aim: [
+                HandPose::INVALID,
+                HandPose::new(Vec3::new(0.0, 1.6, 0.0), Quat::IDENTITY),
+            ],
+            grip: [HandPose::INVALID; 2],
+        };
+        let frame = VrInputFrame::default();
+        let input = ui_laser_input(&frame, &poses, PointerModifiers::NONE);
+        let events = laser.update(&mut panel, head, &screen, &input);
+        assert_eq!(
+            events,
+            vec![PointerEvent::Move { x: 190.0, y: 145.0 }],
+            "centre of the source GUI with origin (10,5)"
+        );
+        // The converted cursor reaches the game's local GUI cursor coordinates.
+        let cursor = match pointer_event_to_window_event(events[0], &screen).unwrap() {
+            WindowEvent::CursorMoved { position, .. } => {
+                screen.window_to_gui(Vec2::new(position.x as f32, position.y as f32))
+            }
+            other => panic!("expected CursorMoved, got {other:?}"),
+        };
+        assert!((cursor - Vec2::new(190.0, 145.0)).length() < 1e-4);
+
+        // Trigger down presses the captured primary button; cancel releases it; a still-held
+        // trigger cannot press again until it drops.
+        let pressed = VrInputFrame {
+            right_trigger: 1.0,
+            ..Default::default()
+        };
+        let input = ui_laser_input(&pressed, &poses, PointerModifiers::NONE);
+        let events = laser.update(&mut panel, head, &screen, &input);
+        assert_eq!(
+            events,
+            vec![PointerEvent::Down {
+                button: PointerButton::Primary
+            }]
+        );
+        assert!(laser.is_dragging());
+        let cancelled = laser.cancel();
+        assert_eq!(
+            cancelled,
+            vec![PointerEvent::Up {
+                button: PointerButton::Primary
+            }]
+        );
+        assert!(!laser.is_dragging());
+        let input = ui_laser_input(&pressed, &poses, PointerModifiers::NONE);
+        assert_eq!(
+            laser.update(&mut panel, head, &screen, &input),
+            vec![PointerEvent::Move { x: 190.0, y: 145.0 }],
+            "cancel snaps the cursor back and waits for release before pressing again"
+        );
+
+        // Losing the tracked aim releases a drag through the invalid pose path.
+        let released = VrInputFrame::default();
+        let input = ui_laser_input(&released, &poses, PointerModifiers::NONE);
+        assert!(laser.update(&mut panel, head, &screen, &input).is_empty());
+        let input = ui_laser_input(&pressed, &poses, PointerModifiers::NONE);
+        let events = laser.update(&mut panel, head, &screen, &input);
+        assert_eq!(
+            events,
+            vec![PointerEvent::Down {
+                button: PointerButton::Primary
+            }]
+        );
+        let lost = HandPoses::EMPTY;
+        let input = ui_laser_input(&pressed, &lost, PointerModifiers::NONE);
+        assert_eq!(
+            laser.update(&mut panel, head, &screen, &input),
+            vec![PointerEvent::Up {
+                button: PointerButton::Primary
+            }]
+        );
     }
 }

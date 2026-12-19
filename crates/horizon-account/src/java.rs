@@ -49,7 +49,7 @@ pub fn android_runtime(arch: &str) -> Option<&'static Runtime> {
 }
 
 /// Written in the runtime's folder once it is unpacked: the archive's hash.
-const INSTALLED: &str = ".starling-runtime";
+const INSTALLED: &str = ".horizon-runtime";
 
 /// Whether `runtime` is unpacked in `dir`.
 pub fn installed(runtime: &Runtime, dir: &Path) -> bool {
@@ -160,7 +160,7 @@ fn fetch_once(
     if fetched != runtime.size || digest != runtime.sha256 {
         let _ = std::fs::remove_file(&part);
         return Err(Failure::Final(format!(
-            "{NAME} is not the file Starling expects (its hash differs)."
+            "{NAME} is not the file Horizon expects (its hash differs)."
         )));
     }
     std::fs::rename(&part, path).map_err(|e| disk(format!("{}: {e}", path.display())))
@@ -227,7 +227,7 @@ mod tests {
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("starling-java-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("horizon-java-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -286,11 +286,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A real Android runtime archive (STARLING_TEST_JRE), timed.
+    /// A real Android runtime archive (HORIZON_TEST_JRE), timed.
     #[test]
     #[ignore = "needs the downloaded runtime archive"]
     fn the_android_runtime_unpacks() {
-        let archive = PathBuf::from(std::env::var("STARLING_TEST_JRE").unwrap());
+        let archive = PathBuf::from(std::env::var("HORIZON_TEST_JRE").unwrap());
         let dir = temp("real");
         let started = std::time::Instant::now();
         unpack(&archive, &dir.join("jre")).unwrap();

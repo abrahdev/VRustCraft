@@ -11,21 +11,21 @@ fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(20))
         .redirects(0)
-        .user_agent(&format!("starling/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(&format!("horizon/{}", env!("CARGO_PKG_VERSION")))
         .build()
 }
-pub(super) const REFUSED: &str = "starling.account.error.ely_refused";
+pub(super) const REFUSED: &str = "horizon.account.error.ely_refused";
 
 fn exchange(endpoint: &str, body: Value) -> Result<Value, String> {
     let (status, value) = send(agent().post(endpoint), Some(Body::Json(body)), "Ely.by")?;
     match status {
         200 => Ok(value),
         401 if value["errorMessage"] == "Account protected with two factor auth." => {
-            Err("starling.account.error.ely_otp_needed".into())
+            Err("horizon.account.error.ely_otp_needed".into())
         }
         400 | 401 | 403 => Err(REFUSED.into()),
-        429 => Err("starling.account.error.ely_limit".into()),
-        _ => Err("starling.account.error.ely_unavailable".into()),
+        429 => Err("horizon.account.error.ely_limit".into()),
+        _ => Err("horizon.account.error.ely_unavailable".into()),
     }
 }
 
@@ -41,17 +41,17 @@ fn decode(value: &Value, client: &str) -> Result<(Account, Secrets), String> {
         || !(1..=16).contains(&name.len())
         || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
-        return Err("starling.account.error.ely_profile".into());
+        return Err("horizon.account.error.ely_profile".into());
     }
     let token = str_field(value, "accessToken")
         .filter(|t| !t.is_empty())
-        .ok_or("starling.account.error.ely_session")?;
+        .ok_or("horizon.account.error.ely_session")?;
     if value
         .get("clientToken")
         .and_then(Value::as_str)
         .is_some_and(|t| t != client)
     {
-        return Err("starling.account.error.ely_client".into());
+        return Err("horizon.account.error.ely_client".into());
     }
     Ok((
         Account {
@@ -89,13 +89,13 @@ fn authenticate_with(
     otp: &str,
 ) -> Result<(Account, Secrets), String> {
     if username.trim().is_empty() || password.is_empty() {
-        return Err("starling.account.error.ely_credentials".into());
+        return Err("horizon.account.error.ely_credentials".into());
     }
     if !otp.is_empty() && (otp.len() != 6 || !otp.bytes().all(|b| b.is_ascii_digit())) {
-        return Err("starling.account.error.ely_otp_invalid".into());
+        return Err("horizon.account.error.ely_otp_invalid".into());
     }
     let mut random = [0u8; 16];
-    getrandom::fill(&mut random).map_err(|_| "starling.account.error.ely_random")?;
+    getrandom::fill(&mut random).map_err(|_| "horizon.account.error.ely_random")?;
     let client: String = random.iter().map(|b| format!("{b:02x}")).collect();
     let password = if otp.is_empty() {
         password.to_owned()
@@ -130,7 +130,7 @@ fn refresh_with(
     )?;
     let (renewed, secrets) = decode(&value, &secrets.refresh_token)?;
     if renewed.uuid != account.uuid {
-        return Err("starling.account.error.ely_changed".into());
+        return Err("horizon.account.error.ely_changed".into());
     }
     Ok((renewed, secrets))
 }

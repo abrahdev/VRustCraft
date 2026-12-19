@@ -13,14 +13,14 @@ pub fn activate_profile(
 ) -> Result<(), String> {
     let _lock = account_lock();
     if cancelled() {
-        return Err("starling.account.error.cancelled".into());
+        return Err("horizon.account.error.cancelled".into());
     }
     let mut list = Accounts::load(dir);
     let player = list
         .players()
         .into_iter()
         .find(|p| p.key() == key)
-        .ok_or("starling.account.error.missing")?;
+        .ok_or("horizon.account.error.missing")?;
     match player {
         Player::Offline(name) => {
             list.selected = None;
@@ -30,7 +30,7 @@ pub fn activate_profile(
             let secrets: Secrets = store
                 .get(&account.key())?
                 .and_then(|s| serde_json::from_str(&s).ok())
-                .ok_or("starling.account.error.signin_again")?;
+                .ok_or("horizon.account.error.signin_again")?;
             let id = if account.provider == Provider::Microsoft {
                 client_id().ok_or("Microsoft sign-in has no app configured.")?
             } else {
@@ -38,7 +38,7 @@ pub fn activate_profile(
             };
             let (account, secrets) = fresh(ep, &id, &account, secrets)?;
             if cancelled() {
-                return Err("starling.account.error.cancelled".into());
+                return Err("horizon.account.error.cancelled".into());
             }
             list.add(store, account, &secrets)?;
         }
@@ -93,11 +93,11 @@ pub fn add_offline(dir: &Path, name: &str) -> Result<(), String> {
 pub fn add_offline_if(dir: &Path, name: &str, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
     let name = name.trim();
     if !valid_offline_name(name) {
-        return Err("starling.account.error.name_error".into());
+        return Err("horizon.account.error.name_error".into());
     }
     let _lock = account_lock();
     if cancelled() {
-        return Err("starling.account.error.cancelled".into());
+        return Err("horizon.account.error.cancelled".into());
     }
     let mut list = Accounts::load(dir);
     if !list.offline.iter().any(|n| n == name) {
@@ -117,14 +117,14 @@ pub fn select_profile_if(
 ) -> Result<(), String> {
     let _lock = account_lock();
     if cancelled() {
-        return Err("starling.account.error.cancelled".into());
+        return Err("horizon.account.error.cancelled".into());
     }
     let mut list = Accounts::load(dir);
     let player = list
         .players()
         .into_iter()
         .find(|p| p.key() == key)
-        .ok_or("starling.account.error.missing")?;
+        .ok_or("horizon.account.error.missing")?;
     match player {
         Player::Account(a) => {
             list.selected = Some(a.key());
@@ -149,7 +149,7 @@ pub fn remove_profile_if(
     let _lock = account_lock();
     let mut list = Accounts::load(dir);
     if cancelled() {
-        return Err("starling.account.error.cancelled".into());
+        return Err("horizon.account.error.cancelled".into());
     }
     if let Some(name) = key.strip_prefix("offline:") {
         list.offline.retain(|n| n != name);
@@ -172,7 +172,7 @@ pub fn keep_ely(
     let (account, secrets) = ely::authenticate(username, password, otp)?;
     let _lock = account_lock();
     if cancelled() {
-        return Err("starling.account.error.sign_in_cancelled".into());
+        return Err("horizon.account.error.sign_in_cancelled".into());
     }
     let mut list = Accounts::load(dir);
     list.add(store, account.clone(), &secrets)?;
@@ -188,7 +188,7 @@ mod tests {
         fn new() -> Self {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
-                "starling-profiles-{}-{}",
+                "horizon-profiles-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));

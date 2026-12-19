@@ -213,7 +213,7 @@ def build_launchers(ndk, out, abi=ABI):
     clang = ndk_tool(ndk, f"{compiler}{MIN_SDK}-clang")
     source = HERE / "native" / "java_launcher.c"
     libraries = {}
-    for name, flags in (("libstarling_java.so", []), ("libstarling_javac.so", ["-DJAVAC"])):
+    for name, flags in (("libhorizon_java.so", []), ("libhorizon_javac.so", ["-DJAVAC"])):
         target = out / name
         run(
             clang, "-O2", "-fPIE", "-pie", "-Wall", "-Werror", *flags,

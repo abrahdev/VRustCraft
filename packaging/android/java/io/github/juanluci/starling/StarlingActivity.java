@@ -1028,7 +1028,7 @@ public class StarlingActivity extends NativeActivity {
 
     /** The Android Keystore key the account's tokens are sealed with; it never leaves the
      * Keystore. */
-    private static final String SECRET_KEY = "starling-account";
+    private static final String SECRET_KEY = "horizon-account";
 
     private static SecretKey secretKey() throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");

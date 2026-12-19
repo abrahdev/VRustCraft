@@ -5,12 +5,15 @@
 //! driving `Game::idle` (the same `RedrawRequested` tick/render path as flat play, 20 TPS
 //! pacing included) with one camera-relative `Frame` drawn to both eyes per XR frame.
 //!
-//! Input: head pose drives `Game` yaw/pitch (Starling's pitch sign); the left stick presses
+//! Input: head pose drives `Game` yaw/pitch (Horizon's pitch sign); the left stick presses
 //! the movement keys, the right stick turns the rig (snap/smooth from `vr.json`), RT
 //! attacks/mines, LT/right grip uses/places, A jumps, B/stick click sneaks, left grip sprints,
-//! Y opens the inventory, X drops and Menu/Back toggles the pause screen. UI is still the
-//! in-frame HUD/screens drawn per eye; the spatial quad-layer UI/laser (T3), full roomscale /
-//! hands interaction (T4) and setup/login are pending.
+//! Y opens the inventory, X drops and Menu/Back toggles the pause screen. The per-eye draws
+//! keep Horizon's world view; the current HUD/screens are also rendered into the head-locked
+//! OpenXR quad UI layer (`run_frame_multi_ui`) and a controller aim ray drives the
+//! `horizon-vr-ui` laser pointer, whose pointer events are replayed as synthetic mouse events
+//! through the existing window-event route. The virtual keyboard and radial menu remain
+//! pending; full roomscale/hand world interaction (T4) and setup/login are pending too.
 //!
 //! Lifecycle: `Destroy`/`FrameOutcome::Exit`/errors leave the loop, save and shut the game
 //! down, drop the `Renderer`/`Game` before `VrPlatformState` (actions + swapchain/session before
@@ -19,20 +22,25 @@
 
 use super::*;
 use crate::vr::camera::{NEAR_PLANE, VrRig, conservative_fov_degrees};
+use crate::vr::frame::{VR_UI_HEIGHT, VR_UI_WIDTH, VrUiLayout};
 use crate::vr::input::{
-    KEY_BACK, KEY_FORWARD, KEY_JUMP, KEY_LEFT, KEY_RIGHT, KEY_SNEAK, KEY_SPRINT, MOUSE_ATTACK,
-    MOUSE_USE, RetainedInput, TAP_BACK, TAP_CONFIRM, TAP_DROP, TAP_INVENTORY, TAP_NAV_DOWN,
-    TAP_NAV_LEFT, TAP_NAV_RIGHT, TAP_NAV_UP, TAP_PAUSE, VrControlOutput, VrControlState,
-    VrInputState, suppressed_frame,
+    HandPoses, KEY_BACK, KEY_FORWARD, KEY_JUMP, KEY_LEFT, KEY_RIGHT, KEY_SNEAK, KEY_SPRINT,
+    MOUSE_ATTACK, MOUSE_USE, RetainedInput, TAP_BACK, TAP_CONFIRM, TAP_DROP, TAP_INVENTORY,
+    TAP_NAV_DOWN, TAP_NAV_LEFT, TAP_NAV_RIGHT, TAP_NAV_UP, TAP_PAUSE, VrControlOutput,
+    VrControlState, VrInputState, pointer_events_to_window_events, suppressed_frame,
+    ui_laser_input,
 };
 use crate::vr::runtime::{VrPlatformState, is_swapchain_state};
 use horizon_client::datapack::DataPack;
 use horizon_client::hud::GuiScale;
 use horizon_client::input_mode::InputMode;
+use horizon_vr_ui::{
+    LaserPointer, PointerEvent, PointerModifiers, Pose as UiPose, StarlingScreen, UiPanel,
+};
 use horizon_xr::VrConfig;
 use horizon_xr::input::VrInputFrame;
 use horizon_xr::math::Pose as XrPose;
-use horizon_xr_gpu::{EyeFrame, EyeTarget, FrameOutcome};
+use horizon_xr_gpu::{EyeFrame, EyeTarget, FrameOutcome, UiTarget};
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
@@ -63,8 +71,6 @@ fn action_key(action: Mapping) -> KeyCode {
         .key()
         .unwrap_or_else(|| panic!("{} has no keyboard default", action.name()))
 }
-
-
 
 /// The loop's side of [`EventLoopCtl`] for the VR runtime (like `HeadlessLoop`).
 struct VrLoop {
@@ -147,6 +153,54 @@ struct VrFrameBuffers {
     targets: Vec<OwnedEyeTarget>,
 }
 
+/// Owned copy of the frame's HUD/screen batch fitted for the flat VR UI quad.
+struct UiFrameSnapshot {
+    hud: HudBatch,
+    ticks: u64,
+    layout: VrUiLayout,
+}
+
+fn clone_hud_batch(batch: &HudBatch) -> HudBatch {
+    HudBatch {
+        pictures: batch.pictures.clone(),
+        vertices: batch.vertices.clone(),
+        scale: batch.scale,
+        width: batch.width,
+        height: batch.height,
+        patches: batch.patches.clone(),
+        blends: batch.blends.clone(),
+        end_portal: batch.end_portal,
+        glint_alpha: batch.glint_alpha,
+        glint_colour: batch.glint_colour,
+        game_time: batch.game_time,
+        blur_at: batch.blur_at,
+        inline_profiles: batch.inline_profiles.clone(),
+    }
+}
+
+/// Clone the current frame's HUD/screen batch, fit it for the fixed UI quad texture and
+/// stash it for `draw_ui` (which runs after `draw_views` in the same OpenXR frame).
+fn capture_ui_snapshot(frame: &Frame<'_>) {
+    let mut hud = clone_hud_batch(frame.hud);
+    let layout = VrUiLayout::new([hud.width, hud.height], hud.scale);
+    layout.fit_hud_batch(&mut hud);
+    VR_UI_SNAPSHOT.with(|slot| {
+        *slot.borrow_mut() = Some(UiFrameSnapshot {
+            hud,
+            ticks: frame.ticks,
+            layout,
+        });
+    });
+}
+
+fn clear_ui_snapshot() {
+    VR_UI_SNAPSHOT.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = None;
+        }
+    });
+}
+
 thread_local! {
     static VR_FRAME: RefCell<Option<VrFrameSlot>> = const { RefCell::new(None) };
     static VR_FRAME_BUFFERS: RefCell<VrFrameBuffers> = const {
@@ -155,6 +209,7 @@ thread_local! {
             targets: Vec::new(),
         })
     };
+    static VR_UI_SNAPSHOT: RefCell<Option<UiFrameSnapshot>> = const { RefCell::new(None) };
 }
 
 /// RAII guard for one XR frame: dropping it (normal return, error or panic) takes the
@@ -239,6 +294,7 @@ fn begin_vr_frame(
     rig: VrRig,
     head_stage: XrPose,
 ) -> VrFrameGuard {
+    clear_ui_snapshot();
     let culling_fov_degrees = culling_fov_from_eyes(eyes, targets);
     let (mut eye_buffer, mut target_buffer) = VR_FRAME_BUFFERS.with(|pool| {
         let mut pool = pool.borrow_mut();
@@ -322,8 +378,107 @@ pub(super) fn consume_vr_frame(renderer: &mut Renderer, frame: &Frame<'_>) -> Op
         // Only a fully drawn frame is presentable; a partial/refused draw leaves the frame
         // unconsumed so the XR driver aborts the swapchain image instead of showing it.
         slot.consumed = matches!(result, Ok(true));
+        if slot.consumed {
+            capture_ui_snapshot(frame);
+        }
         Some(result)
     })
+}
+
+/// Controller laser pointer and spatial hit-test panel for the head-locked UI quad.
+///
+/// The laser ray is the active hand's aim pose; `LaserPointer` turns it into Horizon GUI
+/// pointer events which are replayed as synthetic `CursorMoved`/`MouseInput`/`MouseWheel`/
+/// `ModifiersChanged` window events through `Game::handle_window_event` with
+/// `InputOrigin::Agent`. On focus loss, pause or gameplay (where the menu pointer is hidden)
+/// `cancel` releases captured buttons and clears modifiers through the same route.
+struct VrUiInput {
+    laser: LaserPointer,
+    panel: UiPanel,
+    screen: StarlingScreen,
+    layout: VrUiLayout,
+}
+
+impl VrUiInput {
+    fn new(game: &Game<'_>, eye_size: [u32; 2]) -> Self {
+        let batch = HudBatch::new(eye_size, game.settings.gui_scale_inputs());
+        let layout = VrUiLayout::new([batch.width, batch.height], batch.scale);
+        let screen = layout.starling_screen(game.interface_origin());
+        let panel = layout.panel_for_head(UiPose::IDENTITY).unwrap_or_else(|_| {
+            UiPanel::world(
+                1.0,
+                0.5625,
+                VR_UI_WIDTH,
+                VR_UI_HEIGHT,
+                UiPose::from_translation(glam::Vec3::new(0.0, 0.0, -1.5)),
+            )
+            .expect("fallback UI panel")
+        });
+        Self {
+            laser: LaserPointer::default(),
+            panel,
+            screen,
+            layout,
+        }
+    }
+
+    /// Update the pointer mapping after a frame has been captured for the UI quad.
+    fn sync_layout(&mut self, layout: VrUiLayout, origin: [f32; 2]) {
+        self.layout = layout;
+        self.screen = layout.starling_screen(origin);
+    }
+
+    fn dispatch(
+        &self,
+        game: &mut Game<'_>,
+        event_loop: &dyn EventLoopCtl,
+        events: Vec<PointerEvent>,
+    ) {
+        for event in pointer_events_to_window_events(events, &self.screen) {
+            game.handle_window_event(
+                event_loop,
+                winit::window::WindowId::dummy(),
+                event,
+                input_trace::InputOrigin::Agent,
+            );
+        }
+    }
+
+    /// Release captured pointer buttons and modifiers (focus loss, pause, skipped frames).
+    fn cancel_and_dispatch(&mut self, game: &mut Game<'_>, event_loop: &dyn EventLoopCtl) {
+        let events = self.laser.cancel();
+        if !events.is_empty() {
+            self.dispatch(game, event_loop, events);
+        }
+    }
+
+    /// Advance the laser pointer for one focused frame and replay its pointer events. While
+    /// in gameplay (`vr_playing`) the UI quad is display-only: a lingering press is cancelled
+    /// instead of clicking through to world attack/use.
+    fn update_pointer(
+        &mut self,
+        game: &mut Game<'_>,
+        event_loop: &dyn EventLoopCtl,
+        head: XrPose,
+        poses: &HandPoses,
+        frame: &VrInputFrame,
+    ) -> bool {
+        if game.vr_playing() {
+            self.cancel_and_dispatch(game, event_loop);
+            return false;
+        }
+        let head_ui = UiPose::new(head.position, head.orientation);
+        self.layout.update_panel(&mut self.panel, head_ui);
+        let input = ui_laser_input(frame, poses, PointerModifiers::NONE);
+        let events = self
+            .laser
+            .update(&mut self.panel, head_ui, &self.screen, &input);
+        let engaged = self.laser.hover().is_some() || self.laser.is_dragging();
+        if !events.is_empty() {
+            self.dispatch(game, event_loop, events);
+        }
+        engaged
+    }
 }
 
 fn clear_hud_batch(batch: &mut HudBatch) {
@@ -398,7 +553,7 @@ fn boot_frame(
                     display.push(status.to_owned());
                 }
                 if let Some(failure) = failure {
-                    display.push("Starling VR could not start:".to_owned());
+                    display.push("VRustCraft could not start:".to_owned());
                     for line in failure.lines() {
                         display.push(line.to_owned());
                     }
@@ -634,7 +789,7 @@ fn run_vr_inner(
         match std::thread::Builder::new()
             .name("vr-sound-registry".into())
             .spawn(move || {
-                // Starling: a phone's setup before 0.1.6 left the sounds out.
+                // Older builds left the sounds out.
                 horizon_client::preparer::complete_sounds(&root);
                 horizon_client::sound_events::SoundRegistry::load(
                     &horizon_assets::resource_source::ResourceSource::directory(root),
@@ -1038,6 +1193,13 @@ fn run_game_loop(
     let mut rig = VrRig::from_config(&config);
     let mut input_state = VrInputState::new();
     let mut game_input = VrGameInput::new();
+    let eye_size = game
+        .renderer
+        .as_ref()
+        .and_then(|renderer| renderer.eye_size())
+        .unwrap_or([VR_UI_WIDTH, VR_UI_HEIGHT]);
+    let mut ui_input = VrUiInput::new(game, eye_size);
+    let hand_poses = std::rc::Rc::new(Cell::new(HandPoses::EMPTY));
     // The hook records a freshly sampled frame in `retained`; the draw takes it or falls back
     // to the last valid frame when input sync failed. Every reset/release clears it too, so a
     // failed first sample after resume/focus recovery cannot replay stale buttons into the
@@ -1071,6 +1233,7 @@ fn run_game_loop(
                 &mut input_state,
                 &mut rig,
                 &mut game_input,
+                &mut ui_input,
                 game,
                 &ctl,
                 &retained_input,
@@ -1084,6 +1247,7 @@ fn run_game_loop(
                 &mut input_state,
                 &mut rig,
                 &mut game_input,
+                &mut ui_input,
                 game,
                 &ctl,
                 &retained_input,
@@ -1119,12 +1283,20 @@ fn run_game_loop(
                 frame_driver,
                 ..
             } = platform;
+            let game_cell = RefCell::new(&mut *game);
             let hook = |session: &openxr::Session<openxr::Vulkan>,
                         _predicted: openxr::Time|
              -> std::result::Result<(), horizon_xr_gpu::XrGpuError> {
                 let sampled = match actions.as_mut() {
-                    Some(actions) => actions.sync_and_read(session),
-                    None => Ok(VrInputFrame::default()),
+                    Some(actions) => {
+                        let result = actions.sync_and_read(session);
+                        hand_poses.set(actions.hand_poses());
+                        result
+                    }
+                    None => {
+                        hand_poses.set(HandPoses::EMPTY);
+                        Ok(VrInputFrame::default())
+                    }
                 };
                 let mut retained = retained_input.borrow_mut();
                 retained.begin_sample();
@@ -1139,6 +1311,8 @@ fn run_game_loop(
             let draw = |eyes: &[EyeFrame],
                         targets: &[EyeTarget<'_>]|
              -> std::result::Result<(), String> {
+                let mut game_guard = game_cell.borrow_mut();
+                let game = &mut **game_guard;
                 let first = eyes.first().ok_or("no XR views")?;
                 let focused = first.focused;
                 let now = Instant::now();
@@ -1153,6 +1327,7 @@ fn run_game_loop(
                             &mut input_state,
                             &mut rig,
                             &mut game_input,
+                            &mut ui_input,
                             game,
                             &ctl,
                             &retained_input,
@@ -1173,11 +1348,15 @@ fn run_game_loop(
                     rig.apply_input(&frame_input, &config, dt);
                     rig.update_head(head);
                     input_state.update(&config.input, frame_input);
-                    game.set_vr_look(
-                        rig.starling_yaw_degrees(),
-                        rig.starling_pitch_degrees(),
+                    game.set_vr_look(rig.starling_yaw_degrees(), rig.starling_pitch_degrees());
+                    let ui_pointer_engaged = ui_input.update_pointer(
+                        game,
+                        &ctl,
+                        head,
+                        &hand_poses.get(),
+                        input_state.frame(),
                     );
-                    game_input.apply(game, &ctl, &input_state, &config);
+                    game_input.apply(game, &ctl, &input_state, &config, ui_pointer_engaged);
                 } else {
                     // VISIBLE (session unfocused): freeze the game. Reset/suppress held input
                     // once on the transition, discard samples while unfocused, and render the
@@ -1187,6 +1366,7 @@ fn run_game_loop(
                             &mut input_state,
                             &mut rig,
                             &mut game_input,
+                            &mut ui_input,
                             game,
                             &ctl,
                             &retained_input,
@@ -1198,12 +1378,14 @@ fn run_game_loop(
                     retained_input.borrow_mut().reset();
                     input_state.reset();
                     rig.reset_turn_latch();
+                    ui_input.cancel_and_dispatch(game, &ctl);
                 }
                 let frame_guard = begin_vr_frame(eyes, targets, rig, head);
                 if focused {
                     game.idle(&ctl);
                 } else {
-                    game.vr_render_frozen(&ctl).map_err(|error| error.to_string())?;
+                    game.vr_render_frozen(&ctl)
+                        .map_err(|error| error.to_string())?;
                 }
                 let finished = finish_vr_frame(frame_guard);
                 let Some((updated_rig, consumed)) = finished else {
@@ -1217,6 +1399,11 @@ fn run_game_loop(
                     // The idle step returned before rendering (a save/exit transition): abort the
                     // waited image with empty layers instead of presenting an unrendered frame.
                     return Err(UNCONSUMED_FRAME_ERROR.to_string());
+                }
+                if let Some(layout) = VR_UI_SNAPSHOT
+                    .with(|slot| slot.borrow().as_ref().map(|snapshot| snapshot.layout))
+                {
+                    ui_input.sync_layout(layout, game.interface_origin());
                 }
                 frames += 1;
                 fps_frames += 1;
@@ -1235,7 +1422,30 @@ fn run_game_loop(
                 }
                 Ok(())
             };
-            frame_driver.run_frame_multi(hook, draw)
+            let draw_ui =
+                |_eyes: &[EyeFrame], ui: &UiTarget<'_>| -> std::result::Result<(), String> {
+                    let snapshot = VR_UI_SNAPSHOT.with(|slot| slot.borrow_mut().take());
+                    let Some(snapshot) = snapshot else {
+                        return Err("VR UI frame was not captured".into());
+                    };
+                    if ui.size != (VR_UI_WIDTH, VR_UI_HEIGHT) {
+                        return Err(format!(
+                            "VR UI target is {}x{}, expected {VR_UI_WIDTH}x{VR_UI_HEIGHT}",
+                            ui.size.0, ui.size.1
+                        ));
+                    }
+                    let mut game_guard = game_cell.borrow_mut();
+                    let game = &mut **game_guard;
+                    let renderer = game
+                        .renderer
+                        .as_mut()
+                        .ok_or_else(|| "VR UI renderer is not ready".to_string())?;
+                    let [width, height] = [ui.size.0, ui.size.1];
+                    renderer
+                        .render_hud_to_view(&snapshot.hud, ui.view, [width, height], snapshot.ticks)
+                        .map_err(|error| format!("VR UI render: {error}"))
+                };
+            frame_driver.run_frame_multi_ui(hook, draw, draw_ui)
         };
         match result {
             Ok(FrameOutcome::Rendered) => {}
@@ -1252,6 +1462,7 @@ fn run_game_loop(
                         &mut input_state,
                         &mut rig,
                         &mut game_input,
+                        &mut ui_input,
                         game,
                         &ctl,
                         &retained_input,
@@ -1268,6 +1479,7 @@ fn run_game_loop(
                     &mut input_state,
                     &mut rig,
                     &mut game_input,
+                    &mut ui_input,
                     game,
                     &ctl,
                     &retained_input,
@@ -1280,6 +1492,7 @@ fn run_game_loop(
                     &mut input_state,
                     &mut rig,
                     &mut game_input,
+                    &mut ui_input,
                     game,
                     &ctl,
                     &retained_input,
@@ -1296,6 +1509,8 @@ fn run_game_loop(
             }
         }
     }
+    ui_input.cancel_and_dispatch(game, &ctl);
+    clear_ui_snapshot();
     game_input.release_all(game, &ctl);
     retained_input.borrow_mut().reset();
     clear_vr_frame();
@@ -1345,11 +1560,21 @@ fn reset_vr_input(
     input_state: &mut VrInputState,
     rig: &mut VrRig,
     game_input: &mut VrGameInput,
+    ui_input: &mut VrUiInput,
     game: &mut Game<'_>,
     event_loop: &dyn EventLoopCtl,
     retained_input: &RefCell<RetainedInput>,
 ) {
-    reset_vr_input_with(input_state, rig, game_input, game, event_loop, retained_input, true);
+    reset_vr_input_with(
+        input_state,
+        rig,
+        game_input,
+        ui_input,
+        game,
+        event_loop,
+        retained_input,
+        true,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1357,6 +1582,7 @@ fn reset_vr_input_with(
     input_state: &mut VrInputState,
     rig: &mut VrRig,
     game_input: &mut VrGameInput,
+    ui_input: &mut VrUiInput,
     game: &mut Game<'_>,
     event_loop: &dyn EventLoopCtl,
     retained_input: &RefCell<RetainedInput>,
@@ -1364,6 +1590,7 @@ fn reset_vr_input_with(
 ) {
     input_state.reset();
     rig.reset_turn_latch();
+    ui_input.cancel_and_dispatch(game, event_loop);
     game_input.release_all(game, event_loop);
     game_input.suppress_until_neutral();
     if clear_retained {
@@ -1477,6 +1704,7 @@ impl VrGameInput {
         event_loop: &dyn EventLoopCtl,
         input: &VrInputState,
         config: &VrConfig,
+        ui_pointer_engaged: bool,
     ) {
         if suppressed_frame(&mut self.suppress, input.held() != 0) {
             // Stay released and consume no edges while any control is still non-neutral
@@ -1523,7 +1751,13 @@ impl VrGameInput {
             Self::tap_key(game, event_loop, KeyCode::ArrowRight);
         }
         if out.taps & TAP_CONFIRM != 0 {
-            Self::tap_key(game, event_loop, KeyCode::Enter);
+            let from_a = input.just_pressed(horizon_xr::GameAction::Jump);
+            let from_trigger = input.just_pressed(horizon_xr::GameAction::Attack);
+            // While the laser hovers the UI panel, the trigger clicks the panel instead of
+            // firing the keyboard confirm tap (A still confirms).
+            if !(ui_pointer_engaged && from_trigger && !from_a) {
+                Self::tap_key(game, event_loop, KeyCode::Enter);
+            }
         }
         if out.taps & TAP_PAUSE != 0 || out.taps & TAP_BACK != 0 {
             Self::tap_key(game, event_loop, KeyCode::Escape);
@@ -2036,7 +2270,7 @@ impl Game<'_> {
         Ok(())
     }
 
-    /// Align the game camera/player look with the XR head orientation. Starling's pitch is
+    /// Align the game camera/player look with the XR head orientation. Horizon's pitch is
     /// positive looking down; the rig already negates the horizon pitch.
     pub(super) fn set_vr_look(&mut self, yaw: f32, pitch: f32) {
         if !yaw.is_finite() || !pitch.is_finite() {

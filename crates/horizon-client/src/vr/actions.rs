@@ -116,7 +116,7 @@ impl VrActions {
         touch_plus: bool,
     ) -> Result<Self, String> {
         let action_set = instance
-            .create_action_set("starling_vr", "Starling VR gameplay", 0)
+            .create_action_set("vrustcraft_vr", "VRustCraft VR gameplay", 0)
             .map_err(|error| format!("xrCreateActionSet: {error}"))?;
         let left_stick = Self::action::<xr::Vector2f>(&action_set, "left_stick", "Left stick")?;
         let right_stick = Self::action::<xr::Vector2f>(&action_set, "right_stick", "Right stick")?;

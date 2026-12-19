@@ -1,9 +1,11 @@
-//! Microsoft account sign-in inside the game, for Starling (a phone has no launcher): the OAuth
-//! device-code flow, then Xbox Live, XSTS and the Minecraft services, the game ownership check
-//! and the profile. It follows Horizon's launcher (`launcher/src/account.rs`), which signs in
-//! for the desktop game and hands it a session file; here the game keeps the session itself.
+//! Microsoft account sign-in inside the game, for Horizon on a phone or a VR headset (no
+//! launcher): the OAuth device-code flow, then Xbox Live, XSTS and the Minecraft services, the
+//! game ownership check and the profile. It follows Horizon's launcher (`launcher/src/account.rs`),
+//! which signs in for the desktop game and hands it a session file; here the game keeps the
+//! session itself.
 //!
-//! The Azure app is Starling's, approved by Mojang for these scopes only: `XboxLive.signin` and
+//! The Azure app (client ID) is Horizon's own configuration: `HORIZON_MSA_CLIENT_ID` at run time
+//! (or at build time), approved by Mojang for these scopes only: `XboxLive.signin` and
 //! `offline_access`, personal accounts (the `consumers` endpoint). Secrets (the Microsoft refresh
 //! token, the Minecraft access token) go to a [`SecretStore`] the game provides: on Android, one
 //! sealed by the Android Keystore. `accounts.json` keeps only names and UUIDs. Tokens never reach
@@ -31,21 +33,25 @@ fn account_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Starling's Azure app (a public client: its ID is no secret).
-pub const CLIENT_ID: &str = "f2719b6f-5617-4631-b2d7-a21defa191fc";
 /// The only scopes the app was approved for.
 const SCOPE: &str = "XboxLive.signin offline_access";
 const SIGN_IN_AGAIN: &str = "Your Microsoft sign-in expired. Sign in again.";
 /// The Minecraft token is renewed when it has less than this left.
 const RENEW_BEFORE: u64 = 3600;
 
-/// The Azure app: `STARLING_MSA_CLIENT_ID` overrides Starling's own (a test app); empty means
-/// none.
+/// The configured Azure app, if any: the run-time variable wins over the build-time one, and an
+/// empty value means none. Forks and releases bring their own client ID; none is built in.
 pub fn client_id() -> Option<String> {
-    match std::env::var("STARLING_MSA_CLIENT_ID") {
-        Ok(id) => Some(id.trim().to_owned()).filter(|id| !id.is_empty()),
-        Err(_) => Some(CLIENT_ID.to_owned()),
+    let configured = std::env::var("HORIZON_MSA_CLIENT_ID")
+        .ok()
+        .or_else(|| option_env!("HORIZON_MSA_CLIENT_ID").map(str::to_owned))
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty());
+    #[cfg(test)]
+    if configured.is_none() {
+        return Some("horizon-test-client".into());
     }
+    configured
 }
 
 /// Where the requests go: the real services, or a mock in tests.
@@ -73,7 +79,7 @@ impl Endpoints {
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(20))
-        .user_agent(&format!("starling/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(&format!("horizon/{}", env!("CARGO_PKG_VERSION")))
         .build()
 }
 
@@ -255,7 +261,7 @@ fn oauth_error(v: &Value) -> String {
         Some("bad_verification_code") => "The sign-in code was not recognised. Start again.".into(),
         Some("invalid_grant") => SIGN_IN_AGAIN.into(),
         Some("invalid_client" | "unauthorized_client") => {
-            "Microsoft refused Starling's app registration (client ID).".into()
+            "Microsoft refused the app registration (client ID).".into()
         }
         Some(other) => format!("Microsoft sign-in failed ({other})."),
         None => "Microsoft sign-in failed.".into(),
@@ -420,9 +426,9 @@ fn minecraft_login_progress(
             xuid,
         }),
         // An Azure app Mojang has not approved (Minecraft API access) is refused.
-        (403, _) => Err(
-            "The Minecraft services refused Starling: its app is not approved by Mojang.".into(),
-        ),
+        (403, _) => {
+            Err("The Minecraft services refused this app: it is not approved by Mojang yet.".into())
+        }
         (429, _) => Err("Too many sign-ins in a short time. Wait a minute and try again.".into()),
         _ => Err("The Minecraft services refused the sign-in.".into()),
     }
@@ -606,7 +612,7 @@ pub fn fresh(
     secrets: Secrets,
 ) -> Result<(Account, Secrets), String> {
     if account.provider != secrets.provider {
-        return Err("starling.account.error.provider_mismatch".into());
+        return Err("horizon.account.error.provider_mismatch".into());
     }
     if account.provider == Provider::Ely {
         return ely::fresh(account, secrets);
@@ -705,7 +711,7 @@ impl Accounts {
         secrets: &Secrets,
     ) -> Result<(), String> {
         if account.provider != secrets.provider {
-            return Err("starling.account.error.provider_mismatch".into());
+            return Err("horizon.account.error.provider_mismatch".into());
         }
         store.set(
             &account.key(),
@@ -789,12 +795,12 @@ pub enum SignInStage {
 impl SignInStage {
     pub fn key(self) -> &'static str {
         match self {
-            Self::Xbox => "starling.account.progress.xbox",
-            Self::XboxSecurity => "starling.account.progress.xbox_security",
-            Self::Minecraft => "starling.account.progress.minecraft",
-            Self::Ownership => "starling.account.progress.ownership",
-            Self::Profile => "starling.account.progress.profile",
-            Self::Saving => "starling.account.progress.saving",
+            Self::Xbox => "horizon.account.progress.xbox",
+            Self::XboxSecurity => "horizon.account.progress.xbox_security",
+            Self::Minecraft => "horizon.account.progress.minecraft",
+            Self::Ownership => "horizon.account.progress.ownership",
+            Self::Profile => "horizon.account.progress.profile",
+            Self::Saving => "horizon.account.progress.saving",
         }
     }
 }
@@ -855,7 +861,7 @@ impl SignIn {
                 set(SignInState::Progress(SignInStage::Saving));
                 let _lock = account_lock();
                 if cancelled() {
-                    return Err("starling.account.error.sign_in_cancelled".into());
+                    return Err("horizon.account.error.sign_in_cancelled".into());
                 }
                 let mut accounts = Accounts::load(&dir);
                 accounts.add(store.as_ref(), account.clone(), &secrets)?;

@@ -1,0 +1,2 @@
+# horizon-account's ignored tests that never run in the daily shards, and who runs them (README.md: `manual`).
+horizon-account the_android_runtime_unpacks by-hand manual # needs the downloaded Android runtime archive in HORIZON_TEST_JRE; timed by hand

@@ -3574,9 +3574,9 @@ impl OptionsUi {
 
     fn wardrobe_sync_stage(&self) -> &'static str {
         if self.pending_account_cape.is_some() {
-            "starling.wardrobe.syncing_cape"
+            "horizon.wardrobe.syncing_cape"
         } else {
-            "starling.wardrobe.syncing_skin"
+            "horizon.wardrobe.syncing_skin"
         }
     }
 
@@ -3655,12 +3655,12 @@ impl OptionsUi {
             Row::Buttons(
                 pick(
                     CapeChoice::Account,
-                    tr("starling.wardrobe.account_cape"),
+                    tr("horizon.wardrobe.account_cape"),
                     150.0,
                 ),
                 Some(pick(
                     CapeChoice::Hidden,
-                    tr("starling.wardrobe.hide_cape"),
+                    tr("horizon.wardrobe.hide_cape"),
                     150.0,
                 )),
             ),
@@ -3669,7 +3669,7 @@ impl OptionsUi {
                     0.0,
                     0.0,
                     310.0,
-                    tr("starling.wardrobe.import_cape"),
+                    tr("horizon.wardrobe.import_cape"),
                     Act::ImportCape,
                 ),
                 None,
@@ -3685,19 +3685,19 @@ impl OptionsUi {
             };
             rows.push(Row::Buttons(card(&pair[0]), pair.get(1).map(card)));
         }
-        rows.push(Row::Paragraph(lang::get("starling.wardrobe.local_cape")));
+        rows.push(Row::Paragraph(lang::get("horizon.wardrobe.local_cape")));
         match &self.skin_cloud {
             crate::own_skin::Cloud::Ely => rows.extend(self.skin_cloud_rows()),
             crate::own_skin::Cloud::Microsoft(_) => {
                 if self.wardrobe_account_busy {
-                    rows.push(Row::Note(lang::get("starling.wardrobe.loading_capes")));
+                    rows.push(Row::Note(lang::get("horizon.wardrobe.loading_capes")));
                 } else if let Some(capes) = &self.wardrobe_account_capes {
                     if capes.is_empty() {
-                        rows.push(Row::Note(lang::get("starling.wardrobe.no_owned_capes")));
+                        rows.push(Row::Note(lang::get("horizon.wardrobe.no_owned_capes")));
                     }
                     let active = capes.iter().any(|cape| cape.active);
                     if active || self.pending_account_cape.is_some() {
-                        let remove = tr("starling.wardrobe.remove_account_cape");
+                        let remove = tr("horizon.wardrobe.remove_account_cape");
                         let remove = if self.pending_account_cape == Some(None) {
                             remove.with_color(0x55_FF_55)
                         } else {
@@ -3713,9 +3713,9 @@ impl OptionsUi {
                             == Some(&cape.id);
                         let label = Text::translate(
                             if cape.active {
-                                "starling.wardrobe.active_cape"
+                                "horizon.wardrobe.active_cape"
                             } else {
-                                "starling.wardrobe.activate_cape"
+                                "horizon.wardrobe.activate_cape"
                             },
                             &[Text::literal(clipped(&cape.name, 24))],
                         );
@@ -3740,7 +3740,7 @@ impl OptionsUi {
                         ));
                     }
                     if self.pending_account_cape.is_some() {
-                        rows.push(Row::Note(lang::get("starling.wardrobe.sync_on_done")));
+                        rows.push(Row::Note(lang::get("horizon.wardrobe.sync_on_done")));
                     }
                 } else {
                     rows.push(Row::Buttons(
@@ -3748,7 +3748,7 @@ impl OptionsUi {
                             0.0,
                             0.0,
                             310.0,
-                            tr("starling.wardrobe.load_capes"),
+                            tr("horizon.wardrobe.load_capes"),
                             Act::FetchCapes,
                         ),
                         None,
@@ -3762,8 +3762,8 @@ impl OptionsUi {
     /// What the skin button calls no file of `skins/`: an account's own skin, else the default.
     fn skin_default_name(&self) -> String {
         lang::get(match self.skin_cloud {
-            crate::own_skin::Cloud::Local => "starling.skin.default",
-            _ => "starling.skin.account",
+            crate::own_skin::Cloud::Local => "horizon.skin.default",
+            _ => "horizon.skin.account",
         })
     }
     /// Skin Customization's rows for the playing profile's account, as Horizon Android's wardrobe
@@ -3780,19 +3780,19 @@ impl OptionsUi {
                         0.0,
                         0.0,
                         310.0,
-                        tr("starling.skin.ely_site"),
+                        tr("horizon.skin.ely_site"),
                         Act::ElySkinSite,
                     ),
                     None,
                 ),
-                Row::Note(lang::get("starling.skin.ely_hint")),
+                Row::Note(lang::get("horizon.skin.ely_hint")),
             ],
             Cloud::Microsoft(upload) => {
                 let sending = *upload == Upload::Sending;
                 let label = tr(if sending {
-                    "starling.skin.uploading"
+                    "horizon.skin.uploading"
                 } else {
-                    "starling.skin.upload"
+                    "horizon.skin.upload"
                 });
                 let upload_button = button(0.0, 0.0, 310.0, label, Act::UploadSkin);
                 let upload_button = if chosen && !sending {
@@ -3803,11 +3803,11 @@ impl OptionsUi {
                 let note = match upload {
                     Upload::Failed(why) => Row::Warning(lang::get_or(why, why)),
                     _ if self.pending_skin_upload => {
-                        Row::Note(lang::get("starling.wardrobe.sync_on_done"))
+                        Row::Note(lang::get("horizon.wardrobe.sync_on_done"))
                     }
-                    Upload::Sent => Row::Note(lang::get("starling.skin.uploaded")),
-                    _ if !chosen => Row::Note(lang::get("starling.skin.upload_choose")),
-                    _ => Row::Note(lang::get("starling.skin.upload_hint")),
+                    Upload::Sent => Row::Note(lang::get("horizon.skin.uploaded")),
+                    _ if !chosen => Row::Note(lang::get("horizon.skin.upload_choose")),
+                    _ => Row::Note(lang::get("horizon.skin.upload_hint")),
                 };
                 vec![Row::Buttons(upload_button, None), note]
             }
@@ -4511,12 +4511,12 @@ impl OptionsUi {
                 let page = &self.skin;
                 let mut rows = if let Some(name) = &self.profile_name {
                     let mut rows = vec![Row::Note(
-                        tr("starling.account.active")
+                        tr("horizon.account.active")
                             .plain()
                             .replacen("%s", name, 1),
                     )];
                     if !self.wardrobe_enabled {
-                        rows.push(Row::Note(tr("starling.account.name_in_accounts").plain()));
+                        rows.push(Row::Note(tr("horizon.account.name_in_accounts").plain()));
                     }
                     rows
                 } else {
@@ -4587,7 +4587,7 @@ impl OptionsUi {
                             0.0,
                             0.0,
                             150.0,
-                            tr("starling.wardrobe.import_skin"),
+                            tr("horizon.wardrobe.import_skin"),
                             Act::PickSkin,
                         ),
                         Some(elyby(150.0)),
@@ -4596,7 +4596,7 @@ impl OptionsUi {
                     rows.push(Row::Buttons(elyby(310.0), None));
                 }
                 if page.files.is_empty() {
-                    rows.push(Row::Paragraph(lang::get("starling.wardrobe.empty")));
+                    rows.push(Row::Paragraph(lang::get("horizon.wardrobe.empty")));
                 }
                 for pair in page.files.chunks(2) {
                     let card = |file: &String| {
@@ -4611,7 +4611,7 @@ impl OptionsUi {
                 }
                 rows.extend(self.skin_cloud_rows());
                 if page.choice.file.is_some() {
-                    rows.push(Row::Paragraph(lang::get("starling.wardrobe.local_skin")));
+                    rows.push(Row::Paragraph(lang::get("horizon.wardrobe.local_skin")));
                 }
                 // Offline play's skins: by the player's name, where nothing else gives one.
                 if page.elyby {
@@ -10848,8 +10848,8 @@ mod tests {
                 )
             })
         };
-        assert!(contains("starling.wardrobe.syncing"));
-        assert!(contains("starling.wardrobe.syncing_cape"));
+        assert!(contains("horizon.wardrobe.syncing"));
+        assert!(contains("horizon.wardrobe.syncing_cape"));
         assert!(!widgets.iter().any(|widget| matches!(
             &widget.kind,
             WKind::Button {

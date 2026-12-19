@@ -2086,7 +2086,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                     ),
                 ),
             ),
-            Mode::Account(_) => ScreenInfo::new("account", lang::get("starling.account.title")),
+            Mode::Account(_) => ScreenInfo::new("account", lang::get("horizon.account.title")),
             Mode::Realms(screen) => {
                 let info = ScreenInfo::new("realms", lang::get("menu.online"));
                 // `AbstractSelectionList.updateNarration`: the selected entry is a

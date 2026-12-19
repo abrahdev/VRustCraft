@@ -1,6 +1,6 @@
 //! The game's official files, fetched from Mojang's servers, each checked against the hash its
-//! manifest gives, as the official launcher does. Starling pins the version JSON itself (`research-lock.json`), so the
-//! chain of hashes starts from Starling's own files. Nothing of the game ships with Starling:
+//! manifest gives, as the official launcher does. Horizon pins the version JSON itself (`research-lock.json`), so the
+//! chain of hashes starts from Horizon's own files. Nothing of the game ships with Horizon:
 //! the files land on the player's device, in the official launcher's layout
 //! (`versions/<v>/<v>.jar`, `libraries/…`, `assets/indexes|objects`) that horizon-prepare reads.
 use serde_json::Value;
@@ -22,8 +22,8 @@ pub struct Pins {
 }
 
 impl Pins {
-    /// Starling's own pins, built in.
-    pub fn starling() -> Pins {
+    /// Horizon's own pins, built in.
+    pub fn horizon() -> Pins {
         let lock: Value = serde_json::from_str(include_str!("../../../research-lock.json"))
             .expect("research-lock.json is JSON");
         Pins::read(&lock).expect("research-lock.json pins the game")
@@ -113,7 +113,7 @@ pub(crate) fn agent() -> ureq::Agent {
                 .timeout_read(Duration::from_secs(60))
                 // A connection kept for each download worker, and some to spare.
                 .max_idle_connections_per_host(8)
-                .user_agent(&format!("starling/{}", env!("CARGO_PKG_VERSION")))
+                .user_agent(&format!("horizon/{}", env!("CARGO_PKG_VERSION")))
                 .build()
         })
         .clone()
@@ -247,7 +247,7 @@ fn library_applies(library: &Value) -> bool {
 
 /// Fetch the pinned version's files into `root`, in the official launcher's layout: what is
 /// there already with the right hash is kept, so an interrupted download resumes. The version
-/// JSON must be one Starling pins; every other file is checked against the hash it lists.
+/// JSON must be one Horizon pins; every other file is checked against the hash it lists.
 pub fn download(
     sources: &Sources,
     pins: &Pins,
@@ -281,7 +281,7 @@ pub fn download(
         };
         if sha1 != pinned {
             return Err(format!(
-                "The {v} version file lists another {key} jar than Starling pins."
+                "The {v} version file lists another {key} jar than Horizon pins."
             ));
         }
         Ok(Item {

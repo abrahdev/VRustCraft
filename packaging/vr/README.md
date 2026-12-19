@@ -97,7 +97,7 @@ python3 packaging/vr/verify_apk.py --variant starling --signer-sha256 <64-hex> <
 - ELF: AArch64, 16 KiB LOAD alignment, resolved `NEEDED` libraries, pinned Khronos OpenXR loader
   SHA-256, Starling exports (`ANativeActivity_onCreate`/`android_main`), launcher `PT_INTERP` +
   `DT_FLAGS_1 PIE`, undefined `dlopen`/`dlsym` imports and Java/launcher markers, and pinned
-  SHA-256 for `libstarling_java.so`, `libstarling_javac.so` and `libc++_shared.so`.
+  SHA-256 for `libhorizon_java.so`, `libhorizon_javac.so` and `libc++_shared.so`.
 
 ## Starling VR-first APK
 
@@ -113,10 +113,10 @@ python3 packaging/vr/verify_apk.py --variant starling target/vr/VRustCraft-0.2.0
   `mods/horizon/src/test/java/dev/horizonlab/parity/` and the verified Horizon exporter classes);
   `lib/arm64-v8a/libhorizon_android.so` (the `horizon-android` cdylib exporting
   `ANativeActivity_onCreate`/`android_main`); `lib/arm64-v8a/libopenxr_loader.so`;
-  `lib/arm64-v8a/libstarling_java.so`; `lib/arm64-v8a/libstarling_javac.so`;
+  `lib/arm64-v8a/libhorizon_java.so`; `lib/arm64-v8a/libhorizon_javac.so`;
   `lib/arm64-v8a/libc++_shared.so`; and the signer's `META-INF/*`. No `classes.dex`, no
   Java/Kotlin code (`hasCode=false`), no Mojang jars/assets, no Minecraft assets or login.
-- **`libc++_shared.so` is always packaged in Starling**: `libstarling_java.so`/`libstarling_javac.so`
+- **`libc++_shared.so` is always packaged in Starling**: `libhorizon_java.so`/`libhorizon_javac.so`
   `dlopen` it first because the downloaded JDK runtime libraries need it and do not carry it, even
   though `libhorizon_android.so` does not list it in `NEEDED` (`build_vr_apk.py` prints a notice for
   this; `verify_apk.py` requires it).

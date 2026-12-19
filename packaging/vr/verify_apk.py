@@ -45,8 +45,8 @@ EXPECTED_EXPORTERS_KEY = "ff776c170bc5d71ccd68068a00842b985dbd38cb0370d31bd3e127
 # Reproducible with NDK 28.2.13676358 and packaging/android/native/java_launcher.c
 # (clang -O2 -fPIE -pie ... -DJAVAC for javac). libc++_shared.so is the NDK sysroot copy.
 EXPECTED_LAUNCHER_SHA256 = {
-    "libstarling_java.so": "04312b6b7f0a249a916959a2c94cee96c8c72fb7c14f19e249669aa71a79ceb1",
-    "libstarling_javac.so": "e91c72973bbdc7948fd7346ade25eadc9cf30b6c7bdbd5cf433ec6f9d2b29be9",
+    "libhorizon_java.so": "c1592b1aa64248924df6df6882509f43eafc9b24e63cf9f142d43aed1a4e4675",
+    "libhorizon_javac.so": "8433ba413771623a160022ce6fa33ac5127496b1cb175480c90d1fd9951b385e",
     "libc++_shared.so": "ab4e6c71b96b851de45a8a9bd86369e7dbc2130a44b3b4520564be94847910f2",
 }
 VARIANTS = {
@@ -74,8 +74,8 @@ VARIANTS = {
         "required_devices": ("quest3", "quest3s", "quest2", "questpro"),
         "optional_native_libs": (),
         "required_native_libs": (
-            "libstarling_java.so",
-            "libstarling_javac.so",
+            "libhorizon_java.so",
+            "libhorizon_javac.so",
             "libc++_shared.so",
         ),
         "required_assets": ("assets/prepare-kit.zip",),
@@ -1115,8 +1115,8 @@ def main():
             program = run([readelf, "-l", out]).stdout
             dyn = run([readelf, "-d", out]).stdout
             if name in {
-                f"lib/{ABI}/libstarling_java.so",
-                f"lib/{ABI}/libstarling_javac.so",
+                f"lib/{ABI}/libhorizon_java.so",
+                f"lib/{ABI}/libhorizon_javac.so",
             }:
                 entry_point = re.search(
                     r"Entry point address:\s+(0x[0-9a-fA-F]+)", hdr
@@ -1142,12 +1142,12 @@ def main():
                 )
                 javac_marker = b"jdk.compiler/com.sun.tools.javac.Main"
                 markers_ok = (
-                    b"starling java:" in data
+                    b"horizon java:" in data
                     and b"JLI_Launch" in data
-                    and b"STARLING_JAVA_HOME" in data
+                    and b"HORIZON_JAVA_HOME" in data
                     and b"libc++_shared.so" in data
                 )
-                if name.endswith("libstarling_javac.so"):
+                if name.endswith("libhorizon_javac.so"):
                     markers_ok = markers_ok and javac_marker in data
                 else:
                     markers_ok = markers_ok and javac_marker not in data
@@ -1192,8 +1192,8 @@ def main():
             )
         if variant["java_launchers"]:
             launchers = [
-                f"lib/{ABI}/libstarling_java.so",
-                f"lib/{ABI}/libstarling_javac.so",
+                f"lib/{ABI}/libhorizon_java.so",
+                f"lib/{ABI}/libhorizon_javac.so",
             ]
             libcxx = f"lib/{ABI}/libc++_shared.so"
             launcher_bytes = {name: zf.read(name) for name in launchers if name in names}

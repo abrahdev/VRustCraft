@@ -1,5 +1,5 @@
 //! JNI implementations of the Android platform hooks against framework (`android.*` / `java.*`)
-//! APIs, for the NativeActivity APK with `android:hasCode="false"` (no dex, no `StarlingActivity`).
+//! APIs, for the NativeActivity APK with `android:hasCode="false"` (no dex, no Java activity class).
 //!
 //! The pure encoding/validation rules live here too so host tests can cover them without JNI:
 //! the versioned AES-GCM sealed-secret envelope (and the legacy Java format still readable),
@@ -59,7 +59,7 @@ impl fmt::Display for SealError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SealedBlob<'a> {
     /// [`SEAL_VERSION`] for the versioned format, or 0 for the legacy Java envelope
-    /// `[nonce_len][nonce][ciphertext+tag]` written by `StarlingActivity.sealSecret`.
+    /// `[nonce_len][nonce][ciphertext+tag]` legacy envelope format.
     pub(crate) version: u8,
     pub(crate) nonce: &'a [u8],
     /// AES-GCM ciphertext followed by its 16-byte authentication tag.
@@ -229,7 +229,7 @@ mod imp {
     const FLAG_KEEP_SCREEN_ON: i32 = 0x0000_0080;
     /// `ApplicationInfo.FLAG_DEBUGGABLE`.
     const FLAG_DEBUGGABLE: i32 = 0x0000_0002;
-    const KEY_ALIAS: &str = "starling-account";
+    const KEY_ALIAS: &str = "horizon-account";
     const KEY_STORE: &str = "AndroidKeyStore";
     const CIPHER: &str = "AES/GCM/NoPadding";
     const CIPHER_ENCRYPT_MODE: i32 = 1;
@@ -388,14 +388,14 @@ mod imp {
         finish(env, result, "clipboard read").unwrap_or_default()
     }
 
-    /// `ClipboardManager.setPrimaryClip(ClipData.newPlainText("Starling", text))`.
+    /// `ClipboardManager.setPrimaryClip(ClipData.newPlainText("VRustCraft", text))`.
     pub(crate) fn clipboard_set(env: &mut JNIEnv<'_>, activity: &JObject<'_>, text: &str) -> bool {
         let result = (|| -> Result<bool, Fail> {
             let manager = system_service(env, activity, "clipboard")?;
             if manager.is_null() {
                 return Ok(false);
             }
-            let label = env.new_string("Starling")?;
+            let label = env.new_string("VRustCraft")?;
             let value = env.new_string(text)?;
             let clip = env
                 .call_static_method(
@@ -585,7 +585,7 @@ mod imp {
     }
 
     /// Package `versionName` and whether this is a non-debuggable (release) build, read from
-    /// framework `PackageManager`/`ApplicationInfo` instead of Java `StarlingActivity` methods.
+    /// framework `PackageManager`/`ApplicationInfo` methods directly.
     pub(crate) fn app_version(
         env: &mut JNIEnv<'_>,
         activity: &JObject<'_>,
@@ -1083,7 +1083,7 @@ mod tests {
         for ok in [
             "prepare-kit.zip",
             "lowbudget.zip",
-            "assets/StarlingVisuals.zip",
+            "assets/horizon-visuals.zip",
         ] {
             assert!(asset_name_ok(ok), "should accept {ok:?}");
         }

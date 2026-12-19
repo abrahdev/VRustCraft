@@ -1773,6 +1773,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-account"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "lzma-rs",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tar",
+ "ureq",
+]
+
+[[package]]
 name = "horizon-addresses"
 version = "0.1.0"
 
@@ -1854,6 +1868,7 @@ dependencies = [
  "fs4",
  "gilrs",
  "glam",
+ "horizon-account",
  "horizon-anticheat",
  "horizon-assets",
  "horizon-bench",
@@ -1894,6 +1909,7 @@ dependencies = [
  "horizon-telemetry",
  "horizon-theme",
  "horizon-threads",
+ "horizon-vr-ui",
  "horizon-world",
  "horizon-xr",
  "horizon-xr-gpu",
@@ -1914,7 +1930,6 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
- "starling-account",
  "starling-catalog",
  "tempfile",
  "toml",
@@ -1967,6 +1982,7 @@ dependencies = [
  "getrandom 0.3.4",
  "gilrs",
  "glam",
+ "horizon-account",
  "horizon-anticheat",
  "horizon-assets",
  "horizon-bench",
@@ -2019,7 +2035,6 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
- "starling-account",
  "tempfile",
  "unicode-bidi",
  "ureq",
@@ -5555,20 +5570,6 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
-
-[[package]]
-name = "starling-account"
-version = "0.1.0"
-dependencies = [
- "getrandom 0.3.4",
- "lzma-rs",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "tar",
- "ureq",
-]
 
 [[package]]
 name = "starling-catalog"

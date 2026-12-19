@@ -280,7 +280,7 @@ fn account_step(setup: &Setup, state: State) -> Step {
         State::Progress(stage) => Step::Talking(horizon_client::lang::get(stage.key())),
         State::SignedIn(_) => Step::Talking(tr("setup.preparing")),
         State::Code { code, link } => Step::Code { code, link },
-        State::Failed(e) => Step::SignInFailed(if e.starts_with("starling.account.") {
+        State::Failed(e) => Step::SignInFailed(if e.starts_with("horizon.account.") {
             horizon_client::lang::get(&e)
         } else {
             e
@@ -375,7 +375,7 @@ fn texts(step: &Step) -> (&'static str, String, Option<String>) {
         #[cfg(target_os = "android")]
         Step::Horizon(false) => (
             "Coming from Horizon Android?",
-            "Horizon Android is part of Starling now: bring your worlds and resource packs over. \
+            "Horizon Android is part of Horizon now: bring your worlds and resource packs over. \
              Close Horizon Android first, then, in the folder that opens, tap Use this folder and \
              Allow."
                 .into(),
@@ -389,7 +389,7 @@ fn texts(step: &Step) -> (&'static str, String, Option<String>) {
                 .into(),
             None,
         ),
-        Step::Start => ("Set up Starling", tr("setup.intro"), None),
+        Step::Start => ("Set up Horizon", tr("setup.intro"), None),
         Step::Offline => (
             "Are you sure?",
             "You will not be able to play on most servers! We highly recommend signing in with \
@@ -397,8 +397,8 @@ fn texts(step: &Step) -> (&'static str, String, Option<String>) {
                 .into(),
             None,
         ),
-        Step::Talking(message) => ("Set up Starling", message.clone(), None),
-        Step::AccountForm => ("Set up Starling", String::new(), None),
+        Step::Talking(message) => ("Set up Horizon", message.clone(), None),
+        Step::AccountForm => ("Set up Horizon", String::new(), None),
         Step::Code { link, .. } => (
             "Sign in with Microsoft",
             format!("On {link}, enter this code:"),
@@ -454,18 +454,18 @@ fn texts(step: &Step) -> (&'static str, String, Option<String>) {
         Step::Unpacking => ("Preparing the game", "Unpacking Java.".into(), None),
         Step::Preparing(line) => (
             "Preparing the game",
-            "This takes a few minutes. Keep Starling open.".into(),
+            "This takes a few minutes. Keep Horizon open.".into(),
             Some(line.clone()),
         ),
         #[cfg(target_os = "android")]
         Step::StartupScreen { error, .. } => (
-            "Starling is ready",
-            "Open the launcher or go straight to the game. Starling remembers your choice. Change it anytime in Settings > Launcher."
+            "Horizon is ready",
+            "Open the launcher or go straight to the game. Horizon remembers your choice. Change it anytime in Settings > Launcher."
                 .into(),
             error.clone(),
         ),
         Step::Done => (
-            "Starting Starling",
+            "Starting Horizon",
             "The game files are ready.".into(),
             None,
         ),
@@ -544,7 +544,7 @@ fn buttons(step: &Step) -> Vec<(String, Action)> {
     }
 }
 fn tr(key: &str) -> String {
-    horizon_client::lang::get(&format!("starling.account.{key}"))
+    horizon_client::lang::get(&format!("horizon.account.{key}"))
 }
 
 /// Words of `text` in lines no wider than `max` dp; a word wider than that (a path) is cut where
@@ -1182,7 +1182,7 @@ mod account_tests {
         );
         let error = account_step(
             &setup,
-            State::Failed("starling.account.error.ely_otp_needed".into()),
+            State::Failed("horizon.account.error.ely_otp_needed".into()),
         );
         assert!(matches!(error, Step::SignInFailed(_)));
         let actions = buttons(&error);

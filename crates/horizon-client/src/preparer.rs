@@ -1,5 +1,5 @@
 //! The game files prepared on the device, where no computer does it (Android): once the sign-in
-//! has fetched the official files (accounts.rs), the Java runtime (starling_account::java) and
+//! has fetched the official files (accounts.rs), the Java runtime (horizon_account::java) and
 //! the preparer's kit the app carries (`assets/prepare-kit.zip`, build_apk.py), then
 //! horizon-prepare over those files with the app's Java launchers. What it makes becomes the
 //! game's resources folder; the runtime goes once it is done.
@@ -62,8 +62,8 @@ fn home() -> PathBuf {
 /// Prepare the fetched files into `resources` (the folder the game reads), on a thread of its
 /// own; `stage` follows it.
 pub fn start(resources: PathBuf) {
-    let Some(runtime) = starling_account::java::android_runtime(std::env::consts::ARCH) else {
-        *shared() = Stage::Failed("On 32-bit x86, import prepared resources as a .starling file. An Android x86 Java 25 runtime is not available.".into());
+    let Some(runtime) = horizon_account::java::android_runtime(std::env::consts::ARCH) else {
+        *shared() = Stage::Failed("On 32-bit x86, import prepared resources as a .zip package. An Android x86 Java 25 runtime is not available.".into());
         return;
     };
     let started = Instant::now();
@@ -101,11 +101,11 @@ pub fn start(resources: PathBuf) {
 }
 
 fn run(resources: &Path, started: Instant) -> Result<(), String> {
-    let runtime = starling_account::java::android_runtime(std::env::consts::ARCH)
+    let runtime = horizon_account::java::android_runtime(std::env::consts::ARCH)
         .ok_or("No Java runtime is available for this architecture.")?;
     let server_jar = crate::accounts::server_jar()
         .ok_or("The game files are not all there: download them again.")?;
-    let library = crate::platform::library_dir().ok_or("Starling cannot find its own files.")?;
+    let library = crate::platform::library_dir().ok_or("Horizon cannot find its own files.")?;
     let home = home();
     let kit = home.join("kit");
     unpack_kit(&kit)?;
@@ -113,7 +113,7 @@ fn run(resources: &Path, started: Instant) -> Result<(), String> {
         return Err("The app's exporter bundle is missing, outdated or damaged. Install the current APK again.".into());
     }
     let jre = home.join("jre25");
-    starling_account::java::install(
+    horizon_account::java::install(
         runtime,
         &jre,
         &|done, total| {
@@ -129,10 +129,10 @@ fn run(resources: &Path, started: Instant) -> Result<(), String> {
     std::fs::create_dir_all(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
     let env = |path: &Path| path.display().to_string();
     horizon_prepare::java::supply(horizon_prepare::java::Supplied {
-        java: library.join("libstarling_java.so"),
-        javac: library.join("libstarling_javac.so"),
+        java: library.join("libhorizon_java.so"),
+        javac: library.join("libhorizon_javac.so"),
         env: vec![
-            ("STARLING_JAVA_HOME".into(), env(&jre)),
+            ("HORIZON_JAVA_HOME".into(), env(&jre)),
             // The runtime's libraries need one another by name (libnio.so libnet.so): Android's
             // linker finds them on this path only. Not lib/server, libjvm.so's (loaded by its
             // path): with that on it the launcher runs the runtime's bin/java again, which an
@@ -203,7 +203,7 @@ fn copy_sounds(kit: &Path) -> Result<(), String> {
     .map(drop)
 }
 
-/// Starling before 0.1.6 prepared the game without its sounds: once the fetched files are
+/// Older builds prepared the game without its sounds: once the fetched files are
 /// there, they are added to the prepared `resources`, before the game reads its sounds.
 pub fn complete_sounds(resources: &Path) {
     if !crate::platform::registered()
@@ -276,7 +276,7 @@ pub fn skin() -> Option<PathBuf> {
     let bytes = crate::platform::asset("lowbudget.zip")?;
     let stamp = format!("{}-{:08x}", bytes.len(), crc32(&bytes));
     let dir = home().join("lowbudget");
-    let marker = dir.join(".starling-skin");
+    let marker = dir.join(".horizon-skin");
     if std::fs::read_to_string(&marker).ok().as_deref() == Some(&stamp) {
         return Some(dir);
     }
@@ -292,7 +292,7 @@ pub fn skin() -> Option<PathBuf> {
     }
 }
 
-/// Starling Visuals, the shader pack the app carries (packaging/shaderpacks/starling-visuals, the
+/// Horizon Visuals, the shader pack the app carries (packaging/shaderpacks/horizon-visuals, the
 /// APK's `assets/StarlingVisuals.zip`), put in `shaderpacks/` of the game folder: again only when
 /// the app carries another one than it put there last, so a pack the player deleted stays deleted
 /// until an update brings a new one.
@@ -301,7 +301,7 @@ pub fn put_shader_pack(game_folder: &Path) {
         return;
     };
     let stamp = format!("{}-{:08x}", bytes.len(), crc32(&bytes));
-    let marker = crate::logging::private_home().join(".starling-visuals");
+    let marker = crate::logging::private_home().join(".horizon-visuals");
     if std::fs::read_to_string(&marker).ok().as_deref() == Some(&stamp) {
         return;
     }
@@ -310,9 +310,9 @@ pub fn put_shader_pack(game_folder: &Path) {
         .and_then(|()| std::fs::write(dir.join("StarlingVisuals.zip"), &bytes))
         .and_then(|()| std::fs::write(&marker, &stamp))
     {
-        Ok(()) => log::info!("Horizon: Starling Visuals put in {}", dir.display()),
+        Ok(()) => log::info!("Horizon: Horizon Visuals put in {}", dir.display()),
         Err(e) => log::warn!(
-            "Horizon: Starling Visuals could not be put in {}: {e}",
+            "Horizon: Horizon Visuals could not be put in {}: {e}",
             dir.display()
         ),
     }
@@ -343,7 +343,7 @@ fn crc32(bytes: &[u8]) -> u32 {
 /// The kit the app carries, over `dir` (its sources replaced, horizon-prepare's work kept).
 fn unpack_kit(dir: &Path) -> Result<(), String> {
     let bytes = crate::platform::asset("prepare-kit.zip")
-        .ok_or("Starling's preparer is missing from the app: install it again.")?;
+        .ok_or("Horizon's preparer is missing from the app: install it again.")?;
     install::reset_kit_sources(dir)?;
     unpack(&bytes, dir)
 }

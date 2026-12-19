@@ -124,7 +124,7 @@ fn fake() -> Fake {
 #[test]
 fn a_network_that_drops_for_a_moment_is_tried_again() {
     let f = fake();
-    let root = std::env::temp_dir().join(format!("starling-files-drop-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("horizon-files-drop-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     // Two connections closed unanswered: the file they were for comes on the third try.
     f.drops.store(2, Ordering::Relaxed);
@@ -153,7 +153,7 @@ const ALL: Wanted = Wanted {
 #[test]
 fn the_official_layout_is_checked_and_resumable() {
     let f = fake();
-    let root = std::env::temp_dir().join(format!("starling-files-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("horizon-files-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let progress = Mutex::new(Vec::new());
     let got = download(
@@ -225,7 +225,7 @@ fn the_official_layout_is_checked_and_resumable() {
 #[test]
 fn a_file_that_is_not_the_listed_one_is_refused() {
     let f = fake();
-    let root = std::env::temp_dir().join(format!("starling-files-bad-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("horizon-files-bad-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     f.files
         .lock()
@@ -237,7 +237,7 @@ fn a_file_that_is_not_the_listed_one_is_refused() {
         "a.jar is not the file Mojang lists (its hash differs)."
     );
     assert!(!root.join("libraries/a/a/1/a.jar").exists());
-    // A version JSON Starling does not pin is never used.
+    // A version JSON Horizon does not pin is never used.
     let mut other = f.pins.clone();
     other.manifests = vec!["0".repeat(40)];
     let root2 = root.join("other");
@@ -250,8 +250,8 @@ fn a_file_that_is_not_the_listed_one_is_refused() {
 }
 
 #[test]
-fn starlings_pins_are_the_research_lock() {
-    let pins = Pins::starling();
+fn horizons_pins_are_the_research_lock() {
+    let pins = Pins::horizon();
     assert_eq!(pins.version, "26.3");
     // The pinned version JSON, then every republished one the lock accepts (Horizon adds them).
     let lock: serde_json::Value =

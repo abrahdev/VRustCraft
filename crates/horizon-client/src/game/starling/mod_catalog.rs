@@ -570,12 +570,18 @@ fn draw_foot(
 impl Game<'_> {
     /// A page's Catalog button: the screen, on that page's shelf.
     pub(super) fn open_catalog_on(&mut self, shelf: Shelf) {
+        if self.windowless_vr_active() {
+            return;
+        }
         self.catalog.shelf = shelf;
         self.open_catalog();
     }
 
     /// The screen, on the shelf it was on.
     pub(super) fn open_catalog(&mut self) {
+        if self.windowless_vr_active() {
+            return;
+        }
         starling_catalog::set_game_home(Self::game_dir());
         let card = &mut self.catalog;
         card.shown = true;
@@ -813,6 +819,9 @@ impl Game<'_> {
     /// What came since the last frame: a pause in the typing, the keyboard put away, an install
     /// that ended (it goes on with the screen closed).
     pub(super) fn poll_catalog(&mut self) {
+        if self.windowless_vr_active() {
+            return;
+        }
         if self.catalog.typing && self.keyboard_put_away("catalog") {
             self.catalog.typing = false;
         }
@@ -914,7 +923,7 @@ impl Game<'_> {
     /// The screen, over everything else while it is open.
     pub(super) fn draw_catalog(&self, batch: &mut HudBatch) {
         let card = &self.catalog;
-        if !card.shown {
+        if !card.shown || self.windowless_vr_active() {
             return;
         }
         let shared = card.shared.lock().unwrap_or_else(PoisonError::into_inner);

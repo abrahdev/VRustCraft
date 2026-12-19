@@ -12,7 +12,7 @@ el renderer expone `Renderer::new_vr` / `render_eye_to_view` (`8d039ac`). Hay do
 VR-first `target/vr/VRustCraft-0.2.0-vr-dev-arm64-v8a.apk` (`dev.vrustcraft`, 148 816 681 bytes,
 SHA-256 `c38fc76451f6d1528d05e2e7807714eaaa3788dae3f20d40c8001d53f0734357`, repackaging provisional
 de `4d8d24f`; el build previo era `7f65c4a8…c4b2b`): `libhorizon_android.so`,
-`libopenxr_loader.so`, `libstarling_java.so`, `libstarling_javac.so`, `libc++_shared.so`,
+`libopenxr_loader.so`, `libhorizon_java.so`, `libhorizon_javac.so`, `libc++_shared.so`,
 `assets/prepare-kit.zip` (fuentes/clases propias de exportadores Horizon/Starling) y `META-INF` del
 firmante; sin `classes.dex`, sin Java/Kotlin de Android, sin runtime Java embebido y sin jars/assets
 de Mojang. Verificado estáticamente con `verify_apk.py --variant starling`; **se reconstruirá otra
@@ -209,7 +209,7 @@ Verificado en el árbol: `third_party/wgpu-hal` ya trae `texture_from_raw`, `dev
   `AndroidManifest.starling.xml`), `verify_apk.py --variant starling`/`--signer-sha256`, keystore debug
   público `vrustcraft-debug.keystore` (`15be3a3`, `7b66cf6`), y `4a63cb3` añade a la variante starling
   `assets/prepare-kit.zip` (fuentes/clases propias de exportadores Horizon/Starling) y los lanzadores
-  nativos `libstarling_java.so`/`libstarling_javac.so` + `libc++_shared.so` (arrancan el JDK 25
+  nativos `libhorizon_java.so`/`libhorizon_javac.so` + `libc++_shared.so` (arrancan el JDK 25
   descargado al preparar; sin JVM embebida). El APK Starling `0.2.0-vr-dev` (`dev.vrustcraft`) es el
   build verificado de 148 816 681 bytes, SHA-256 `c38fc76451f6d1528d05e2e7807714eaaa3788dae3f20d40c8001d53f0734357`,
   `hasCode=false`, sin `classes.dex` ni jars/assets de Mojang; se reconstruirá tras los cambios en

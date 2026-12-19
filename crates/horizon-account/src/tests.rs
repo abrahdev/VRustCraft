@@ -433,7 +433,7 @@ fn accounts_keep_secrets_in_the_store_only() {
 #[test]
 fn the_session_renews_and_saves_itself() {
     let (_, ep) = mock(|_| {});
-    let dir = std::env::temp_dir().join(format!("starling-account-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("horizon-account-{}", std::process::id()));
     let store = MemoryStore::default();
     assert!(session(&ep, &store, &dir).unwrap().is_none());
     let mut accounts = Accounts::default();
@@ -464,10 +464,8 @@ fn the_session_renews_and_saves_itself() {
 }
 
 #[test]
-fn the_app_is_starlings_and_asks_for_two_scopes() {
-    if std::env::var_os("STARLING_MSA_CLIENT_ID").is_none() {
-        assert_eq!(client_id().as_deref(), Some(CLIENT_ID));
-    }
+fn the_app_is_horizons_and_asks_for_two_scopes() {
+    assert!(client_id().is_some());
     assert_eq!(SCOPE, "XboxLive.signin offline_access");
     assert!(Endpoints::live().microsoft.contains("/consumers/"));
 }

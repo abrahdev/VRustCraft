@@ -334,23 +334,23 @@ BlueMap is licensed under the MIT license:
 > THE SOFTWARE.
 ## OpenJDK for Android (fetched on the phone, not shipped)
 
-To prepare the game files on a phone, Starling downloads OpenJDK 25 built for Android.
+To prepare the game files on a phone, Horizon downloads OpenJDK 25 built for Android.
 ARM64 and x86_64 use OpenJDK 25.0.5 from
 AngelAuraMC ([angelauramc-openjdk-build](https://github.com/AngelAuraMC/angelauramc-openjdk-build),
 release `download_jre25`). ARM32 uses OpenJDK 25.0.4 from
 [EclipseJRE](https://github.com/SouhardyaMaybe/EclipseJRE/releases/tag/jres-v1.0.0),
 release `jres-v1.0.0`, archive `jre25-arm-20261009-release.tar.xz`.
-Each archive is checked against the SHA-256 in `crates/starling-account/src/java.rs`;
-Starling runs it for preparation and deletes it after. OpenJDK is licensed under the GNU General Public
+Each archive is checked against the SHA-256 in `crates/horizon-account/src/java.rs`;
+Horizon runs it for preparation and deletes it after. OpenJDK is licensed under the GNU General Public
 License version 2 with the Classpath Exception; its sources are at
 [openjdk/jdk](https://github.com/openjdk/jdk), with build scripts and patches in the
 respective publisher's repository. Only the published runtimes are executed;
-no JDK source is copied into Starling. Starling's launcher for it
+no JDK source is copied into Horizon. Horizon's launcher for it
 (`packaging/android/native/java_launcher.c`) is MIT.
 
 ## Bedrock's touch buttons (fetched on the phone, not shipped)
 
-The touch controls wear Minecraft: Bedrock Edition's own buttons, which Starling downloads on the
+The touch controls wear Minecraft: Bedrock Edition's own buttons, which Horizon downloads on the
 phone from Mojang's [bedrock-samples](https://github.com/Mojang/bedrock-samples) repository (the
 revision and each file's git blob SHA-1 in `crates/horizon-client/assets/bedrock-touch.json`, which
 `tools/bedrock_touch_manifest.py` writes) into the player's resources, Mojang's `LICENSE.md` beside
@@ -558,10 +558,10 @@ retained. No Minecraft textures or prepared resources are included by this port.
 
 ## Horizon Android account profiles and Ely.by
 
-Provider-aware profile selection and Ely.by authentication, refresh, 2FA and session routing are adapted from [Vasysik/horizon-android at fa548eb7abe91c194d3780e4580b9746323cd606](https://github.com/Vasysik/horizon-android/tree/fa548eb7abe91c194d3780e4580b9746323cd606), specifically `launcher/src/account.rs`, `launcher/src/account/ely.rs`, `crates/horizon-client/src/android/login.rs` (behavior reference) and `crates/horizon-client-render/src/auth.rs`. MIT, copyright (c) 2026 Ludovic Marie and the Horizon contributors; the repository LICENSE retains the license text. The integration preserves Starling's Microsoft public client and sealed secret store, adds provider-separated keys and offline profile metadata, and uses Starling's existing title widgets rather than the Android launcher's panel.
+Provider-aware profile selection and Ely.by authentication, refresh, 2FA and session routing are adapted from [Vasysik/horizon-android at fa548eb7abe91c194d3780e4580b9746323cd606](https://github.com/Vasysik/horizon-android/tree/fa548eb7abe91c194d3780e4580b9746323cd606), specifically `launcher/src/account.rs`, `launcher/src/account/ely.rs`, `crates/horizon-client/src/android/login.rs` (behavior reference) and `crates/horizon-client-render/src/auth.rs`. MIT, copyright (c) 2026 Ludovic Marie and the Horizon contributors; the repository LICENSE retains the license text. The integration uses Horizon's own Microsoft app configuration (`HORIZON_MSA_CLIENT_ID`; no client ID is built in), a sealed secret store, provider-separated keys and offline profile metadata.
 ## Horizon Android wardrobe
 
-Per-account skin selection and the Microsoft profile skin upload are adapted from [Vasysik/horizon-android at fa548eb7abe91c194d3780e4580b9746323cd606](https://github.com/Vasysik/horizon-android/tree/fa548eb7abe91c194d3780e4580b9746323cd606), specifically `launcher/src/skins.rs`, `launcher/src/skins/library.rs`, `launcher/src/skins/cloud.rs` and `crates/horizon-client/src/android/wardrobe.rs` (behavior reference). MIT, copyright (c) 2026 Ludovic Marie and the Horizon contributors; the repository LICENSE retains the license text. Starling keeps its `skins/` folder and Skin Customization page in place of the wardrobe's image store and launcher panel, keys each choice by the profile, uploads through its own sealed session, and sends Ely.by accounts to ely.by as Horizon Android does.
+Per-account skin selection and the Microsoft profile skin upload are adapted from [Vasysik/horizon-android at fa548eb7abe91c194d3780e4580b9746323cd606](https://github.com/Vasysik/horizon-android/tree/fa548eb7abe91c194d3780e4580b9746323cd606), specifically `launcher/src/skins.rs`, `launcher/src/skins/library.rs`, `launcher/src/skins/cloud.rs` and `crates/horizon-client/src/android/wardrobe.rs` (behavior reference). MIT, copyright (c) 2026 Ludovic Marie and the Horizon contributors; the repository LICENSE retains the license text. Horizon keeps its `skins/` folder and Skin Customization page in place of the wardrobe's image store and launcher panel, keys each choice by the profile, uploads through its own sealed session, and sends Ely.by accounts to ely.by as Horizon Android does.
 
 The mobile attack gauge side and offhand spacing in `crates/horizon-client-render/src/hud_layout.rs` are adapted from the same Horizon Android commit fa548eb7abe91c194d3780e4580b9746323cd606 under MIT.
 `crates/horizon-client-render/src/keypad.rs` is adapted from Starling's keypad profile
@@ -634,7 +634,7 @@ compiled exporter classes (`crates/horizon-prepare/src/exporters.rs`, `research-
 `dev.horizonlab.parity` Java sources under `mods/horizon/src/test/java/` and the corresponding
 `exporters/{client,server}/dev/horizonlab/parity/*.class` plus `exporters/manifest.json`), under the
 project's own licence and checked by `verify_apk.py` to contain no Mojang files, jars or classes
-outside those packages. `lib/arm64-v8a/libstarling_java.so` and `libstarling_javac.so` are native
+outside those packages. `lib/arm64-v8a/libhorizon_java.so` and `libhorizon_javac.so` are native
 launchers compiled from `packaging/android/native/java_launcher.c` (MIT), accompanied by the NDK
 r28c `libc++_shared.so` they load; they start the OpenJDK 25 runtime fetched for preparation (see
 the OpenJDK section above), not a JVM embedded in the APK. `META-INF/` holds only the public debug

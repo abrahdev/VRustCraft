@@ -1,9 +1,9 @@
-//! VR-first glue between OpenXR, the wgpu/Starling renderer and the game loops.
+//! VR-first glue between OpenXR, the wgpu renderer and the game loops.
 //!
 //! The pure parts live on every target so the pose/projection/input rules have host tests:
 //! [`camera`] (stage rig, f64 camera-relative eye views, yaw/pitch sign), [`input`] (frame
 //! state over `horizon_xr::input` plus sanitized [`HandPose`]/[`HandPoses`] controller poses)
-//! and [`frame`] (the boot/title Starling frame). On Android the [`runtime`] module opens
+//! and [`frame`] (the boot/title frame). On Android the [`runtime`] module opens
 //! OpenXR through `horizon-xr-gpu`, creates the wgpu device and swapchain and owns their
 //! destruction order; [`actions`] adapts Touch Plus OpenXR actions (buttons/axes and
 //! left/right `aim`/`grip` pose action spaces) to `horizon_xr::input::VrInputFrame` and
@@ -24,11 +24,13 @@ use std::path::Path;
 
 use horizon_xr::VrConfig;
 
+pub mod aim;
 pub mod camera;
 pub mod frame;
 pub mod input;
 pub mod jni_hooks;
 pub mod lifecycle;
+pub mod setup;
 
 #[cfg(target_os = "android")]
 pub mod actions;

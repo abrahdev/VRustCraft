@@ -1,13 +1,13 @@
-//! Profile selection in Starling's existing title UI.
+//! Profile selection in the title UI.
 use super::{centered, wrapped};
 use crate::{
     accounts::{self, Files, State},
     clipboard::FieldId,
     hud::{HudAtlas, HudBatch, rgba},
 };
-use starling_account::{Player, Provider};
+use horizon_account::{Player, Provider};
 fn tr(key: &str) -> String {
-    crate::lang::get(&format!("starling.account.{key}"))
+    crate::lang::get(&format!("horizon.account.{key}"))
 }
 fn with(key: &str, value: &str) -> String {
     tr(key).replacen("%s", value, 1)
@@ -94,7 +94,7 @@ impl Screen {
             }
             State::OfflineProfile(name) if self.page == Page::Signing => Some(with("active", name)),
             State::Failed(e) if !self.dismiss_error => {
-                Some(if e.starts_with("starling.account.") {
+                Some(if e.starts_with("horizon.account.") {
                     crate::lang::get(e)
                 } else {
                     e.clone()
@@ -555,9 +555,9 @@ mod tests {
             link: "https://www.microsoft.com/link".into()
         }));
         assert!(!done_enabled(State::Progress(
-            starling_account::SignInStage::Ownership
+            horizon_account::SignInStage::Ownership
         )));
-        let account = starling_account::Account {
+        let account = horizon_account::Account {
             provider: Provider::Microsoft,
             uuid: "0123456789abcdef0123456789abcdef".into(),
             name: "TestPlayer".into(),

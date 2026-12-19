@@ -264,7 +264,7 @@ pub fn install(path: &Path, name: &str, places: &Places) -> Result<Installed, St
         Kind::Unknown => {
             return Err(format!(
                 "the game does not know what {name} is: it takes resource packs, shader packs, \
-                 worlds, mods and GPU drivers as .zip or .starling, and skins as .png"
+                 worlds, mods and GPU drivers as .zip or .zip, and skins as .png"
             ));
         }
     };

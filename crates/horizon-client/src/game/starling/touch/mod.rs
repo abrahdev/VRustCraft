@@ -679,12 +679,7 @@ impl Game<'_> {
     /// told the player looks at and places with while a finger aims, so a block or mob acted on
     /// off the crosshair is in view to it (and its anticheat).
     pub(super) fn touch_aim_rotation(&self) -> Option<(f32, f32)> {
-        let [x, y, z] = self.touch_aim_dir()?;
-        let yaw = (-x).atan2(z).to_degrees() as f32;
-        let pitch = (-y).clamp(-1.0, 1.0).asin().to_degrees() as f32;
-        let turn = (yaw - self.yaw).rem_euclid(360.0);
-        let turn = if turn > 180.0 { turn - 360.0 } else { turn };
-        Some((self.yaw + turn, pitch))
+        Some(super::rotation_of_dir(self.touch_aim_dir()?, self.yaw))
     }
 
     /// A block, with no mob before it, under the finger (or the crosshair), that a press breaks:

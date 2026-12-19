@@ -1494,6 +1494,10 @@ impl Game<'_> {
     /// The Mods page's native mods not in this game: on until turned off, they go into the next
     /// Compile, which the page's top offers (`native_game`), made here once every row is listed.
     pub(super) fn offer_compile(&mut self) {
+        if self.windowless_vr_active() {
+            self.settings.mods.native_game = None;
+            return;
+        }
         for row in &mut self.settings.mods.installed {
             if row.problem.as_deref() == Some(horizon_client::mod_list::NOT_BUILT) {
                 if !SERVICE_SUPPORTED {
@@ -1516,7 +1520,7 @@ impl Game<'_> {
     /// that build still loads, whether the native mods turned on are the ones in it, and the
     /// buttons for each. None without native mods, a build or a chosen one.
     fn native_game(&self) -> Option<NativeGame> {
-        if !SERVICE_SUPPORTED {
+        if !SERVICE_SUPPORTED || self.windowless_vr_active() {
             return None;
         }
         let (version, _) = crate::android::app_version()?;
@@ -1636,6 +1640,9 @@ impl Game<'_> {
     /// no native mod on, the APK's own game; with the set of a build already on the phone, that
     /// build. Another set waits for a Compile, which the page offers.
     pub(super) fn native_mod_toggled(&mut self, i: usize) {
+        if self.windowless_vr_active() {
+            return;
+        }
         let mods = &self.settings.mods;
         if !SERVICE_SUPPORTED || !mods.installed.get(i).is_some_and(|m| m.native.is_some()) {
             return;
@@ -1666,6 +1673,9 @@ impl Game<'_> {
 
     /// A button of the Mods page's game with native mods.
     pub(super) fn native_game_act(&mut self, act: NativeGameAct) {
+        if self.windowless_vr_active() {
+            return;
+        }
         match act {
             NativeGameAct::Compile | NativeGameAct::CompileOnGithub => {
                 let wanted: Vec<String> = folder_mods_on(&self.settings.mods.disabled)
@@ -1700,7 +1710,7 @@ impl Game<'_> {
 
     /// Shows the card: the builds for this version, looked up now.
     pub(super) fn open_native_builds(&mut self) {
-        if !SERVICE_SUPPORTED {
+        if !SERVICE_SUPPORTED || self.windowless_vr_active() {
             return;
         }
         self.native_builds.compile_failed = false;
@@ -1724,6 +1734,9 @@ impl Game<'_> {
 
     /// The activity's notice, once: a build it set aside (NativeMods.java), on the title screen.
     pub(super) fn poll_native_builds(&mut self) {
+        if self.windowless_vr_active() {
+            return;
+        }
         if self.native_builds.stage == Some(Stage::Compiling) {
             self.native_builds.fishing.update(Instant::now());
             let [w, h] = self.touch_size();
@@ -1776,7 +1789,7 @@ impl Game<'_> {
     }
 
     pub(super) fn native_builds_shown(&self) -> bool {
-        self.native_builds.stage.is_some()
+        !self.windowless_vr_active() && self.native_builds.stage.is_some()
     }
 
     /// A card in the middle of the screen, the rest dimmed, as the update's.

@@ -327,7 +327,7 @@ impl Drop for Form {
     }
 }
 fn tr(key: &str) -> String {
-    horizon_client::lang::get(&format!("starling.account.{key}"))
+    horizon_client::lang::get(&format!("horizon.account.{key}"))
 }
 
 #[cfg(test)]

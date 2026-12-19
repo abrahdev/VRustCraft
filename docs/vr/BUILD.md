@@ -17,7 +17,7 @@ Minecraft: ni el probe F1 ni el APK VR-first de Starling llevan assets ni binari
   `adb`. No hace falta `d8`: los APK no llevan `classes.dex` (`android:hasCode="false"`, sin
   Java/Kotlin de Android ni runtime Java embebido). El APK Starling sí empaqueta el kit de
   preparación propio (`assets/prepare-kit.zip`, fuentes/clases Java de exportadores Horizon/Starling)
-  y los lanzadores nativos `libstarling_java.so`/`libstarling_javac.so` + `libc++_shared.so`, que
+  y los lanzadores nativos `libhorizon_java.so`/`libhorizon_javac.so` + `libc++_shared.so`, que
   arrancan el JDK 25 descargado al preparar.
 - `ANDROID_HOME` (o `ANDROID_SDK_ROOT`) apuntando al SDK y `$HOME/.cargo/bin` en `PATH`.
 
@@ -55,7 +55,7 @@ las `.so` sin comprimir, alinea a 16 KiB (`zipalign -P 16`) y firma con el **key
 versionado** `packaging/vr/vrustcraft-debug.keystore` (alias `vrustcraft`, contraseña `android`, solo
 debug; el script no ejecuta `keytool` ni genera `target/vr/debug.keystore`). En `--variant probe`
 añade `libc++_shared.so` solo si el ELF lo necesita; en `--variant starling` empaqueta además:
-`libstarling_java.so` y `libstarling_javac.so` compilados de `packaging/android/native/java_launcher.c`
+`libhorizon_java.so` y `libhorizon_javac.so` compilados de `packaging/android/native/java_launcher.c`
 (con `-DJAVAC`), el `libc++_shared.so` de la NDK r28c que esos lanzadores cargan, y
 `assets/prepare-kit.zip` con fuentes/clases propias de Horizon/Starling (`mods/horizon/src/test/java/dev/horizonlab/parity/*.java`,
 `exporters/{client,server}/dev/horizonlab/parity/*.class`, `exporters/manifest.json`,
@@ -75,7 +75,7 @@ APK de referencia ya construidos y verificados estáticamente (sin probar en vis
 - Starling VR-first: `target/vr/VRustCraft-0.2.0-vr-dev-arm64-v8a.apk` (148 816 681 bytes, SHA-256
   `c38fc76451f6d1528d05e2e7807714eaaa3788dae3f20d40c8001d53f0734357`; paquete `dev.vrustcraft`,
   `0.2.0-vr-dev`, `minSdk 32`/`targetSdk 34`, `hasCode=false`). Contiene `AndroidManifest.xml`,
-  `resources.arsc`, `lib/arm64-v8a/{libhorizon_android.so,libopenxr_loader.so,libstarling_java.so,libstarling_javac.so,libc++_shared.so}`,
+  `resources.arsc`, `lib/arm64-v8a/{libhorizon_android.so,libopenxr_loader.so,libhorizon_java.so,libhorizon_javac.so,libc++_shared.so}`,
   `assets/prepare-kit.zip` (fuentes/clases propias de exportadores Horizon/Starling) y `META-INF/`
   del firmante (`MANIFEST.MF`, `VRUSTCRA.SF`, `VRUSTCRA.RSA`); **sin `classes.dex`**, sin Java/Kotlin
   de Android ni JVM embebida, y sin jars/assets de Mojang. Repackaging provisional de `4d8d24f` (el
@@ -132,8 +132,8 @@ ver `DEVICE_TEST.md`.
   (148 816 681 bytes en el build verificado; `hasCode=false`, sin `classes.dex`, firmado con la
   clave debug pública) que arranca el juego en VR con T1b commiteado (`e6d8220`): boot/carga en
   estéreo, título y mundo con render por ojo. Incluye `assets/prepare-kit.zip` (fuentes/clases Java
-  propias de exportadores Horizon/Starling) y los lanzadores nativos `libstarling_java.so`/
-  `libstarling_javac.so` + `libc++_shared.so` (sin runtime Java embebido; el JDK 25 se descarga al
+  propias de exportadores Horizon/Starling) y los lanzadores nativos `libhorizon_java.so`/
+  `libhorizon_javac.so` + `libc++_shared.so` (sin runtime Java embebido; el JDK 25 se descarga al
   preparar), y no contiene jars ni assets de Mojang. Se reconstruirá otra vez tras los cambios en
   curso; las primitivas quad OpenXR ya están commiteadas (`5968efe`/`ec56744`), pero la integración
   de driver/UI/láser en `horizon-client` (T3b) sigue pendiente, igual que la interacción con

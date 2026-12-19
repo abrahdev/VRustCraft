@@ -1,14 +1,16 @@
 # Accounts on Android
 
+Horizon signs in inside the game with its own Microsoft app configuration (`HORIZON_MSA_CLIENT_ID` at run time or build time). Without a configured client ID the sign-in screen explains that the build has no app configured.
+
 Open the account button in the title screen to add or switch profiles. The choice
 is kept across restarts. Remove asks for confirmation and removes only that
 profile and its saved sign-in; worlds and other profiles stay in place.
 
-- **Microsoft** uses Starling's existing browser device-code sign-in. Follow the
-  browser's account creation link if you need a Microsoft account. Starling shows
-  the current sign-in stage after browser authorization and keeps the result
-  visible until **Done** is pressed. A Minecraft
-  Java entitlement is required for authenticated Microsoft play.
+- **Microsoft** uses the browser device-code sign-in (Horizon's own app
+  configuration). Follow the browser's account creation link if you need a
+  Microsoft account. Horizon shows the current sign-in stage after browser
+  authorization and keeps the result visible until **Done** is pressed. A
+  Minecraft Java entitlement is required for authenticated Microsoft play.
 - **Ely.by** accepts a username or email and password, with an optional six-digit
   two-factor code. **Log in** submits the form; **Show password** / **Hide password**
   controls only the visible password field. The code remains masked. **Register**
@@ -25,16 +27,16 @@ Skin Customization directs name changes to Accounts instead of editing the old
 offline alias.
 A failed sign-in or activation leaves the previous profile selected. Cancelling
 an in-flight sign-in prevents its late completion from replacing a later choice.
-**Game files** still opens Starling's existing resumable official-file download.
+**Game files** opens Horizon's resumable official-file download from Mojang's servers.
 
 Profile names, UUIDs, providers and the selection are stored as metadata in the
-app's private `accounts/accounts.json`. Refresh/access tokens use Starling's
-existing Android Keystore-backed sealed store. Passwords and two-factor codes
+app's private `accounts/accounts.json`. Refresh/access tokens use Horizon's
+Android Keystore-backed sealed store. Passwords and two-factor codes
 are used for one request and are not saved. Legacy Microsoft profiles and their
 existing secret keys remain readable. Equal UUIDs from different providers have
 separate secret keys and account status caches.
 
-A desktop explicitly using `STARLING_ACCOUNTS=1` uses the same menu; without a
+A desktop explicitly using `HORIZON_ACCOUNTS=1` uses the same menu; without a
 platform keystore its sign-in secrets remain in memory for that run. Normal
 launcher-managed desktop sessions keep their existing launch flow.
 
@@ -64,12 +66,12 @@ which the title screen's player also wears.
 
 Capes are not chosen here yet.
 
-On a fresh installation, **Set up Starling** offers Microsoft, Ely.by, offline
+On a fresh installation, **Set up Horizon** offers Microsoft, Ely.by, offline
 profiles and importing prepared files. Ely.by and offline forms use the setup's
 resource-independent card and Android keyboard: no game assets are needed to
 sign in. Registration, password visibility and optional 2FA are available there
 too. Errors retry the chosen provider; Cancel or Back returns to the choice.
 Microsoft's actual authorization stages are shown in setup as in the title menu.
 After authentication (or a saved offline name), downloading and preparation
-continue through Starling's existing installer. Ely.by does not grant Microsoft
+continue through Horizon's installer. Ely.by does not grant Microsoft
 server access or establish Minecraft ownership.

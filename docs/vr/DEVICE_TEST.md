@@ -61,7 +61,7 @@ incluye `assets/prepare-kit.zip` y lanzadores nativos para la preparación en el
 embebida).
 
 - [ ] El APK instala sin errores (paquete `dev.vrustcraft`, etiqueta `VRustCraft`, `hasCode=false`, sin
-      `classes.dex`; el APK lleva `prepare-kit.zip` propio y `libstarling_java.so`/`libstarling_javac.so`/`libc++_shared.so`,
+      `classes.dex`; el APK lleva `prepare-kit.zip` propio y `libhorizon_java.so`/`libhorizon_javac.so`/`libc++_shared.so`,
       sin Java/Kotlin de Android y sin runtime Java embebido) y aparece en **Biblioteca → Orígenes desconocidos**.
 - [ ] Al abrirlo, Horizon OS entra en modo inmersivo desde el primer frame; no hay panel 2D ni ventana
       oculta.
@@ -99,7 +99,7 @@ embebida).
   `c38fc76451f6d1528d05e2e7807714eaaa3788dae3f20d40c8001d53f0734357` (148 816 681 bytes; build
   actual verificado estáticamente, **volátil hasta el rebuild final tras los cambios en curso**).
 - Contenido esperado del APK Starling: `libhorizon_android.so`, `libopenxr_loader.so`,
-  `libstarling_java.so`, `libstarling_javac.so`, `libc++_shared.so`, `assets/prepare-kit.zip`,
+  `libhorizon_java.so`, `libhorizon_javac.so`, `libc++_shared.so`, `assets/prepare-kit.zip`,
   `META-INF/{MANIFEST.MF,VRUSTCRA.SF,VRUSTCRA.RSA}`, `AndroidManifest.xml`, `resources.arsc`; sin
   `classes.dex` ni jars/assets de Mojang.
 

@@ -658,6 +658,9 @@ impl Game<'_> {
 
     /// This APK's version where it is a test build, looked up once.
     fn perf_lab_test_build(&mut self) -> Option<String> {
+        if self.windowless_vr_active() {
+            return None;
+        }
         self.perf_lab
             .test_build
             .get_or_insert_with(test_build)

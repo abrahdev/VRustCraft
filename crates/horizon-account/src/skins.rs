@@ -11,7 +11,7 @@ use super::*;
 pub const ELY_SKINS: &str = "https://ely.by/skins";
 /// The largest PNG sent, as Horizon Android's import takes.
 pub const MAX_PNG: usize = 1024 * 1024;
-const BOUNDARY: &str = "starling-skin-upload-v1";
+const BOUNDARY: &str = "horizon-skin-upload-v1";
 
 /// The multipart form the Minecraft services take: the arms (`variant`), then the PNG.
 fn form(png: &[u8], slim: bool) -> Vec<u8> {
@@ -40,14 +40,14 @@ pub fn upload_skin(
     slim: bool,
 ) -> Result<Account, String> {
     if png.len() > MAX_PNG || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err("starling.skin.error.not_png".into());
+        return Err("horizon.skin.error.not_png".into());
     }
-    let (account, secrets) = session(ep, store, dir)?.ok_or("starling.skin.error.signed_out")?;
+    let (account, secrets) = session(ep, store, dir)?.ok_or("horizon.skin.error.signed_out")?;
     if account.key() != key {
-        return Err("starling.account.error.cancelled".into());
+        return Err("horizon.account.error.cancelled".into());
     }
     if account.provider != Provider::Microsoft {
-        return Err("starling.skin.error.ely_website".into());
+        return Err("horizon.skin.error.ely_website".into());
     }
     let request = bearer(
         agent().post(&format!("{}/minecraft/profile/skins", ep.minecraft)),
@@ -59,12 +59,12 @@ pub fn upload_skin(
     );
     match request.send_bytes(&form(png, slim)) {
         Ok(_) => {}
-        Err(ureq::Error::Status(400, _)) => return Err("starling.skin.error.refused".into()),
+        Err(ureq::Error::Status(400, _)) => return Err("horizon.skin.error.refused".into()),
         Err(ureq::Error::Status(401 | 403, _)) => {
-            return Err("starling.account.error.signin_again".into());
+            return Err("horizon.account.error.signin_again".into());
         }
-        Err(ureq::Error::Status(429, _)) => return Err("starling.skin.error.busy".into()),
-        Err(ureq::Error::Status(..)) => return Err("starling.skin.error.service".into()),
+        Err(ureq::Error::Status(429, _)) => return Err("horizon.skin.error.busy".into()),
+        Err(ureq::Error::Status(..)) => return Err("horizon.skin.error.service".into()),
         Err(ureq::Error::Transport(t)) => {
             return Err(format!(
                 "{UNREACHABLE}the Minecraft services ({}). Check your internet connection.",
@@ -74,7 +74,7 @@ pub fn upload_skin(
     }
     let renewed = profile(ep, secrets.access_token())?;
     if renewed.uuid != account.uuid {
-        return Err("starling.account.error.cancelled".into());
+        return Err("horizon.account.error.cancelled".into());
     }
     let _lock = account_lock();
     let mut list = Accounts::load(dir);
@@ -167,10 +167,8 @@ mod tests {
     struct Scratch(PathBuf);
     impl Scratch {
         fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "starling-skin-upload-{name}-{}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("horizon-skin-upload-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
@@ -246,16 +244,16 @@ mod tests {
         let (store, account) = signed_in(&scratch.0, Provider::Ely);
         assert_eq!(
             upload_skin(&ep, &store, &scratch.0, &account.key(), PNG, false).unwrap_err(),
-            "starling.skin.error.ely_website"
+            "horizon.skin.error.ely_website"
         );
         let (store, account) = signed_in(&scratch.0, Provider::Microsoft);
         assert_eq!(
             upload_skin(&ep, &store, &scratch.0, "offline:Notch", PNG, false).unwrap_err(),
-            "starling.account.error.cancelled"
+            "horizon.account.error.cancelled"
         );
         assert_eq!(
             upload_skin(&ep, &store, &scratch.0, &account.key(), b"GIF89a", false).unwrap_err(),
-            "starling.skin.error.not_png"
+            "horizon.skin.error.not_png"
         );
         assert!(seen.lock().unwrap().is_empty());
     }
@@ -267,7 +265,7 @@ mod tests {
         let (ep, _) = serve(vec![(400, json!({"errorMessage": "Invalid skin"}))]);
         assert_eq!(
             upload_skin(&ep, &store, &scratch.0, &account.key(), PNG, false).unwrap_err(),
-            "starling.skin.error.refused"
+            "horizon.skin.error.refused"
         );
         assert_eq!(
             Accounts::load(&scratch.0).selected().unwrap().skin,

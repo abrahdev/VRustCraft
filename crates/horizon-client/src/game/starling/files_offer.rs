@@ -122,6 +122,9 @@ fn density(w: f32, h: f32) -> f32 {
 impl Game<'_> {
     /// Once at start, then while the player is away in the setting.
     pub(super) fn poll_files_offer(&mut self) {
+        if self.windowless_vr_active() {
+            return;
+        }
         let offer = &mut self.files_offer;
         if !offer.started {
             offer.started = true;
@@ -154,6 +157,9 @@ impl Game<'_> {
     /// A folder button while the game folder is still in the app's private files, which no file
     /// manager opens: the offer again, turned down or not.
     pub(super) fn ask_files_offer(&mut self) {
+        if self.windowless_vr_active() {
+            return;
+        }
         let _ = std::fs::remove_file(declined());
         let offer = &mut self.files_offer;
         offer.stage = Some(if crate::android::file_access_allowed() {
@@ -165,6 +171,9 @@ impl Game<'_> {
     }
 
     pub(super) fn files_offer_shown(&self) -> Option<Card> {
+        if self.windowless_vr_active() {
+            return None;
+        }
         let offer = &self.files_offer;
         if let Some(stage) = offer.stage.filter(|_| self.title.is_some() || offer.asked) {
             return Some(Card::Folder(stage));

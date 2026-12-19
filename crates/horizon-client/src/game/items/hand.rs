@@ -365,8 +365,9 @@ impl Game<'_> {
         &self,
         range: &serde_json::Value,
     ) -> Option<Option<(usize, f64, [f64; 3])>> {
-        let eye = v3(self.eye_position()?);
-        let look = v3(super::view_vector(self.yaw, self.pitch));
+        let (eye, look) = self.aim()?;
+        let eye = v3(eye);
+        let look = v3(look);
         let reach = attack_reach(range, self.creative);
         let camera = self.remote_camera_id();
         let boxes: Vec<(usize, Aabb)> = (self.mobs.iter().enumerate())
@@ -776,8 +777,9 @@ impl Game<'_> {
             .or_else(|| self.held());
         let range = active.and_then(|stack| self.attack_range_component(stack));
         let spear = range.as_ref().and_then(|r| {
-            let eye = self.eye_position()?;
-            let look = super::view_vector(self.yaw, self.pitch);
+            let (eye, look) = self.aim()?;
+            let eye = v3(eye);
+            let look = v3(look);
             let reach = attack_reach(r, self.creative);
             let boxes = self.hittable_mob_boxes();
             let clip = |from: Vec3, to: Vec3| {
@@ -789,7 +791,7 @@ impl Game<'_> {
                     .map(|hit| Vec3::new(hit.point[0], hit.point[1], hit.point[2]))
             };
             let movement = self.known_player_movement();
-            reach_pick(&boxes, v3(eye), v3(look), movement, reach, clip)
+            reach_pick(&boxes, eye, look, movement, reach, clip)
         });
         let living = match spear {
             Some(distance) => distance,

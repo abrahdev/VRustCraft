@@ -1,18 +1,20 @@
-//! OpenXR-first runtime for Starling VR on Android.
+//! OpenXR-first runtime for VRustCraft on Android.
 //!
 //! Opens OpenXR through [`horizon_xr_gpu::XrRuntime`], creates the Vulkan-backed wgpu
 //! instance/device with [`create_wgpu_instance`]/[`create_wgpu_device_for_views`], creates the
-//! OpenXR session, stereo swapchain and frame driver, and builds windowless Starling
+//! OpenXR session, stereo swapchain and frame driver, and builds windowless Horizon
 //! renderers with [`horizon_client_render::gfx::Renderer::new_vr`] (no window: the OpenXR eye
 //! targets are the only render targets).
 //!
 //! [`VrPlatformState`] owns the XR/wgpu resources in the destruction order OpenXR and Vulkan
-//! require: actions and the frame driver (swapchain and session) before the wgpu device/queue,
-//! adapter, wgpu instance and finally the OpenXR runtime/instance. The caller drops its
-//! `Renderer` and `Game` before dropping this state.
+//! require: actions and the frame driver (its optional UI layer/swapchain before the stereo
+//! swapchain and session) before the wgpu device/queue, adapter, wgpu instance and finally the
+//! OpenXR runtime/instance. The caller drops its `Renderer` and `Game` before dropping this
+//! state.
 //!
-//! Remaining work after T1b: quad-layer UI/laser (T3), interaction with the world through
-//! hands/rays (T4), full locomotion/comfort (T2), setup/login flows and the 2D-to-VR handoff.
+//! T3b adds the head-locked 2D UI quad layer (`XrUiSwapchain` + `UiQuadLayer` in `VIEW` space)
+//! and its UI render path; the virtual keyboard/radial menu and full roomscale/hand world
+//! interaction (T4), locomotion/comfort (T2), setup/login and the 2D-to-VR handoff remain.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -21,8 +23,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use horizon_xr::VrConfig;
 use horizon_xr_gpu::{
-    EyeFrame, EyeTarget, FrameOutcome, XrFrameDriver, XrGpuError, XrRuntime, XrStereoSwapchain,
-    create_wgpu_device_for_views, create_wgpu_instance,
+    EyeFrame, EyeTarget, FrameOutcome, UiQuadLayer, UiQuadSpace, UiTarget, XrFrameDriver,
+    XrGpuError, XrRuntime, XrStereoSwapchain, XrUiSwapchain, create_wgpu_device_for_views,
+    create_wgpu_instance,
 };
 use wgpu::Features;
 
@@ -31,6 +34,10 @@ use super::input::HandPoses;
 use crate::gfx::{DisplayReading, FrameRequest, Renderer, VrGpuInit};
 use crate::graphics::{Graphics, GraphicsApi};
 use crate::hud::HudAtlas;
+use crate::vr::frame::{
+    VR_UI_HEIGHT, VR_UI_HEIGHT_M, VR_UI_QUAD_OFFSET, VR_UI_QUAD_ORIENTATION, VR_UI_WIDTH,
+    VR_UI_WIDTH_M,
+};
 
 const NO_GLINT: [u8; 4] = [0; 4];
 const NO_FORCEFIELD: [u8; 4] = [0; 4];
@@ -95,6 +102,59 @@ impl VrFrameDriver {
         )
     }
 
+    /// Like [`Self::run_frame_multi`], also driving the spatial UI quad layer installed with
+    /// [`Self::set_ui_layer`]: the frame's predicted display time is available to the input
+    /// hook and `draw_ui` renders the UI into the acquired [`UiTarget`].
+    pub fn run_frame_multi_ui<H, F, U>(
+        &mut self,
+        mut before_locate: H,
+        draw_views: F,
+        draw_ui: U,
+    ) -> Result<FrameOutcome, XrGpuError>
+    where
+        H: FnMut(&openxr::Session<openxr::Vulkan>, openxr::Time) -> Result<(), XrGpuError>,
+        F: FnMut(&[EyeFrame], &[EyeTarget<'_>]) -> Result<(), String>,
+        U: FnMut(&[EyeFrame], &UiTarget<'_>) -> Result<(), String>,
+    {
+        let frame_time = self.frame_time.clone();
+        self.inner.run_frame_multi_ui(
+            move |session, predicted_display_time| {
+                frame_time.set(Some(predicted_display_time));
+                let result = before_locate(session, predicted_display_time);
+                // Clear after the hook whether it consumed the time or failed early.
+                frame_time.set(None);
+                result
+            },
+            draw_views,
+            draw_ui,
+        )
+    }
+
+    pub fn set_ui_layer(
+        &mut self,
+        swapchain: XrUiSwapchain,
+        layer: UiQuadLayer,
+        space: UiQuadSpace,
+    ) -> Result<(), XrGpuError> {
+        self.inner.set_ui_layer(swapchain, layer, space)
+    }
+
+    pub fn ui_layer_is_usable(&self) -> bool {
+        self.inner.ui_layer_is_usable()
+    }
+
+    pub fn ui_swapchain(&self) -> Option<&XrUiSwapchain> {
+        self.inner.ui_swapchain()
+    }
+
+    pub fn ui_quad_layer(&self) -> Option<&UiQuadLayer> {
+        self.inner.ui_quad_layer()
+    }
+
+    pub fn ui_quad_space(&self) -> Option<UiQuadSpace> {
+        self.inner.ui_quad_space()
+    }
+
     pub fn poll_session_events(&mut self) -> Result<Option<FrameOutcome>, XrGpuError> {
         self.inner.poll_session_events()
     }
@@ -156,7 +216,7 @@ impl VrPlatformState {
             return Ok(None);
         }
         let app_info = openxr::ApplicationInfo {
-            application_name: "Starling VR",
+            application_name: "VRustCraft",
             application_version: 1,
             engine_name: "Horizon",
             engine_version: 1,
@@ -267,7 +327,7 @@ impl VrPlatformState {
             .as_ref()
             .map(VrActions::frame_time_slot)
             .unwrap_or_default();
-        let frame_driver = match XrFrameDriver::new(&runtime, session, swapchain) {
+        let mut frame_driver = match XrFrameDriver::new(&runtime, session, swapchain) {
             Ok(driver) => VrFrameDriver::new(driver, frame_time),
             Err(error) => {
                 // The failed driver construction dropped the session wrapper; destroy the action
@@ -285,6 +345,63 @@ impl VrPlatformState {
                 "VR: STAGE reference space unavailable, using LOCAL; floor/eye-height calibration is T2"
             );
         }
+        // Head-locked 2D UI quad layer: a fixed-resolution UI swapchain on the same OpenXR
+        // session/wgpu device as the eye swapchain, installed with a VIEW-space panel pose.
+        let ui_layer = match UiQuadLayer::from_quat_pos(
+            VR_UI_WIDTH_M,
+            VR_UI_HEIGHT_M,
+            VR_UI_QUAD_ORIENTATION,
+            VR_UI_QUAD_OFFSET,
+        ) {
+            Ok(layer) => layer,
+            Err(error) => {
+                drop(actions);
+                drop(frame_driver);
+                drop(session_handle);
+                return Err(format!("OpenXR UI quad layer: {error}"));
+            }
+        };
+        let ui_swapchain = match unsafe {
+            XrUiSwapchain::create(
+                &session_handle,
+                &device,
+                &adapter,
+                VR_UI_WIDTH,
+                VR_UI_HEIGHT,
+                horizon_xr_gpu::DEFAULT_UI_FORMAT,
+            )
+        } {
+            Ok(swapchain) => swapchain,
+            Err(error) => {
+                drop(actions);
+                drop(frame_driver);
+                drop(session_handle);
+                return Err(format!(
+                    "OpenXR UI swapchain {VR_UI_WIDTH}x{VR_UI_HEIGHT}: {error}"
+                ));
+            }
+        };
+        let ui_format = ui_swapchain.format();
+        if ui_format != format {
+            drop(ui_swapchain);
+            drop(actions);
+            drop(frame_driver);
+            drop(session_handle);
+            return Err(format!(
+                "OpenXR UI swapchain format {ui_format:?} does not match the eye renderer format {format:?}"
+            ));
+        }
+        let ui_log = format!(
+            "VR: UI layer {VR_UI_WIDTH}x{VR_UI_HEIGHT} ({ui_format:?}), {VR_UI_WIDTH_M}x{VR_UI_HEIGHT_M} m head-locked at z={} m (VIEW space)",
+            VR_UI_QUAD_OFFSET[2]
+        );
+        if let Err(error) = frame_driver.set_ui_layer(ui_swapchain, ui_layer, UiQuadSpace::View) {
+            drop(actions);
+            drop(frame_driver);
+            drop(session_handle);
+            return Err(format!("install OpenXR UI layer: {error}"));
+        }
+        log::info!("{ui_log}");
         if should_exit() {
             // Drop the driver/actions/session/device/runtime through the local drop order.
             drop(actions);
@@ -315,6 +432,14 @@ impl VrPlatformState {
 
     pub fn eye_size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// The flat UI quad texture size (pixels) when the UI layer is installed.
+    pub fn ui_size(&self) -> (u32, u32) {
+        self.frame_driver
+            .ui_swapchain()
+            .map(XrUiSwapchain::resolution)
+            .unwrap_or((VR_UI_WIDTH, VR_UI_HEIGHT))
     }
 
     /// The latest synchronized left/right aim and grip controller poses.
@@ -385,8 +510,31 @@ impl VrPlatformState {
     }
 
     /// Recreate the OpenXR swapchain at the same size/format after a `SwapchainState` failure
-    /// and install it in the frame driver (`XrFrameDriver::replace_swapchain`).
+    /// and install it in the frame driver (`XrFrameDriver::replace_swapchain`). When the UI
+    /// layer's swapchain is the unusable one, recreate it too on the same session/device with
+    /// the installed `UiQuadLayer` pose/size/space preserved (`XrFrameDriver::set_ui_layer`).
     pub fn recreate_swapchain(&mut self) -> Result<(), String> {
+        // Preserve the installed UI quad descriptor/space before replacing anything. Only
+        // recreate the UI swapchain when it exists and the driver marked it unusable.
+        let ui_recreate = if self.frame_driver.ui_swapchain().is_some()
+            && !self.frame_driver.ui_layer_is_usable()
+        {
+            let ui = self
+                .frame_driver
+                .ui_swapchain()
+                .expect("checked UI swapchain");
+            let layer = *self
+                .frame_driver
+                .ui_quad_layer()
+                .ok_or("UI swapchain installed without a quad layer")?;
+            let space = self
+                .frame_driver
+                .ui_quad_space()
+                .ok_or("UI swapchain installed without a quad space")?;
+            Some((ui.width(), ui.height(), ui.format(), layer, space))
+        } else {
+            None
+        };
         // SAFETY: `session_handle`, `device` and `adapter` all belong to the same live OpenXR
         // session/Vulkan device; the old swapchain is dropped after its replacement is installed.
         let replacement = unsafe {
@@ -407,11 +555,44 @@ impl VrPlatformState {
                 self.format, replacement.format
             ));
         }
+        let ui_replacement = match ui_recreate {
+            Some((width, height, format, layer, space)) => {
+                // SAFETY: same live session/Vulkan device as the stereo swapchain above.
+                let ui = unsafe {
+                    XrUiSwapchain::create(
+                        &self.session_handle,
+                        &self.device,
+                        &self.adapter,
+                        width,
+                        height,
+                        format,
+                    )
+                }
+                .map_err(|error| {
+                    format!("recreate OpenXR UI swapchain {width}x{height}: {error}")
+                })?;
+                if ui.format() != self.format {
+                    return Err(format!(
+                        "recreated OpenXR UI swapchain changed format {:?} -> {:?}",
+                        self.format,
+                        ui.format()
+                    ));
+                }
+                Some((ui, layer, space))
+            }
+            None => None,
+        };
         let old = self
             .frame_driver
             .replace_swapchain(replacement)
             .map_err(|error| format!("replace OpenXR swapchain: {error}"))?;
         drop(old);
+        if let Some((ui, layer, space)) = ui_replacement {
+            self.frame_driver
+                .set_ui_layer(ui, layer, space)
+                .map_err(|error| format!("reinstall OpenXR UI layer: {error}"))?;
+            log::info!("VR: recreated UI swapchain and reinstalled the quad layer");
+        }
         Ok(())
     }
 }

@@ -1241,6 +1241,8 @@ struct Game<'a> {
     pad: pad::Pads,
     /// The touch controls (game/touch.rs).
     touch: touch::Touch,
+    /// VR controller aim ray relative to the eyes (`vr/aim.rs`); `None` uses the view.
+    vr_aim: Option<crate::vr::aim::VrAim>,
     #[cfg(target_os = "android")]
     mobile: mobile_controls::MobileControls,
     /// What the player plays with: the touch controls show while it is the touch screen
@@ -2341,6 +2343,23 @@ fn view_vector(yaw: f32, pitch: f32) -> [f64; 3] {
     let (y, p) = (f64::from(yaw).to_radians(), f64::from(pitch).to_radians());
     [-y.sin() * p.cos(), -p.sin(), y.cos() * p.cos()]
 }
+/// Yaw and pitch in degrees of a view direction (game yaw turns right, pitch is positive
+/// looking down), with yaw continuous nearest `near_yaw`.
+fn rotation_of_dir(dir: [f64; 3], near_yaw: f32) -> (f32, f32) {
+    let [x, y, z] = dir;
+    let yaw = (-x).atan2(z).to_degrees() as f32;
+    let pitch = (-y).clamp(-1.0, 1.0).asin().to_degrees() as f32;
+    let turn = (yaw - near_yaw).rem_euclid(360.0);
+    let turn = if turn > 180.0 { turn - 360.0 } else { turn };
+    (near_yaw + turn, pitch)
+}
+/// Server block reach (`Player.isWithinBlockInteractionRange(pos, 1.0)`) at a hit point: the
+/// point must be no farther than `block_reach + 1.0` from the player's eyes. VR controller aim
+/// can start away from the eyes, so the server checks its own reach from the eyes.
+fn within_vr_block_reach(eye: [f64; 3], point: [f64; 3], block_reach: f64) -> bool {
+    let distance: [f64; 3] = std::array::from_fn(|i| point[i] - eye[i]);
+    distance.iter().map(|v| v * v).sum::<f64>() <= (block_reach + 1.0).powi(2)
+}
 /// `Level.canHaveWeather`: sky light, no ceiling, and not the End (the one
 /// level the rule names by id).
 fn level_can_have_weather(sky_light: bool, has_ceiling: bool, is_end: bool) -> bool {
@@ -2426,9 +2445,23 @@ impl Game<'_> {
             p.position.z,
         ])
     }
-    /// Where targeting starts and points: the eyes along the view. Every
-    /// crosshair target (blocks, fluids, entities, mod raycasts) is found
-    /// along this ray, so a tracked controller can stand in for it.
+    /// Sets or clears the VR controller aim ray (`None` restores the view/touch ray).
+    #[allow(
+        dead_code,
+        reason = "wired by the VR runtime frame loop in game/runtime/vr.rs"
+    )]
+    pub(crate) fn set_vr_aim(&mut self, aim: Option<crate::vr::aim::VrAim>) {
+        if self.vr_aim != aim {
+            // A cached hit of the current tick belongs to the previous ray.
+            self.tick_hit.set(None);
+            self.tick_mob = None;
+        }
+        self.vr_aim = aim;
+    }
+    /// Where targeting starts and points: the eyes along the view (head gaze), the tracked
+    /// VR controller's aim ray when set, or the tap-to-interact finger's ray. Every crosshair
+    /// target (blocks, fluids, entities, mod raycasts) is found along this ray, so a tracked
+    /// controller can stand in for it.
     fn aim(&self) -> Option<([f64; 3], [f64; 3])> {
         // Minecraft.pick: from the camera entity's eyes along its view
         // (LivingEntity.getViewYRot: the head's yaw).
@@ -2437,14 +2470,21 @@ impl Game<'_> {
             let eye = [x, y + f64::from(e.eye_height), z];
             return Some((eye, pick_view_vector(e.y_rot, e.x_rot)));
         }
+        if let Some(aim) = self.vr_aim {
+            let eye = self.eye_position()?;
+            return Some((aim.origin(eye), aim.direction()));
+        }
         let dir = self
             .touch_aim_dir()
             .unwrap_or_else(|| pick_view_vector(self.yaw, self.pitch));
         Some((self.eye_position()?, dir))
     }
     /// The look a use acts with (BlockPlaceContext's rotation) and the server
-    /// is told: the view's, or the finger's with tap to interact.
+    /// is told: the view's, the finger's with tap to interact, or the VR controller's aim.
     fn interaction_rotation(&self) -> (f32, f32) {
+        if let Some(aim) = self.vr_aim {
+            return rotation_of_dir(aim.direction(), self.yaw);
+        }
         self.touch_aim_rotation().unwrap_or((self.yaw, self.pitch))
     }
     /// `Player.blockInteractionRange`: the block pick's and mining's reach.
@@ -2606,11 +2646,18 @@ impl Game<'_> {
         // GameRenderer.pick: the block ray runs out to the larger of the two
         // interaction ranges; filterHitResult then drops a hit past the
         // block's.
-        self.clip_targeting_ray(origin, dir, self.block_reach.max(self.entity_reach))
+        let hit = self
+            .clip_targeting_ray(origin, dir, self.block_reach.max(self.entity_reach))
             .filter(|hit| {
                 let distance: [f64; 3] = std::array::from_fn(|i| hit.point[i] - origin[i]);
                 distance.iter().map(|v| v * v).sum::<f64>() <= self.block_reach.powi(2)
-            })
+            })?;
+        if self.vr_aim.is_some()
+            && !within_vr_block_reach(self.eye_position()?, hit.point, self.block_reach)
+        {
+            return None;
+        }
+        Some(hit)
     }
     /// The first block outline hit within `reach` along the unit `dir`.
     fn clip_ray(&self, origin: [f64; 3], dir: [f64; 3], reach: f64) -> Option<Hit> {
@@ -11030,6 +11077,7 @@ impl<'a> Game<'a> {
             last_input: now,
             pad: Default::default(),
             touch: Default::default(),
+            vr_aim: None,
             #[cfg(target_os = "android")]
             mobile: Default::default(),
             input_mode: horizon_client::input_mode::InputMode::first(cfg!(target_os = "android")),
@@ -12237,3 +12285,177 @@ mod sign_chain_tests;
 #[cfg(test)]
 #[path = "game/interface/tests/sign_use_tests.rs"]
 mod sign_use_tests;
+
+#[cfg(test)]
+mod vr_aim_tests {
+    use super::*;
+
+    #[test]
+    fn rotation_of_dir_matches_game_yaw_and_pitch() {
+        let (yaw, pitch) = rotation_of_dir([0.0, 0.0, 1.0], 0.0);
+        assert!(yaw.abs() < 1e-4 && pitch.abs() < 1e-4, "{yaw} {pitch}");
+        // Yaw 90 looks toward -X; yaw -90 looks toward +X.
+        let (yaw, pitch) = rotation_of_dir([-1.0, 0.0, 0.0], 0.0);
+        assert!(
+            (yaw - 90.0).abs() < 1e-4 && pitch.abs() < 1e-4,
+            "{yaw} {pitch}"
+        );
+        let (yaw, pitch) = rotation_of_dir([1.0, 0.0, 0.0], 0.0);
+        assert!(
+            (yaw + 90.0).abs() < 1e-4 && pitch.abs() < 1e-4,
+            "{yaw} {pitch}"
+        );
+        // Game pitch is positive looking down.
+        let (_, up) = rotation_of_dir([0.0, 1.0, 0.0], 0.0);
+        let (_, down) = rotation_of_dir([0.0, -1.0, 0.0], 0.0);
+        assert!(
+            (up + 90.0).abs() < 1e-3 && (down - 90.0).abs() < 1e-3,
+            "{up} {down}"
+        );
+
+        for (yaw, pitch) in [(37.0f32, 22.0f32), (-150.0, -35.0), (179.0, 70.0)] {
+            let dir = view_vector(yaw, pitch);
+            let (got_yaw, got_pitch) = rotation_of_dir(dir, 0.0);
+            assert!(
+                (got_yaw - yaw).abs() < 1e-3 && (got_pitch - pitch).abs() < 1e-3,
+                "{yaw}/{pitch} -> {got_yaw}/{got_pitch}"
+            );
+        }
+        // Yaw stays continuous nearest the reference yaw.
+        let (yaw, _) = rotation_of_dir(view_vector(10.0, 0.0), 350.0);
+        assert!((yaw - 370.0).abs() < 1e-3, "{yaw}");
+    }
+
+    #[test]
+    fn within_vr_block_reach_uses_the_server_eye_buffer() {
+        let eye = [1.0, 2.0, 3.0];
+        assert!(within_vr_block_reach(eye, [1.0, 2.0, 8.5], 4.5));
+        assert!(!within_vr_block_reach(eye, [1.0, 2.0, 8.5001], 4.5));
+        assert!(within_vr_block_reach(eye, [4.0, 2.0, 7.0], 4.0));
+        assert!(!within_vr_block_reach(eye, [4.0, 2.0, 7.0001], 4.0));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn vr_aim_steers_pick_entities_and_interaction_and_none_restores_the_view() {
+        use crate::vr::aim::VrAim;
+        use glam::DVec3;
+        use horizon_client::{chunk::Chunk, motion::PlayerMotion};
+        use horizon_core::position::ChunkPos;
+        use horizon_xr::VrHand;
+        use std::sync::Arc;
+
+        native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.build_registries();
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            game.block_ticks
+                .add_empty_chunk(ChunkPos::new(0, 0))
+                .unwrap();
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(4.5, 62.0, 4.5)).unwrap());
+            game.yaw = 0.0;
+            game.pitch = 0.0;
+            game.block_reach = 4.5;
+            game.entity_reach = 3.0;
+            let registry = game.pack.assets.registry;
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            let dirt = registry.default_state("minecraft:dirt").unwrap();
+            let air = registry.default_state("minecraft:air").unwrap();
+            // The viewed block ahead (+Z) and two vertically stacked blocks to the right (+X)
+            // that only the controller ray reaches.
+            game.world.set(4, 63, 7, stone).unwrap();
+            game.world.set(7, 63, 4, dirt).unwrap();
+            game.world.set(7, 62, 4, dirt).unwrap();
+
+            let eye = game.eye_position().unwrap();
+            assert_eq!(game.pick().expect("viewed stone").pos, [4, 63, 7]);
+
+            // Controller aims +X at the upper block, offset zero.
+            game.set_vr_aim(Some(VrAim {
+                offset: DVec3::ZERO,
+                dir: DVec3::X,
+                hand: VrHand::Right,
+            }));
+            assert_eq!(game.aim().unwrap(), (eye, [1.0, 0.0, 0.0]));
+            assert_eq!(game.pick().expect("controller upper block").pos, [7, 63, 4]);
+            let (yaw, pitch) = game.interaction_rotation();
+            assert!(
+                (yaw + 90.0).abs() < 1e-3 && pitch.abs() < 1e-3,
+                "{yaw} {pitch}"
+            );
+
+            // The controller origin adds its eye-relative offset (1 below the eyes), so the
+            // same +X direction hit box lands on the lower block.
+            let offset = DVec3::new(0.0, -1.0, 0.0);
+            game.set_vr_aim(Some(VrAim {
+                offset,
+                dir: DVec3::X,
+                hand: VrHand::Right,
+            }));
+            let (origin, dir) = game.aim().unwrap();
+            assert_eq!(origin, [eye[0], eye[1] - 1.0, eye[2]]);
+            assert_eq!(dir, [1.0, 0.0, 0.0]);
+            assert_eq!(game.pick().expect("controller lower block").pos, [7, 62, 4]);
+
+            // An entity along -Z is picked by the controller ray while the view looks +Z.
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombie")
+                .unwrap()
+                .clone();
+            game.mobs
+                .push(Mob::new(700, kind, Vec3::new(4.5, 62.0, 1.5), 0.0));
+            game.set_vr_aim(Some(VrAim {
+                offset: DVec3::ZERO,
+                dir: DVec3::NEG_Z,
+                hand: VrHand::Left,
+            }));
+            assert!(game.pick().is_none());
+            let mob = game.mob_hit().expect("mob on controller ray");
+            assert_eq!(mob.0, 0);
+            let expected = eye[2] - game.mobs[0].bounds().max_position().z;
+            assert!(
+                (mob.1 - expected).abs() < 1e-6,
+                "mob distance {} != {expected}",
+                mob.1
+            );
+            game.pick_tick_targets();
+            assert_eq!(game.tick_hit.get().unwrap().map(|h| h.pos), None);
+            assert!(game.tick_mob.flatten().is_some());
+            game.release_tick_targets();
+
+            // Clearing the aim returns to the head view and its interaction rotation.
+            game.set_vr_aim(None);
+            assert_eq!(game.aim().unwrap(), (eye, pick_view_vector(0.0, 0.0)));
+            assert_eq!(game.pick().expect("view restored").pos, [4, 63, 7]);
+            assert_eq!(game.interaction_rotation(), (0.0, 0.0));
+
+            // Server eye reach (block reach + 1.0) filters a VR hit that starts far from the
+            // eyes: the off-eye ray meets the block within controller reach, the eye does not.
+            game.mobs.clear();
+            game.world.set(4, 63, 7, air).unwrap();
+            game.world.set(7, 63, 4, air).unwrap();
+            game.world.set(7, 62, 4, air).unwrap();
+            game.player.as_mut().unwrap().position = Vec3::new(4.5, 62.0, 4.4);
+            game.world.set(4, 63, 10, stone).unwrap();
+            game.set_vr_aim(Some(VrAim {
+                offset: DVec3::new(0.0, 0.0, 1.5),
+                dir: DVec3::Z,
+                hand: VrHand::Right,
+            }));
+            let (origin, dir) = game.aim().unwrap();
+            assert!(
+                game.clip_targeting_ray(origin, dir, game.block_reach.max(game.entity_reach))
+                    .is_some(),
+                "the controller ray itself reaches the block"
+            );
+            assert!(
+                game.pick().is_none(),
+                "the server eye reach block_reach + 1.0 filters the far off-eye hit"
+            );
+        });
+    }
+}

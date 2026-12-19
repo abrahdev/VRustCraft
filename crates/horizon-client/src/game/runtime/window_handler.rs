@@ -53,7 +53,7 @@ impl Game<'_> {
 /// A key, a modifier, a click, the wheel, the pointer or the input method. Resize and close are
 /// not, so a person can still close the window. A modifier change counts: `reconcile` would
 /// release a Shift or Ctrl the run holds.
-/// `event`'s key without the modifiers held (winit's modifier supplement). Starling: Android's winit has
+/// `event`'s key without the modifiers held (winit's modifier supplement). Android's winit has
 /// none, and the logical key is the nearest; a function apart so `window_event`, which mods target, has no
 /// cfg in its body (horizon-mixins refuses one).
 fn key_without_modifiers(event: &winit::event::KeyEvent) -> winit::keyboard::Key {
@@ -66,6 +66,14 @@ fn key_without_modifiers(event: &winit::event::KeyEvent) -> winit::keyboard::Key
     {
         event.logical_key.clone()
     }
+}
+
+/// Whether the idle step polls Starling's launcher offers, mod catalog and update checks.
+/// Those belong to the flat Android path; the VR-first loop uses Horizon directly and leaves
+/// them out.
+#[cfg(any(target_os = "android", test))]
+fn polls_starling_launcher(windowless_vr: bool) -> bool {
+    !windowless_vr
 }
 
 fn is_input(event: &WindowEvent) -> bool {
@@ -344,7 +352,7 @@ impl Game<'_> {
             self.content_record = None;
         }
         #[cfg(target_os = "android")]
-        {
+        if polls_starling_launcher(self.windowless_vr_active()) {
             self.poll_files_offer();
             self.poll_update_offer();
             self.poll_native_builds();
@@ -643,5 +651,11 @@ mod tests {
             assert_eq!(held_focus(InputOrigin::User, false, &event), None);
             assert!(!locks_out(InputOrigin::User, true, &event));
         }
+    }
+
+    #[test]
+    fn vr_does_not_poll_starling_launcher_offers() {
+        assert!(polls_starling_launcher(false));
+        assert!(!polls_starling_launcher(true));
     }
 }
