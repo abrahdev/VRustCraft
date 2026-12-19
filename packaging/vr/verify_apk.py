@@ -4,6 +4,7 @@
 Checks the manifest, signature, native libraries and packaging without needing a headset:
 
     python3 packaging/vr/verify_apk.py target/vr/VRustCraft-0.1.0-probe-arm64-v8a.apk
+    python3 packaging/vr/verify_apk.py --variant starling target/vr/VRustCraft-0.2.0-vr-dev-arm64-v8a.apk
 """
 
 import argparse
@@ -18,18 +19,31 @@ from pathlib import Path
 
 BUILD_TOOLS = "35.0.0"
 ABI = "arm64-v8a"
-PACKAGE = "dev.vrustcraft.probe"
-VERSION_CODE = "1"
-VERSION_NAME = "0.1.0-probe"
 LOADER_SHA256 = "49a3cb45735a23e596711ba3127e407cd34a0ce2ed09dbd4f1d1839006b96d0f"
 # SHA-256 of the `CN=VRustCraft Debug` signer certificate used by build_vr_apk.py
 # (override with the explicit `--signer-sha256 HEX` flag for APKs signed with another debug key).
 SIGNER_CERT_SHA256 = "683163fb51386d1fdbae68c94c4e475e204ddeba13583b5eb7b4d81dc60b464d"
-ALLOWED_ENTRIES = {
-    "AndroidManifest.xml",
-    "resources.arsc",
-    "lib/arm64-v8a/libvr_probe.so",
-    "lib/arm64-v8a/libopenxr_loader.so",
+VARIANTS = {
+    "probe": {
+        "package": "dev.vrustcraft.probe",
+        "version_code": "1",
+        "version_name": "0.1.0-probe",
+        "lib_name": "vr_probe",
+        "require_internet": False,
+        "required_devices": ("quest3",),
+        "optional_native_libs": (),
+        "required_exports": (),
+    },
+    "starling": {
+        "package": "dev.vrustcraft",
+        "version_code": "2",
+        "version_name": "0.2.0-vr-dev",
+        "lib_name": "horizon_android",
+        "require_internet": True,
+        "required_devices": ("quest3", "quest3s", "quest2", "questpro"),
+        "optional_native_libs": ("libc++_shared.so",),
+        "required_exports": ("ANativeActivity_onCreate", "android_main"),
+    },
 }
 ALLOWED_META_INF = {
     "META-INF/MANIFEST.MF",
@@ -161,9 +175,24 @@ def find_readelf(sdk: Path):
     return None
 
 
+def has_defined_dynamic_symbol(readelf: Path, library: Path, symbol: str) -> bool:
+    out = run([readelf, "--dyn-syms", "--wide", library]).stdout
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 8 and parts[-1] == symbol and parts[6] != "UND":
+            return True
+    return False
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Static verification of a VRustCraft probe APK.")
+    parser = argparse.ArgumentParser(description="Static verification of a VRustCraft APK.")
     parser.add_argument("apk", help="path to the APK")
+    parser.add_argument(
+        "--variant",
+        choices=sorted(VARIANTS),
+        default="probe",
+        help="APK variant to verify: the F1 probe (default) or Starling VR-first",
+    )
     parser.add_argument(
         "--signer-sha256",
         default=SIGNER_CERT_SHA256,
@@ -172,6 +201,21 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9a-fA-F]{64}", args.signer_sha256):
         raise SystemExit("--signer-sha256 must be exactly 64 hexadecimal digits")
+    variant = VARIANTS[args.variant]
+    expected_package = variant["package"]
+    expected_version_code = variant["version_code"]
+    expected_version_name = variant["version_name"]
+    lib_filename = f"lib{variant['lib_name']}.so"
+    game_lib = f"lib/{ABI}/{lib_filename}"
+    loader = f"lib/{ABI}/libopenxr_loader.so"
+    required_entries = {
+        "AndroidManifest.xml",
+        "resources.arsc",
+        game_lib,
+        loader,
+    }
+    optional_entries = {f"lib/{ABI}/{name}" for name in variant["optional_native_libs"]}
+    allowed_entries = required_entries | optional_entries
     expected_signer = args.signer_sha256.lower()
     apk = Path(args.apk).resolve()
     if not apk.is_file():
@@ -197,8 +241,8 @@ def main():
     badging = run([aapt2, "dump", "badging", apk]).stdout
     check(
         "package id, versionCode and versionName",
-        f"package: name='{PACKAGE}' versionCode='{VERSION_CODE}' versionName='{VERSION_NAME}'"
-        in badging,
+        f"package: name='{expected_package}' versionCode='{expected_version_code}' "
+        f"versionName='{expected_version_name}'" in badging,
     )
     check("minSdk 32", "minSdkVersion:'32'" in badging)
     check("targetSdk 34", "targetSdkVersion:'34'" in badging)
@@ -272,6 +316,8 @@ def main():
         "OpenXR system permission",
         "org.khronos.openxr.permission.OPENXR_SYSTEM" in permissions,
     )
+    if variant["require_internet"]:
+        check("Internet permission", "android.permission.INTERNET" in permissions)
     headtracking = feature("android.hardware.vr.headtracking")
     check(
         "head tracking required",
@@ -288,9 +334,10 @@ def main():
     )
     supported_devices = metadata_value("com.oculus.supportedDevices")
     supported_tokens = supported_devices.split("|") if supported_devices else []
+    missing_devices = [d for d in variant["required_devices"] if d not in supported_tokens]
     check(
         "Quest devices declared",
-        "quest3" in supported_tokens,
+        not missing_devices,
         f"supportedDevices={supported_devices!r}",
     )
     check("NativeActivity declared", activity is not None)
@@ -298,7 +345,7 @@ def main():
         "NativeActivity library name",
         bool(activity)
         and any(
-            attr_is(m, "name", "android.app.lib_name") and attr_is(m, "value", "vr_probe")
+            attr_is(m, "name", "android.app.lib_name") and attr_is(m, "value", variant["lib_name"])
             for m in activity.descendants("meta-data")
         ),
     )
@@ -362,27 +409,34 @@ def main():
         infos = {info.filename: info for info in entries}
         names = set(infos)
         check("pure native APK (no classes.dex)", "classes.dex" not in names)
-        probe = f"lib/{ABI}/libvr_probe.so"
-        loader = f"lib/{ABI}/libopenxr_loader.so"
-        check("libvr_probe.so packaged", probe in names)
+        check(f"{lib_filename} packaged", game_lib in names)
         check("Khronos OpenXR loader packaged", loader in names)
-        missing_required = sorted(ALLOWED_ENTRIES - names)
+        missing_required = sorted(required_entries - names)
         check("required ZIP entries present", not missing_required, ", ".join(missing_required))
         unexpected = sorted(
             n
             for n in names
-            if n not in ALLOWED_ENTRIES and n not in ALLOWED_META_INF
+            if n not in allowed_entries and n not in ALLOWED_META_INF
         )
         check("ZIP entry allowlist", not unexpected, ", ".join(unexpected[:8]))
+        meta_inf = {n for n in names if n.startswith("META-INF/")}
+        check(
+            "signer META-INF entries exact",
+            meta_inf == ALLOWED_META_INF,
+            ", ".join(sorted(meta_inf)),
+        )
         stray_abis = [
             n
             for n in names
             if n.startswith("lib/") and not n.startswith(f"lib/{ABI}/")
         ]
         check("only arm64-v8a native libraries", not stray_abis, ", ".join(stray_abis[:4]))
+        native_entries = [game_lib, loader] + [
+            entry for entry in sorted(optional_entries) if entry in names
+        ]
         stored = all(
             name in infos and infos[name].compress_type == zipfile.ZIP_STORED
-            for name in (probe, loader)
+            for name in native_entries
         )
         check("native libraries stored uncompressed (16 KiB page aligned)", stored)
         forbidden = [
@@ -391,7 +445,8 @@ def main():
             if n.startswith("assets/") or n.endswith((".class", ".jar", ".mcworld", ".hmod"))
         ]
         check("no Mojang jars/assets", not forbidden, ", ".join(forbidden[:5]))
-        for name in (probe, loader):
+        needed_by_lib = {}
+        for name in native_entries:
             if name not in names:
                 continue
             data = zf.read(name)
@@ -405,6 +460,12 @@ def main():
                 )
             if readelf is None:
                 continue
+            if name == game_lib:
+                for symbol in variant["required_exports"]:
+                    check(
+                        f"{lib_filename} exports {symbol}",
+                        has_defined_dynamic_symbol(readelf, out, symbol),
+                    )
             hdr = run([readelf, "-h", out]).stdout
             check(f"{Path(name).name} machine AArch64", "AArch64" in hdr)
             program = run([readelf, "-l", out]).stdout
@@ -422,6 +483,7 @@ def main():
                 for line in dyn.splitlines()
                 if "(NEEDED)" in line
             ]
+            needed_by_lib[name] = needed
             print(f"  NEEDED {Path(name).name}: {', '.join(needed)}")
             missing = [
                 n
@@ -429,6 +491,20 @@ def main():
                 if n not in ALLOWED_SYSTEM_LIBS and f"lib/{ABI}/{n}" not in names
             ]
             check(f"{Path(name).name} dependencies resolved", not missing, ", ".join(missing))
+        for entry in sorted(optional_entries):
+            if entry not in names:
+                continue
+            basename = Path(entry).name
+            required_by = sorted(
+                Path(lib).name
+                for lib, needed in needed_by_lib.items()
+                if basename in needed
+            )
+            check(
+                f"{basename} only packaged when NEEDED",
+                bool(required_by),
+                ", ".join(required_by) if required_by else "no packaged library needs it",
+            )
 
     if failures:
         print(f"FAILED {len(failures)} check(s): {', '.join(failures)}")

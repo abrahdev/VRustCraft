@@ -28,6 +28,29 @@ Static checks (manifest categories, signature, ELF, loader, forbidden files):
 python3 packaging/vr/verify_apk.py target/vr/VRustCraft-0.1.0-probe-arm64-v8a.apk
 ```
 
+## Starling VR-first APK
+
+The same script also packages the real Starling game in VR-first mode (NativeActivity, no dex,
+`hasCode=false`) with the Khronos OpenXR loader:
+
+```sh
+python3 packaging/vr/build_vr_apk.py --variant starling   # libhorizon_android.so + APK
+python3 packaging/vr/verify_apk.py --variant starling target/vr/VRustCraft-0.2.0-vr-dev-arm64-v8a.apk
+```
+
+- Output: `target/vr/VRustCraft-0.2.0-vr-dev-arm64-v8a.apk` (package `dev.vrustcraft`, label
+  `VRustCraft`, versionName `0.2.0-vr-dev`, versionCode 2).
+- Contents: `AndroidManifest.xml`, `resources.arsc`, `lib/arm64-v8a/libhorizon_android.so`
+  (the `horizon-android` cdylib exporting `ANativeActivity_onCreate`/`android_main`), the OpenXR
+  loader, and the signer's `META-INF/*` (plus `libc++_shared.so` only if the ELF needs it).
+- The build uses the same pinned debug keystore (`vrustcraft-debug.keystore`, not for
+  distribution), flags `-Zbuild-std=std,panic_unwind`, `has-thread-local`, 16 KiB pages and
+  `llvm-strip --strip-unneeded`. `verify_apk.py --variant starling` checks the Starling manifest,
+  VR categories/permissions, `INTERNET`, Quest devices, exact ZIP allowlist/export symbols,
+  signer and ELF alignment.
+- No Quest device is available in this environment: the APK is verified statically, not run on a
+  headset. The manifest uses `minSdk 32`/`targetSdk 34` and ships no Minecraft data.
+
 ## Sideload on Quest 3
 
 1. Enable Developer Mode for the headset in the Meta Horizon mobile app and connect USB.

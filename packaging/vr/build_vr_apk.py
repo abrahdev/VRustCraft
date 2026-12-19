@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Build VRustCraft's OpenXR Android APK.
 
-    python3 packaging/vr/build_vr_apk.py                 # build vr-probe + APK
-    python3 packaging/vr/build_vr_apk.py --no-build      # package the library already built for --profile (skip cargo ndk)
-    python3 packaging/vr/build_vr_apk.py --install       # adb install -r the APK
+    python3 packaging/vr/build_vr_apk.py                      # build vr-probe + APK (default)
+    python3 packaging/vr/build_vr_apk.py --variant starling   # build Starling VR-first + APK
+    python3 packaging/vr/build_vr_apk.py --no-build           # package the library already built for --profile (skip cargo ndk)
+    python3 packaging/vr/build_vr_apk.py --install            # adb install -r the APK
 
 The APK declares the platform NativeActivity directly (``android:hasCode="false"``, no dex, no
-Java/Kotlin) and carries the Rust cdylib ``libvr_probe.so`` plus the Khronos OpenXR loader
-(``vendor/openxr``). It ships no Minecraft assets or binaries.
+Java/Kotlin) and carries either the F1 probe cdylib ``libvr_probe.so`` or Starling's
+``libhorizon_android.so``, plus the Khronos OpenXR loader (``vendor/openxr``). It ships no
+Minecraft assets or binaries.
 """
 
 import argparse
@@ -40,8 +42,52 @@ PLATFORM = "android-36"
 BUILD_TOOLS = "35.0.0"
 NDK = "28.2.13676358"
 
+STARLING_APPLICATION_ID = "dev.vrustcraft"
+STARLING_LABEL = "VRustCraft"
+STARLING_LIB_NAME = "horizon_android"
+STARLING_PACKAGE = "horizon-android"
+STARLING_VERSION_CODE = 2
+STARLING_VERSION_NAME = "0.2.0-vr-dev"
+
+VARIANTS = {
+    "probe": {
+        "application_id": APPLICATION_ID,
+        "label": LABEL,
+        "lib_name": LIB_NAME,
+        "cargo_package": PACKAGE,
+        "version_code": VERSION_CODE,
+        "version_name": VERSION_NAME,
+        "manifest": "AndroidManifest.xml",
+        "strip_flag": "--strip-debug",
+        "build_std": False,
+    },
+    "starling": {
+        "application_id": STARLING_APPLICATION_ID,
+        "label": STARLING_LABEL,
+        "lib_name": STARLING_LIB_NAME,
+        "cargo_package": STARLING_PACKAGE,
+        "version_code": STARLING_VERSION_CODE,
+        "version_name": STARLING_VERSION_NAME,
+        "manifest": "AndroidManifest.starling.xml",
+        "strip_flag": "--strip-unneeded",
+        "build_std": True,
+    },
+}
+
 PAGE_FLAGS = "-C link-arg=-Wl,-z,max-page-size=16384"
 BUILD_ID_FLAGS = "-C link-arg=-Wl,--build-id=sha1"
+# Same as packaging/android/build_apk.py: Android's pthread-key TLS runs out on the game's
+# thread_locals, so std is built with native thread-local storage (-Zbuild-std, RUSTC_BOOTSTRAP)
+# and linked with the NDK compiler runtime whose emutls object provides __emutls_get_address.
+TLS_FLAGS = "-Z has-thread-local=yes"
+BUILD_STD = "-Zbuild-std=std,panic_unwind"
+
+
+def variant_settings(variant: str) -> dict:
+    try:
+        return VARIANTS[variant]
+    except KeyError:
+        sys.exit(f"build_vr_apk: unknown variant {variant!r}")
 
 
 def sdk_dir() -> Path:
@@ -99,22 +145,52 @@ def cargo_target_dir() -> Path:
     return Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
 
 
-def build_library(profile: str, ndk: Path, sdk: Path):
+def emutls_runtime(ndk: Path) -> str:
+    """NDK compiler runtime whose emutls.c provides __emutls_get_address for TLS_FLAGS."""
+    clang = ndk / "toolchains" / "llvm" / "prebuilt" / "linux-x86_64" / "lib" / "clang"
+    found = sorted(clang.glob("*/lib/linux/libclang_rt.builtins-aarch64-android.a"))
+    if not found:
+        sys.exit(f"build_vr_apk: no libclang_rt.builtins-aarch64-android.a under {clang}")
+    path = found[-1].as_posix()
+    if " " in path:
+        sys.exit(f"build_vr_apk: {path} has a space, which RUSTFLAGS would split: move the NDK")
+    return path
+
+
+def build_library(variant: str, profile: str, ndk: Path, sdk: Path):
+    settings = variant_settings(variant)
     env = build_env(ndk, sdk)
     if shutil.which("cargo-ndk", path=env["PATH"]) is None:
         sys.exit("build_vr_apk: cargo-ndk is required (cargo install cargo-ndk --locked)")
+    build_args = []
+    if settings["build_std"]:
+        env["RUSTFLAGS"] = " ".join(
+            x for x in (env["RUSTFLAGS"], TLS_FLAGS, f"-C link-arg={emutls_runtime(ndk)}") if x
+        )
+        env["RUSTC_BOOTSTRAP"] = "1"
+        # Matches packaging/android/build_apk.py: keep incremental compilation out of the symbol
+        # hashes of the workspace crates, wherever the build runs.
+        env["CARGO_INCREMENTAL"] = "0"
+        sysroot = subprocess.check_output(
+            ["rustc", "--print", "sysroot"], cwd=ROOT, text=True, env=env
+        ).strip()
+        if not (Path(sysroot) / "lib" / "rustlib" / "src" / "rust" / "library").is_dir():
+            sys.exit("build_vr_apk: the Rust toolchain has no rust-src, which the std build needs: "
+                     "rustup component add rust-src")
+        build_args.append(BUILD_STD)
+    build_args += ["--profile", profile, "-p", settings["cargo_package"]]
     # The dependency tree is shared with Starling; avoid a concurrent build holding Cargo's lock
     # for the same target directory.
     run(
         "cargo", "ndk", "-t", ABI, "--platform", str(MIN_SDK),
-        "build", "--profile", profile, "-p", PACKAGE,
+        "build", *build_args,
         cwd=ROOT, env=env,
     )
 
 
-def library_path(profile: str) -> Path:
+def library_path(lib_name: str, profile: str) -> Path:
     out_dir = {"dev": "debug", "quick": "quick", "fast": "fast", "release": "release"}.get(profile, profile)
-    return cargo_target_dir() / TRIPLE / out_dir / f"lib{LIB_NAME}.so"
+    return cargo_target_dir() / TRIPLE / out_dir / f"lib{lib_name}.so"
 
 
 def read_needed(ndk: Path, library: Path) -> list[str]:
@@ -127,35 +203,56 @@ def read_needed(ndk: Path, library: Path) -> list[str]:
     return needed
 
 
-def strip_library(ndk: Path, src: Path, dst: Path):
+def check_emutls_resolved(ndk: Path, library: Path):
+    nm = tool(ndk / "toolchains" / "llvm" / "prebuilt" / "linux-x86_64" / "bin", "llvm-nm")
+    out = subprocess.check_output([str(nm), "-D", "--undefined-only", str(library)], text=True)
+    if "__emutls_get_address" in out.split():
+        sys.exit(
+            f"build_vr_apk: {library.name} leaves __emutls_get_address undefined, and no phone "
+            "defines it"
+        )
+
+
+def strip_library(ndk: Path, src: Path, dst: Path, strip_flag: str):
     strip = tool(ndk / "toolchains" / "llvm" / "prebuilt" / "linux-x86_64" / "bin", "llvm-strip")
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src, dst)
-    run(strip, "--strip-debug", dst)
+    run(strip, strip_flag, dst)
 
 
-def write_manifest(out: Path, application_id: str, label: str) -> Path:
-    manifest = (HERE / "AndroidManifest.xml").read_text(encoding="utf-8")
+def write_manifest(out: Path, template: str, application_id: str, label: str,
+                   lib_name: str) -> Path:
+    source = HERE / template
+    if not source.is_file():
+        sys.exit(f"build_vr_apk: manifest template {source} not found")
+    manifest = source.read_text(encoding="utf-8")
     manifest = manifest.replace("@APPLICATION_ID@", application_id).replace("@LABEL@", label)
-    manifest = manifest.replace("@LIB_NAME@", LIB_NAME)
+    manifest = manifest.replace("@LIB_NAME@", lib_name)
     path = out / "AndroidManifest.xml"
     path.write_text(manifest, encoding="utf-8")
     return path
 
 
 def package_apk(profile: str, out: Path, sdk: Path, ndk: Path, env: dict,
-                application_id: str, label: str) -> Path:
+                variant: str, application_id: str, label: str) -> Path:
+    settings = variant_settings(variant)
+    lib_name = settings["lib_name"]
+    version_code = settings["version_code"]
+    version_name = settings["version_name"]
     build_tools = sdk / "build-tools" / BUILD_TOOLS
     android_jar = sdk / "platforms" / PLATFORM / "android.jar"
     out.mkdir(parents=True, exist_ok=True)
 
-    src_lib = library_path(profile)
+    src_lib = library_path(lib_name, profile)
     if not src_lib.is_file():
         sys.exit(f"build_vr_apk: {src_lib} not found; run without --no-build first")
     staged = out / "lib" / ABI
     shutil.rmtree(out / "lib", ignore_errors=True)
     staged.mkdir(parents=True)
-    strip_library(ndk, src_lib, staged / f"lib{LIB_NAME}.so")
+    staged_lib = staged / f"lib{lib_name}.so"
+    strip_library(ndk, src_lib, staged_lib, settings["strip_flag"])
+    if settings["build_std"]:
+        check_emutls_resolved(ndk, staged_lib)
 
     vendor = HERE / "vendor" / "openxr" / "libopenxr_loader.so"
     if not vendor.is_file():
@@ -166,16 +263,16 @@ def package_apk(profile: str, out: Path, sdk: Path, ndk: Path, env: dict,
     shutil.copyfile(vendor, staged / "libopenxr_loader.so")
 
     # Rust's Android std needs no shared libc++; copy it only if a dependency asks for it.
-    needed = read_needed(ndk, staged / f"lib{LIB_NAME}.so")
+    needed = read_needed(ndk, staged_lib)
     if "libc++_shared.so" in needed:
         sysroot = ndk / "toolchains" / "llvm" / "prebuilt" / "linux-x86_64" / "sysroot"
         libcxx = sysroot / "usr" / "lib" / "aarch64-linux-android" / "libc++_shared.so"
         if not libcxx.is_file():
-            sys.exit("build_vr_apk: libvr_probe.so needs libc++_shared.so but it is not in the NDK")
+            sys.exit(f"build_vr_apk: lib{lib_name}.so needs libc++_shared.so but it is not in the NDK")
         shutil.copyfile(libcxx, staged / "libc++_shared.so")
     print("build_vr_apk: NEEDED", needed, flush=True)
 
-    manifest = write_manifest(out, application_id, label)
+    manifest = write_manifest(out, settings["manifest"], application_id, label, lib_name)
     base = out / "base.apk"
     base.unlink(missing_ok=True)
     run(
@@ -183,7 +280,7 @@ def package_apk(profile: str, out: Path, sdk: Path, ndk: Path, env: dict,
         "--manifest", manifest,
         "-I", android_jar,
         "--min-sdk-version", str(MIN_SDK), "--target-sdk-version", str(TARGET_SDK),
-        "--version-code", str(VERSION_CODE), "--version-name", VERSION_NAME,
+        "--version-code", str(version_code), "--version-name", version_name,
         env=env,
     )
 
@@ -200,7 +297,7 @@ def package_apk(profile: str, out: Path, sdk: Path, ndk: Path, env: dict,
     keystore = DEBUG_KEYSTORE
     if not keystore.is_file():
         sys.exit(f"build_vr_apk: missing debug keystore {keystore}")
-    final = out / f"VRustCraft-{VERSION_NAME}-{ABI}.apk"
+    final = out / f"VRustCraft-{version_name}-{ABI}.apk"
     final.unlink(missing_ok=True)
     run(
         tool(build_tools, "apksigner"), "sign",
@@ -218,23 +315,34 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", default="quick", help="Cargo profile (default: quick)")
     parser.add_argument(
+        "--variant",
+        choices=sorted(VARIANTS),
+        default="probe",
+        help="APK to build: the F1 probe (default) or Starling VR-first",
+    )
+    parser.add_argument(
         "--no-build",
         action="store_true",
         help="skip cargo ndk and package the library already built for --profile",
     )
     parser.add_argument("--install", action="store_true", help="adb install -r the APK")
-    parser.add_argument("--application-id", default=APPLICATION_ID)
-    parser.add_argument("--label", default=LABEL)
+    parser.add_argument("--application-id", default=None, help="override the variant's application id")
+    parser.add_argument("--label", default=None, help="override the variant's label")
     parser.add_argument("--out", default=str(cargo_target_dir() / "vr"))
     args = parser.parse_args()
 
+    settings = variant_settings(args.variant)
     sdk = sdk_dir()
     ndk = ndk_dir(sdk)
     env = build_env(ndk, sdk)
     if not args.no_build:
-        build_library(args.profile, ndk, sdk)
+        build_library(args.variant, args.profile, ndk, sdk)
     out = Path(args.out)
-    apk = package_apk(args.profile, out, sdk, ndk, env, args.application_id, args.label)
+    apk = package_apk(
+        args.profile, out, sdk, ndk, env, args.variant,
+        args.application_id or settings["application_id"],
+        args.label or settings["label"],
+    )
     if args.install:
         adb = shutil.which("adb") or sys.exit("build_vr_apk: adb not found")
         run(adb, "install", "-r", apk, env=env)
