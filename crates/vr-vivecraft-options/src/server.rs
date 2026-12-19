@@ -107,7 +107,10 @@ impl ServerOverrides {
     /// Apply one `SETTING_OVERRIDE` string pair.
     ///
     /// Unknown setting names and unknown sub-keys are ignored, matching the
-    /// packet handler. A known key with a malformed value is an error.
+    /// packet handler. A known key with a malformed value is an error (the
+    /// Java packet handler catches and logs this per pair); use
+    /// [`ServerOverrides::apply_entries`] to process a whole packet without
+    /// stopping at the first bad entry.
     pub fn apply_entry(&mut self, key: &str, value: &str) -> Result<(), ServerOverrideError> {
         let (name, sub_key) = match key.split_once('.') {
             Some((name, sub_key)) => (name, Some(sub_key)),
@@ -148,6 +151,28 @@ impl ServerOverrides {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Apply every `SETTING_OVERRIDE` pair in a packet, continuing after bad
+    /// entries like Java's try/catch loop in `ClientPacketListener` (which
+    /// logs the exception and keeps processing later pairs). Returns the
+    /// collected errors for the caller to log.
+    pub fn apply_entries<'a, I>(&mut self, entries: I) -> Vec<ServerOverrideError>
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
+        let mut errors = Vec::new();
+        for (key, value) in entries {
+            if let Err(error) = self.apply_entry(key, value) {
+                errors.push(error);
+            }
+        }
+        errors
+    }
+
+    /// Slice convenience wrapper around [`ServerOverrides::apply_entries`].
+    pub fn apply_packet(&mut self, entries: &[(&str, &str)]) -> Vec<ServerOverrideError> {
+        self.apply_entries(entries.iter().copied())
     }
 
     /// Effective `limitedTeleport` value.
@@ -193,7 +218,7 @@ impl ServerOverrides {
     /// defaults in `ServerOverrides.Setting.getValueMin/Max`.
     pub fn world_scale(&self, settings: &VrSettings) -> f32 {
         let value = self.world_scale.unwrap_or(settings.world_scale);
-        let min = self.world_scale_min.unwrap_or(f32::MIN_POSITIVE);
+        let min = self.world_scale_min.unwrap_or(java_float_min_value());
         let max = self.world_scale_max.unwrap_or(f32::MAX);
         clamp_java(value, min, max)
     }
@@ -238,12 +263,18 @@ fn clamp_java_i32(value: i32, min: i32, max: i32) -> i32 {
     }
 }
 
+/// Java `Float.MIN_VALUE`: the smallest positive subnormal `f32`
+/// (`f32::from_bits(1)`), not Rust's `f32::MIN_POSITIVE` (smallest normal).
+const fn java_float_min_value() -> f32 {
+    f32::from_bits(1)
+}
+
 /// Java's `Setting.getValue()` clamps integer options with
 /// `(int)getValueMin()` / `(int)getValueMax()`, whose defaults are
 /// `(int)Float.MIN_VALUE` (0) and `(int)Float.MAX_VALUE` (`i32::MAX`).
 /// Rust's `f32 as i32` matches Java's truncating, saturating cast.
 fn clamp_int_override(value: i32, min: Option<f32>, max: Option<f32>) -> i32 {
-    let min = min.unwrap_or(f32::MIN_POSITIVE) as i32;
+    let min = min.unwrap_or(java_float_min_value()) as i32;
     let max = max.unwrap_or(f32::MAX) as i32;
     clamp_java_i32(value, min, max)
 }
@@ -405,6 +436,37 @@ mod tests {
             Err(ServerOverrideError::InvalidValue { .. })
         ));
         assert_eq!(overrides.teleport_limit_up_max, None);
+    }
+
+    #[test]
+    fn packet_continues_after_bad_entries_like_java() {
+        let mut overrides = ServerOverrides::default();
+        let errors = overrides.apply_packet(&[
+            ("limitedTeleport.min", "0"),
+            ("worldScale.max", "NaN"),
+            ("teleportLimitUp", "5"),
+            ("worldScale", "2.5"),
+            ("worldScale.min", "Infinity"),
+            ("limitedTeleport", "false"),
+            ("teleportLimitUp.max", "9"),
+            ("teleportLimitDown", "-1"),
+        ]);
+        assert_eq!(errors.len(), 3);
+        assert_eq!(overrides.teleport_limit_up, Some(5));
+        assert_eq!(overrides.teleport_limit_up_max, Some(9.0));
+        assert_eq!(overrides.world_scale, Some(2.5));
+        assert_eq!(overrides.limited_teleport, Some(false));
+        assert_eq!(overrides.teleport_limit_down, Some(-1));
+    }
+
+    #[test]
+    fn default_world_scale_min_uses_java_float_min_value() {
+        let mut overrides = ServerOverrides::default();
+        let settings = VrSettings::default();
+        let tiny: f32 = "1e-40".parse().unwrap();
+        assert!(tiny > f32::from_bits(1) && tiny < f32::MIN_POSITIVE);
+        overrides.apply_entry("worldScale", "1e-40").unwrap();
+        assert_eq!(overrides.world_scale(&settings), tiny);
     }
 
     #[test]

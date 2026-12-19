@@ -94,6 +94,9 @@ pub struct ProfileStore {
     pub selected_profile: String,
     #[serde(rename = "Profiles")]
     pub profiles: BTreeMap<String, ProfileData>,
+    /// Unknown top-level JSON keys preserved from Java's `jsonConfigRoot`.
+    #[serde(flatten)]
+    pub extra_root: BTreeMap<String, Value>,
 }
 
 impl Default for ProfileStore {
@@ -103,6 +106,7 @@ impl Default for ProfileStore {
         Self {
             selected_profile: DEFAULT_PROFILE.to_owned(),
             profiles,
+            extra_root: BTreeMap::new(),
         }
     }
 }
@@ -153,10 +157,16 @@ impl ProfileStore {
             .unwrap_or(DEFAULT_PROFILE)
             .to_owned();
         profiles.entry(DEFAULT_PROFILE.to_owned()).or_default();
+        let extra_root = root
+            .iter()
+            .filter(|(key, _)| !matches!(key.as_str(), "selectedProfile" | "Profiles"))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
 
         Self {
             selected_profile: selected,
             profiles,
+            extra_root,
         }
     }
 
@@ -321,14 +331,15 @@ impl ProfileStore {
     }
 
     /// Apply a profile's `Vr` set to an existing settings object.
+    ///
+    /// Matches Java `ProfileManager.getProfileSet`: a missing or empty
+    /// selected profile yields an empty map, so missing fields retain their
+    /// current values and existing fields are re-applied over `settings`.
     pub fn apply_profile_to_settings(
         &self,
         profile: &str,
         settings: &mut VrSettings,
     ) -> Result<LoadReport, ProfileError> {
-        if !self.profile_exists(profile) {
-            return Err(ProfileError::ProfileNotFound(profile.to_owned()));
-        }
         let map = self.get_vr_map(profile);
         Ok(settings.apply_config_pairs(&map))
     }
@@ -341,6 +352,13 @@ impl ProfileStore {
         let mut settings = VrSettings::default();
         let report = self.apply_profile_to_settings(profile, &mut settings)?;
         Ok((settings, report))
+    }
+
+    /// Re-apply a profile's `Vr` set to existing settings (`VRSettings.loadAll`):
+    /// keys absent from a partial profile keep their current value.
+    pub fn load_vr_settings_into(&self, profile: &str, settings: &mut VrSettings) -> LoadReport {
+        let map = self.get_vr_map(profile);
+        settings.apply_config_pairs(&map)
     }
 
     /// Save settings to a profile, preserving unknown keys already present
@@ -486,12 +504,68 @@ mod tests {
     }
 
     #[test]
-    fn load_vr_settings_rejects_missing_profile() {
+    fn load_vr_settings_missing_profile_uses_empty_map() {
         let store = ProfileStore::new();
-        assert_eq!(
-            store.load_vr_settings("nope").unwrap_err(),
-            ProfileError::ProfileNotFound("nope".to_owned())
+        let (settings, report) = store.load_vr_settings("nope").unwrap();
+        assert_eq!(settings, VrSettings::default());
+        assert!(report.applied.is_empty());
+        assert!(report.unknown.is_empty());
+        assert!(report.errors.is_empty());
+
+        let store = ProfileStore::parse_lenient(r#"{"selectedProfile":"Missing","Profiles":{}}"#);
+        let (settings, report) = store
+            .load_vr_settings(store.current_profile_name())
+            .unwrap();
+        assert_eq!(settings, VrSettings::default());
+        assert!(report.applied.is_empty());
+    }
+
+    #[test]
+    fn load_vr_settings_into_preserves_fields_absent_from_partial_profile() {
+        let mut store = ProfileStore::new();
+        store.set_vr_map(
+            "Default",
+            BTreeMap::from([
+                ("seated".to_owned(), "true".to_owned()),
+                ("worldScale".to_owned(), "2.5".to_owned()),
+            ]),
         );
+        let mut settings = VrSettings::default();
+        settings.hud_scale = 1.5;
+        settings.vr_quick_commands[0] = "/keep".to_owned();
+        let report = store.load_vr_settings_into("Default", &mut settings);
+        assert!(report.errors.is_empty());
+        assert!(report.unknown.is_empty());
+        assert!(settings.seated);
+        assert_eq!(settings.world_scale, 2.5);
+        assert_eq!(settings.hud_scale, 1.5);
+        assert_eq!(settings.vr_quick_commands[0], "/keep");
+    }
+
+    #[test]
+    fn unknown_root_keys_are_preserved_on_roundtrip() {
+        let json = r#"{
+            "selectedProfile": "Default",
+            "Profiles": {"Default": {}},
+            "extraObject": {"a": 1},
+            "futureRootKey": "keep-me"
+        }"#;
+        let mut store = ProfileStore::parse_lenient(json);
+        assert_eq!(store.extra_root.len(), 2);
+        assert!(store.extra_root.contains_key("extraObject"));
+        assert_eq!(
+            store.extra_root.get("futureRootKey"),
+            Some(&Value::String("keep-me".to_owned()))
+        );
+        let saved = store.to_json_string().unwrap();
+        assert!(saved.contains("\"futureRootKey\""));
+        let reparsed = ProfileStore::parse_lenient(&saved);
+        assert_eq!(reparsed, store);
+        let strict = ProfileStore::from_json_str(json).unwrap();
+        assert_eq!(strict, store);
+        store.extra_root.clear();
+        let cleared = ProfileStore::parse_lenient(&store.to_json_string().unwrap());
+        assert!(cleared.extra_root.is_empty());
     }
 
     #[test]

@@ -38,11 +38,12 @@ impl Vec3 {
     }
 
     /// Parse the comma-separated config form `x,y,z`.
+    ///
+    /// Matches Java `value.split(",")`: trailing empty fields are discarded
+    /// and extra fields after the third are ignored.
     pub fn parse_csv(value: &str) -> Result<Self, String> {
-        let parts: Vec<&str> = value.split(',').collect();
-        if parts.len() != 3 {
-            return Err(format!("expected 3 comma-separated floats, got {value:?}"));
-        }
+        let parts = split_csv_fields(value, 3)
+            .ok_or_else(|| format!("expected at least 3 comma-separated floats, got {value:?}"))?;
         Ok(Self {
             x: parse_component(parts[0])?,
             y: parse_component(parts[1])?,
@@ -167,11 +168,12 @@ impl Quaternion {
     }
 
     /// Parse the comma-separated config form `w,x,y,z`.
+    ///
+    /// Matches Java `value.split(",")`: trailing empty fields are discarded
+    /// and extra fields after the fourth are ignored.
     pub fn parse_csv(value: &str) -> Result<Self, String> {
-        let parts: Vec<&str> = value.split(',').collect();
-        if parts.len() != 4 {
-            return Err(format!("expected 4 comma-separated floats, got {value:?}"));
-        }
+        let parts = split_csv_fields(value, 4)
+            .ok_or_else(|| format!("expected at least 4 comma-separated floats, got {value:?}"))?;
         Ok(Self {
             w: parse_component(parts[0])?,
             x: parse_component(parts[1])?,
@@ -208,13 +210,13 @@ impl RgbColor {
     }
 
     /// Parse the comma-separated config form `r,g,b` with channels in `0..=255`.
+    ///
+    /// Matches Java `value.split(",")`: trailing empty fields are discarded
+    /// and extra fields after the third are ignored.
     pub fn parse_csv(value: &str) -> Result<Self, String> {
-        let parts: Vec<&str> = value.split(',').collect();
-        if parts.len() != 3 {
-            return Err(format!(
-                "expected 3 comma-separated channels, got {value:?}"
-            ));
-        }
+        let parts = split_csv_fields(value, 3).ok_or_else(|| {
+            format!("expected at least 3 comma-separated channels, got {value:?}")
+        })?;
         Ok(Self {
             r: parse_channel(parts[0])?,
             g: parse_channel(parts[1])?,
@@ -239,9 +241,23 @@ fn parse_component(part: &str) -> Result<f32, String> {
     part.parse().map_err(|_| format!("invalid float {part:?}"))
 }
 
-/// Format a float the way Java's `Float.toString`/`Double.toString` does for
-/// ordinary config values: whole finite values keep a trailing `.0` and
-/// non-finite values use Java's `NaN`, `Infinity` and `-Infinity` spellings.
+/// Java `String.split(",")` (limit 0): discard trailing empty fields, then
+/// take the first `count` fields; fewer fields are an error.
+fn split_csv_fields(value: &str, count: usize) -> Option<Vec<&str>> {
+    let mut parts: Vec<&str> = value.split(',').collect();
+    while parts.last() == Some(&"") {
+        parts.pop();
+    }
+    if parts.len() < count {
+        return None;
+    }
+    parts.truncate(count);
+    Some(parts)
+}
+
+/// Format a float like Java's `Float.toString`: decimal notation for
+/// `1e-3 <= |x| < 1e7` (whole values keep `.0`) and `d.dddE±n` otherwise,
+/// with Java's `NaN`, `Infinity` and `-Infinity` spellings for non-finites.
 pub fn format_float(value: f32) -> String {
     if value.is_nan() {
         "NaN".to_owned()
@@ -249,14 +265,18 @@ pub fn format_float(value: f32) -> String {
         "Infinity".to_owned()
     } else if value == f32::NEG_INFINITY {
         "-Infinity".to_owned()
-    } else if value == value.trunc() && value.abs() < 10_000_000.0 {
-        format!("{value:.1}")
+    } else if value == 0.0 {
+        if value.is_sign_negative() {
+            "-0.0".to_owned()
+        } else {
+            "0.0".to_owned()
+        }
     } else {
-        format!("{value:?}")
+        format_java_scientific(&format!("{:e}", value.abs()), value.is_sign_negative())
     }
 }
 
-/// Format a double with the same whole-value and non-finite rules as
+/// Format a double with the same Java `Double.toString` notation rules as
 /// [`format_float`].
 pub fn format_double(value: f64) -> String {
     if value.is_nan() {
@@ -265,11 +285,46 @@ pub fn format_double(value: f64) -> String {
         "Infinity".to_owned()
     } else if value == f64::NEG_INFINITY {
         "-Infinity".to_owned()
-    } else if value == value.trunc() && value.abs() < 10_000_000.0 {
-        format!("{value:.1}")
+    } else if value == 0.0 {
+        if value.is_sign_negative() {
+            "-0.0".to_owned()
+        } else {
+            "0.0".to_owned()
+        }
     } else {
-        format!("{value:?}")
+        format_java_scientific(&format!("{:e}", value.abs()), value.is_sign_negative())
     }
+}
+
+fn format_java_scientific(scientific: &str, negative: bool) -> String {
+    let (mantissa, exponent) = scientific
+        .split_once('e')
+        .expect("scientific formatting always contains an exponent");
+    let exponent: i32 = exponent
+        .parse()
+        .expect("scientific formatting always has an integer exponent");
+    let body = if (-3..7).contains(&exponent) {
+        let digits: String = mantissa.chars().filter(|ch| *ch != '.').collect();
+        let decimal_pos = 1 + exponent;
+        if decimal_pos <= 0 {
+            format!("0.{}{}", "0".repeat((-decimal_pos) as usize), digits)
+        } else {
+            let decimal_pos = decimal_pos as usize;
+            if decimal_pos >= digits.len() {
+                format!("{}{}.0", digits, "0".repeat(decimal_pos - digits.len()))
+            } else {
+                format!("{}.{}", &digits[..decimal_pos], &digits[decimal_pos..])
+            }
+        }
+    } else {
+        let mantissa = if mantissa.contains('.') {
+            mantissa.to_owned()
+        } else {
+            format!("{mantissa}.0")
+        };
+        format!("{mantissa}E{exponent}")
+    };
+    if negative { format!("-{body}") } else { body }
 }
 
 #[cfg(test)]
@@ -282,7 +337,16 @@ mod tests {
         let vec = Vec3::parse_csv("1.5,-2.0,0.25").unwrap();
         assert_eq!(vec, Vec3::new(1.5, -2.0, 0.25));
         assert_eq!(vec.to_csv(), "1.5,-2.0,0.25");
+        assert_eq!(
+            Vec3::parse_csv("1.5,-2.0,0.25,").unwrap(),
+            Vec3::new(1.5, -2.0, 0.25)
+        );
+        assert_eq!(
+            Vec3::parse_csv("1.5,-2.0,0.25,9").unwrap(),
+            Vec3::new(1.5, -2.0, 0.25)
+        );
         assert!(Vec3::parse_csv("1,2").is_err());
+        assert!(Vec3::parse_csv("1,2,").is_err());
         assert!(Vec3::parse_csv("1,2,x").is_err());
     }
 
@@ -300,6 +364,8 @@ mod tests {
             Quaternion::IDENTITY
         );
         assert!(Quaternion::parse_csv("1,2,3").is_err());
+        assert_eq!(Quaternion::parse_csv("0.5,0.5,0.5,0.5,").unwrap(), quat);
+        assert_eq!(Quaternion::parse_csv("0.5,0.5,0.5,0.5,9").unwrap(), quat);
     }
 
     #[test]
@@ -329,6 +395,14 @@ mod tests {
         let color = RgbColor::parse_csv("255,0,128").unwrap();
         assert_eq!(color, RgbColor::new(255, 0, 128));
         assert_eq!(color.to_csv(), "255,0,128");
+        assert_eq!(
+            RgbColor::parse_csv("255,0,128,").unwrap(),
+            RgbColor::new(255, 0, 128)
+        );
+        assert_eq!(
+            RgbColor::parse_csv("255,0,128,9").unwrap(),
+            RgbColor::new(255, 0, 128)
+        );
         assert!(RgbColor::parse_csv("256,0,0").is_err());
         assert!(RgbColor::parse_csv("-1,0,0").is_err());
         assert!(RgbColor::parse_csv("1,2").is_err());
@@ -339,7 +413,30 @@ mod tests {
         assert_eq!(format_float(1.0), "1.0");
         assert_eq!(format_float(0.25), "0.25");
         assert_eq!(format_float(-2.0), "-2.0");
+        assert_eq!(format_float(-0.0), "-0.0");
+        assert_eq!(format_float(0.0), "0.0");
         assert_eq!(format_double(0.1), "0.1");
+    }
+
+    #[test]
+    fn float_formatting_matches_java_exponent_thresholds() {
+        assert_eq!(format_float(1.0e-5), "1.0E-5");
+        assert_eq!(format_float(1.0e-4), "1.0E-4");
+        assert_eq!(format_float(1.0e-3), "0.001");
+        assert_eq!(format_float(0.01), "0.01");
+        assert_eq!(format_float(100.5), "100.5");
+        assert_eq!(format_float(9_999_999.0), "9999999.0");
+        assert_eq!(format_float(1.0e7), "1.0E7");
+        assert_eq!(format_float(12_345_678.0), "1.2345678E7");
+        assert_eq!(format_double(1.0e-5), "1.0E-5");
+        assert_eq!(format_double(1.0e7), "1.0E7");
+        assert_eq!(format_double(0.10_f32 as f64), "0.10000000149011612");
+        assert_eq!(format_float(1.0e-5).parse::<f32>().unwrap(), 1.0e-5);
+        assert_eq!(format_float(1.0e7).parse::<f32>().unwrap(), 1.0e7);
+        assert_eq!(
+            format_double(0.10_f32 as f64).parse::<f64>().unwrap(),
+            0.10_f32 as f64
+        );
     }
 
     #[test]

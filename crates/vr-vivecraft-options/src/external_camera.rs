@@ -67,6 +67,12 @@ impl ExternalCameraConfig {
     /// Parse `ExternalCamera.cfg` text: one `key=value` line per setting,
     /// with keys `x`, `y`, `z`, `rx`, `ry`, `rz`, `fov`. Unknown keys are
     /// ignored; missing keys retain their defaults.
+    ///
+    /// Deliberate hardening relative to Java's `loadExternalCameraConfig`
+    /// (which splits raw lines on `=`, does not trim whitespace, and accepts
+    /// non-finite `Float.parseFloat` values): this parser trims key/value
+    /// whitespace, rejects a known key without `=`, and rejects non-finite
+    /// values with an error instead of silently poisoning camera state.
     pub fn parse_cfg(text: &str) -> Result<Self, ExternalCameraError> {
         let mut config = Self::default();
         for (index, raw_line) in text.lines().enumerate() {
@@ -191,6 +197,14 @@ unknown=value
         assert_eq!(config.ry, 20.0);
         assert_eq!(config.rz, 30.0);
         assert_eq!(config.fov, 75.0);
+    }
+
+    #[test]
+    fn parse_cfg_trims_whitespace_and_ignores_unknown_lines_without_assignment() {
+        let config =
+            ExternalCameraConfig::parse_cfg(" x = 1.5 \nunknown line\nfov = 60 \n").unwrap();
+        assert_eq!(config.x, 1.5);
+        assert_eq!(config.fov, 60.0);
     }
 
     #[test]

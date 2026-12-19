@@ -11,6 +11,8 @@
 
 //! All persisted Vivecraft VR settings with their default values.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::enums::{
@@ -366,7 +368,7 @@ impl Default for VrSettings {
             version: UNKNOWN_VERSION,
             stereo_provider_plugin_id: "openvr".to_owned(),
             bad_stereo_provider_plugin_id: String::new(),
-            smooth_run_tick_count: 20,
+            smooth_run_tick_count: 21,
             smooth_tick: false,
             vr_quick_commands: default_quick_commands(),
             vr_radial_items: default_radial_items(),
@@ -378,7 +380,7 @@ impl Default for VrSettings {
             x_sensitivity: 1.0,
             y_sensitivity: 1.0,
             keyhole_x: 15.0,
-            head_to_hmd_length: 0.10,
+            head_to_hmd_length: 0.10_f32 as f64,
             auto_calibration: -1.0,
             manual_calibration: -1.0,
             always_simulate_keyboard: false,
@@ -489,6 +491,20 @@ impl VrSettings {
         Self::default()
     }
 
+    /// `VRSettings.loadDefaults()`: reload the built-in Vivecraft defaults.
+    ///
+    /// Java stores a `defaults` JSON snapshot captured at construction and
+    /// reloads it here; the isolated Rust model has no mutable defaults
+    /// snapshot, so it resets to [`VrSettings::default`].
+    pub fn load_defaults(&mut self) {
+        *self = Self::default();
+    }
+
+    /// `VRSettings.resetSettings()`: reload defaults (`loadDefaults()`).
+    pub fn reset_settings(&mut self) {
+        self.load_defaults();
+    }
+
     /// `AutoCalibration.getPlayerHeight()`: seated mode always reports the
     /// default eye height (1.52 m); otherwise a manual calibration value
     /// other than -1 is used, falling back to 1.52 m.
@@ -525,6 +541,61 @@ impl VrSettings {
     }
 }
 
+/// Pure model of `org.vivecraft.settings.AutoCalibration`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AutoCalibration;
+
+impl AutoCalibration {
+    /// `AutoCalibration.defaultHeight`.
+    pub const DEFAULT_HEIGHT: f32 = DEFAULT_PLAYER_HEIGHT;
+
+    /// `AutoCalibration.calibrateManual()`: store the average HMD pivot
+    /// height (the 0.5 s history sample supplied by the caller) in
+    /// `manualCalibration` and return the rounded height percentage used by
+    /// Vivecraft's `heightset` chat message.
+    pub fn calibrate_manual(settings: &mut VrSettings, average_hmd_pivot_y: f32) -> i32 {
+        settings.manual_calibration = average_hmd_pivot_y;
+        (100.0 * f64::from(settings.player_height()) / f64::from(DEFAULT_PLAYER_HEIGHT)).round()
+            as i32
+    }
+}
+
+/// Parse `keyboardtheme.txt` entries (`id=r,g,b`, `#` comments ignored) into
+/// key id -> RGB colors, matching `PhysicalKeyboard`'s CUSTOM-theme reader.
+/// Malformed lines are skipped like Java's per-line catch; channels are
+/// clamped to the crate's `u8` color range.
+pub fn parse_keyboard_theme(text: &str) -> BTreeMap<i32, RgbColor> {
+    let mut theme = BTreeMap::new();
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((id_part, color_part)) = line.split_once('=') else {
+            continue;
+        };
+        let Ok(id) = id_part.parse::<i32>() else {
+            continue;
+        };
+        let mut channels = color_part.split(',');
+        let (Some(r), Some(g), Some(b)) = (channels.next(), channels.next(), channels.next())
+        else {
+            continue;
+        };
+        let (Ok(r), Ok(g), Ok(b)) = (r.parse::<i32>(), g.parse::<i32>(), b.parse::<i32>()) else {
+            continue;
+        };
+        theme.insert(
+            id,
+            RgbColor::new(
+                r.clamp(0, 255) as u8,
+                g.clamp(0, 255) as u8,
+                b.clamp(0, 255) as u8,
+            ),
+        );
+    }
+    theme
+}
+
 #[cfg(test)]
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
@@ -535,11 +606,11 @@ mod tests {
         let settings = VrSettings::default();
         assert_eq!(settings.version, 0);
         assert_eq!(settings.stereo_provider_plugin_id, "openvr");
-        assert_eq!(settings.smooth_run_tick_count, 20);
+        assert_eq!(settings.smooth_run_tick_count, 21);
         assert_eq!(settings.world_scale, 1.0);
         assert_eq!(settings.world_rotation_increment, 45.0);
         assert_eq!(settings.keyhole_x, 15.0);
-        assert_eq!(settings.head_to_hmd_length, 0.10);
+        assert_eq!(settings.head_to_hmd_length, 0.10_f32 as f64);
         assert_eq!(settings.auto_calibration, -1.0);
         assert_eq!(settings.manual_calibration, -1.0);
         assert_eq!(settings.bow_mode, BowMode::On);
@@ -588,6 +659,46 @@ mod tests {
         assert!(settings.first_run);
         assert!(!settings.seated);
         assert!(!settings.physical_gui_enabled);
+    }
+
+    #[test]
+    fn load_defaults_and_reset_settings_restore_defaults() {
+        let mut settings = VrSettings::default();
+        settings.world_scale = 3.0;
+        settings.hide_gui = true;
+        settings.vr_quick_commands[0] = "/changed".to_owned();
+        settings.load_defaults();
+        assert_eq!(settings, VrSettings::default());
+
+        settings.seated = true;
+        settings.hud_scale = 2.0;
+        settings.reset_settings();
+        assert_eq!(settings, VrSettings::default());
+    }
+
+    #[test]
+    fn auto_calibration_manual_sets_height_and_percent() {
+        let mut settings = VrSettings::default();
+        assert_eq!(AutoCalibration::DEFAULT_HEIGHT, 1.52);
+        let percent = AutoCalibration::calibrate_manual(&mut settings, 1.9);
+        assert_eq!(settings.manual_calibration, 1.9);
+        assert_eq!(settings.player_height(), 1.9);
+        assert_eq!(percent, 125);
+        settings.seated = true;
+        assert_eq!(settings.player_height(), 1.52);
+    }
+
+    #[test]
+    fn keyboard_theme_parser_matches_custom_file_rules() {
+        let theme = parse_keyboard_theme(
+            "# comment\n\n0=255,0,128\n500=0,255,0\n700=300,-5,10,9\nbad line\nx=1,2,3\n701=1,2\n702=1,2,z\n",
+        );
+        assert_eq!(theme.len(), 3);
+        assert_eq!(theme.get(&0), Some(&RgbColor::new(255, 0, 128)));
+        assert_eq!(theme.get(&500), Some(&RgbColor::new(0, 255, 0)));
+        assert_eq!(theme.get(&700), Some(&RgbColor::new(255, 0, 10)));
+        assert!(!theme.contains_key(&701));
+        assert!(!theme.contains_key(&702));
     }
 
     #[test]

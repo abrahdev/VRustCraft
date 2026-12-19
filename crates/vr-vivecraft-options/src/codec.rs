@@ -807,6 +807,7 @@ mod tests {
         assert_eq!(pairs.get("mrMovingCamOffsetRotW").unwrap(), "1.0");
         assert_eq!(pairs.get("originOffset").unwrap(), "0.0,0.0,0.0");
         assert_eq!(pairs.get("mixedRealityKeyColor").unwrap(), "0,0,0");
+        assert_eq!(pairs.get("smoothRunTickCount").unwrap(), "21");
         assert_eq!(pairs.get("headHudScale").unwrap(), "1.0");
         assert_eq!(pairs.get("weaponCollisionNew").unwrap(), "AUTO");
         assert_eq!(pairs.get("fovRedutioncOffset").unwrap(), "0.1");
@@ -949,6 +950,23 @@ mod tests {
         assert!(!settings.physical_gui_enabled);
         let settings = VrSettings::from_json_str(r#"{"physicalGuiEnabled":false}"#).unwrap();
         assert!(!settings.physical_gui_enabled);
+    }
+
+    #[test]
+    fn csv_config_values_ignore_trailing_empty_and_extra_fields() {
+        let mut pairs = BTreeMap::new();
+        pairs.insert("originOffset".to_owned(), "1.0,-2.5,3.25,".to_owned());
+        pairs.insert("mixedRealityKeyColor".to_owned(), "255,128,0,9".to_owned());
+        let (settings, report) = VrSettings::from_config_pairs(&pairs);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        assert_eq!(settings.origin_offset, Vec3::new(1.0, -2.5, 3.25));
+        assert_eq!(settings.mixed_reality_key_color, RgbColor::new(255, 128, 0));
+    }
+
+    #[test]
+    fn default_head_to_hmd_length_serializes_as_java_double() {
+        let pairs = VrSettings::default().to_config_pairs();
+        assert_eq!(pairs.get("headToHmdLength").unwrap(), "0.10000000149011612");
     }
 
     #[test]

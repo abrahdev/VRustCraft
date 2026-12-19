@@ -70,8 +70,8 @@ pub use profile::{
 };
 pub use server::{ServerOverrideError, ServerOverrides};
 pub use settings::{
-    DEFAULT_KEYBOARD_KEYS, DEFAULT_KEYBOARD_KEYS_SHIFT, QUICK_COMMANDS_LEN, RADIAL_ITEMS_LEN,
-    UNKNOWN_VERSION, VR_SETTINGS_VERSION, VrSettings, default_quick_commands, default_radial_items,
-    default_radial_items_alt,
+    AutoCalibration, DEFAULT_KEYBOARD_KEYS, DEFAULT_KEYBOARD_KEYS_SHIFT, QUICK_COMMANDS_LEN,
+    RADIAL_ITEMS_LEN, UNKNOWN_VERSION, VR_SETTINGS_VERSION, VrSettings, default_quick_commands,
+    default_radial_items, default_radial_items_alt, parse_keyboard_theme,
 };
 pub use validation::SanitizeChange;

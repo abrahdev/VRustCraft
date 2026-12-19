@@ -655,6 +655,310 @@ impl VrOption {
         };
         Some(value)
     }
+
+    /// Pure persisted-state part of Java `VrOptions.onOptionChange`.
+    ///
+    /// Runtime-only hooks are intentionally out of scope for this isolated
+    /// crate: mirror/mixed-reality framebuffer reinitialisation (PCVR
+    /// renderer), `WORLD_SCALE` room recentering (`VRPlayer`), HRTF sound
+    /// engine reload, physical-keyboard scale application and OpenVR/SteamVR
+    /// provider updates all belong to the game layer.
+    pub fn on_option_change(self, settings: &mut VrSettings) {
+        if self == Self::WorldRotationIncrement {
+            settings.world_rotation = 0.0;
+        }
+    }
+
+    /// Apply `VRSettings.setOptionValue` to `settings` (without saving).
+    /// Returns whether the option changed state.
+    ///
+    /// Mirrors the pure cases: boolean toggles, `OptionEnum` cycling,
+    /// `MIRROR_DISPLAY` skipping `MIXED_REALITY`, `MIXED_REALITY_KEY_COLOR`
+    /// preset cycling, and the `HUD_HIDE` mirror of `hide_gui`. The Java
+    /// string/int cycles over runtime registries (`CHAT_NOTIFICATION_SOUND`,
+    /// `HRTF_SELECTION`) and action-only options return `false`.
+    pub fn set_option_value(self, settings: &mut VrSettings) -> bool {
+        match self {
+            Self::Dummy | Self::ResetOrigin | Self::ReloadExternalCamera => return false,
+            Self::HudHide => {
+                settings.hide_gui = !settings.hide_gui;
+            }
+            Self::MirrorDisplay => {
+                settings.display_mirror_mode = settings.display_mirror_mode.next_button_value();
+            }
+            Self::MixedRealityKeyColor => {
+                settings.mixed_reality_key_color = next_key_color(settings.mixed_reality_key_color);
+            }
+            Self::ChatNotificationSound | Self::HrtfSelection => return false,
+            _ => {
+                let changed = if let Some(value) = self.bool_field_mut(settings) {
+                    *value = !*value;
+                    true
+                } else {
+                    self.cycle_enum(settings)
+                };
+                if !changed {
+                    return false;
+                }
+            }
+        }
+        self.on_option_change(settings);
+        true
+    }
+
+    /// Apply `VRSettings.setOptionFloatValue` to `settings` (without saving or
+    /// server-override clamping). Returns `false` for non-float options.
+    ///
+    /// `WORLD_SCALE` and `WORLD_ROTATION_INCREMENT` apply their Java slider
+    /// transforms; teleport limits are truncated to integers like Java's
+    /// `Integer.TYPE` field assignment. `MONO_FOV` stores the value in the
+    /// `monoFOV` mirror field (the game layer forwards it to vanilla FOV).
+    pub fn set_option_float_value(self, settings: &mut VrSettings, value: f32) -> bool {
+        if !self.is_float() {
+            return false;
+        }
+        let transformed = self.apply_special_float(value);
+        match self {
+            Self::HudScale => settings.hud_scale = transformed,
+            Self::HudDistance => settings.hud_distance = transformed,
+            Self::HudOpacity => settings.hud_opacity = transformed,
+            Self::CrosshairScale => settings.crosshair_scale = transformed,
+            Self::MenuCrosshairScale => settings.menu_crosshair_scale = transformed,
+            Self::PhysicalKeyboardScale => settings.physical_keyboard_scale = transformed,
+            Self::MixedRealityFov => settings.mixed_reality_fov = transformed,
+            Self::MovementMultiplier => settings.movement_speed_multiplier = transformed,
+            Self::WorldScale => settings.world_scale = transformed,
+            Self::WorldRotation => settings.world_rotation = transformed,
+            Self::WorldRotationIncrement => settings.world_rotation_increment = transformed,
+            Self::RenderScalefactor => settings.render_scale_factor = transformed,
+            Self::MonoFov => settings.mono_fov = transformed,
+            Self::HandheldCameraFov => settings.hand_camera_fov = transformed,
+            Self::HandheldCameraRenderScale => settings.hand_camera_res_scale = transformed,
+            Self::WalkMultiplier => settings.walk_multiplier = transformed,
+            Self::XSensitivity => settings.x_sensitivity = transformed,
+            Self::YSensitivity => settings.y_sensitivity = transformed,
+            Self::Keyhole => settings.keyhole_x = transformed,
+            Self::FovReductionMin => settings.fov_reduction_min = transformed,
+            Self::FovReductionOffset => settings.fov_reduction_offset = transformed,
+            Self::AutoSprintThreshold => settings.auto_sprint_threshold = transformed,
+            Self::TeleportDownLimit => settings.vr_teleport_down_limit = transformed as i32,
+            Self::TeleportUpLimit => settings.vr_teleport_up_limit = transformed as i32,
+            Self::TeleportHorizLimit => settings.vr_teleport_horiz_limit = transformed as i32,
+            _ => return false,
+        }
+        self.on_option_change(settings);
+        true
+    }
+
+    /// Pure formatting behind Java `getButtonDisplayString` /
+    /// `VrOptions.getDisplayString`. `prefix` is prepended verbatim (usually
+    /// the translated label plus `": "`); tokens that Java translates with
+    /// `Lang.get` are returned as language keys because this crate has no
+    /// language resources.
+    pub fn display_string(self, settings: &VrSettings, prefix: &str) -> String {
+        let Some(value) = self.value_in(settings) else {
+            return self.label_lang_key();
+        };
+        match (self, value) {
+            (Self::HudOpacity, OptionValue::Float(v)) if v > 0.99 => {
+                format!("{prefix}vivecraft.options.opaque")
+            }
+            (Self::HudDistance, OptionValue::Float(v)) => format!("{prefix}{v:.2}m"),
+            (Self::WorldScale, OptionValue::Float(v)) => format!("{prefix}{v:.2}x"),
+            (Self::WorldRotation, OptionValue::Float(v)) => format!("{prefix}{v:.0}°"),
+            (Self::WorldRotationIncrement, OptionValue::Float(v)) => {
+                if v == 0.0 {
+                    format!("{prefix}vivecraft.options.smooth")
+                } else {
+                    format!("{prefix}{v:.0}°")
+                }
+            }
+            (Self::MixedRealityFov, OptionValue::Float(v))
+            | (Self::HandheldCameraFov, OptionValue::Float(v))
+            | (Self::Keyhole, OptionValue::Float(v))
+            | (Self::MonoFov, OptionValue::Float(v)) => format!("{prefix}{v:.0}°"),
+            (Self::HandheldCameraRenderScale, OptionValue::Float(v)) => format!(
+                "{prefix}{}x{}",
+                (1920.0 * v).round() as i64,
+                (1080.0 * v).round() as i64
+            ),
+            (Self::TeleportDownLimit, OptionValue::Int(v))
+            | (Self::TeleportUpLimit, OptionValue::Int(v))
+            | (Self::TeleportHorizLimit, OptionValue::Int(v)) => {
+                if v > 0 {
+                    format!("{prefix}{v}")
+                } else {
+                    format!("{prefix}options.off")
+                }
+            }
+            (Self::HrtfSelection, OptionValue::Int(v)) => match v {
+                -1 => format!("{prefix}options.off"),
+                0 => format!("{prefix}vivecraft.options.default"),
+                _ => format!("{prefix}{v}"),
+            },
+            (Self::MixedRealityKeyColor, OptionValue::Color(color)) => {
+                match KEY_COLOR_PRESETS
+                    .iter()
+                    .find(|(preset, _)| *preset == color)
+                {
+                    Some((_, lang_key)) => format!("{prefix}{lang_key}"),
+                    None => format!("{prefix}{} {} {}", color.r, color.g, color.b),
+                }
+            }
+            (Self::ChatNotificationSound, OptionValue::String(text)) => {
+                format!("{prefix}{text}")
+            }
+            (Self::HudHide, OptionValue::Bool(flag)) => {
+                let key = if flag {
+                    "vivecraft.options.yes"
+                } else {
+                    "vivecraft.options.no"
+                };
+                format!("{prefix}{key}")
+            }
+            (_, OptionValue::Bool(flag)) => {
+                let (yes, no) = self.boolean_lang_keys();
+                let key = if flag { yes } else { no };
+                format!("{prefix}{key}")
+            }
+            (_, OptionValue::Enum(_)) => {
+                format!("{prefix}{}", self.enum_lang_key(settings))
+            }
+            (_, OptionValue::Float(v)) => {
+                let places = self.decimal_places();
+                if places < 0 {
+                    format!("{prefix}{}%", (v * 100.0).round() as i64)
+                } else {
+                    let places = places as usize;
+                    format!("{prefix}{v:.places$}")
+                }
+            }
+            (_, OptionValue::Int(v)) => format!("{prefix}{v}"),
+            (_, OptionValue::Color(color)) => {
+                format!("{prefix}{} {} {}", color.r, color.g, color.b)
+            }
+            (_, OptionValue::String(text)) => format!("{prefix}{text}"),
+        }
+    }
+
+    fn bool_field_mut(self, settings: &mut VrSettings) -> Option<&mut bool> {
+        match self {
+            Self::RenderMenuBackground => Some(&mut settings.menu_background),
+            Self::HudOcclusion => Some(&mut settings.hud_occlusion),
+            Self::MenuAlwaysFollowFace => Some(&mut settings.menu_always_follow_face),
+            Self::CrosshairOcclusion => Some(&mut settings.use_crosshair_occlusion),
+            Self::CrosshairScalesWithDistance => Some(&mut settings.crosshair_scales_with_distance),
+            Self::AutoOpenKeyboard => Some(&mut settings.auto_open_keyboard),
+            Self::RadialModeHold => Some(&mut settings.radial_mode_hold),
+            Self::PhysicalKeyboard => Some(&mut settings.physical_keyboard),
+            Self::GuiAppearOverBlock => Some(&mut settings.gui_appear_over_block),
+            Self::Fsaa => Some(&mut settings.use_fsaa),
+            Self::MirrorEye => Some(&mut settings.display_mirror_left_eye),
+            Self::MixedRealityRenderHands => Some(&mut settings.mixed_reality_render_hands),
+            Self::MixedRealityUnityLike => Some(&mut settings.mixed_reality_unity_like),
+            Self::MixedRealityUndistorted => Some(&mut settings.mixed_reality_undistorted),
+            Self::MixedRealityAlphaMask => Some(&mut settings.mixed_reality_alpha_mask),
+            Self::WalkUpBlocks => Some(&mut settings.walk_up_blocks),
+            Self::SimulateFalling => Some(&mut settings.simulate_falling),
+            Self::AllowCrawling => Some(&mut settings.allow_crawling),
+            Self::LimitTeleport => Some(&mut settings.vr_limited_survival_teleport),
+            Self::ReverseHands => Some(&mut settings.reverse_hands),
+            Self::StencilOn => Some(&mut settings.vr_use_stencil),
+            Self::BcbOn => Some(&mut settings.vr_show_blue_circle_buddy),
+            Self::TouchHotbar => Some(&mut settings.vr_touch_hotbar),
+            Self::PlayModeSeated => Some(&mut settings.seated),
+            Self::MixedRealityRenderCameraModel => {
+                Some(&mut settings.mixed_reality_render_camera_model)
+            }
+            Self::RealisticJump => Some(&mut settings.realistic_jump_enabled),
+            Self::RealisticSneak => Some(&mut settings.realistic_sneak_enabled),
+            Self::PhysicalGui => Some(&mut settings.physical_gui_enabled),
+            Self::RealisticClimb => Some(&mut settings.realistic_climb_enabled),
+            Self::RealisticSwim => Some(&mut settings.realistic_swim_enabled),
+            Self::RealisticRow => Some(&mut settings.realistic_row_enabled),
+            Self::VehicleRotation => Some(&mut settings.vehicle_rotation),
+            Self::FovReduction => Some(&mut settings.use_fov_reduction),
+            Self::SeatedHmd => Some(&mut settings.seated_use_hmd),
+            Self::SeatedHudXhair => Some(&mut settings.seated_hud_alt_mode),
+            Self::BackpackSwitch => Some(&mut settings.backpack_switching),
+            Self::AnalogMovement => Some(&mut settings.analog_movement),
+            Self::AutoSprint => Some(&mut settings.auto_sprint),
+            Self::AllowStandingOriginOffset => Some(&mut settings.allow_standing_origin_offset),
+            Self::SeatedFreeMove => Some(&mut settings.seated_free_move),
+            Self::ForceStandingFreeMove => Some(&mut settings.force_standing_free_move),
+            Self::AllowAdvancedBindings => Some(&mut settings.allow_advanced_bindings),
+            _ => None,
+        }
+    }
+
+    fn cycle_enum(self, settings: &mut VrSettings) -> bool {
+        match self {
+            Self::HudLockTo => {
+                settings.vr_hud_lock_mode = settings.vr_hud_lock_mode.next();
+                true
+            }
+            Self::RenderCrosshairMode => {
+                settings.render_in_game_crosshair_mode =
+                    settings.render_in_game_crosshair_mode.next();
+                true
+            }
+            Self::ChatNotifications => {
+                settings.chat_notifications = settings.chat_notifications.next();
+                true
+            }
+            Self::RenderBlockOutlineMode => {
+                settings.render_block_outline_mode = settings.render_block_outline_mode.next();
+                true
+            }
+            Self::PhysicalKeyboardTheme => {
+                settings.physical_keyboard_theme = settings.physical_keyboard_theme.next();
+                true
+            }
+            Self::InertiaFactor => {
+                settings.inertia_factor = settings.inertia_factor.next();
+                true
+            }
+            Self::WeaponCollision => {
+                settings.weapon_collision = settings.weapon_collision.next();
+                true
+            }
+            Self::FreemoveMode => {
+                settings.vr_free_move_mode = settings.vr_free_move_mode.next();
+                true
+            }
+            Self::BowMode => {
+                settings.bow_mode = settings.bow_mode.next();
+                true
+            }
+            Self::MenuWorldSelection => {
+                settings.menu_world_selection = settings.menu_world_selection.next();
+                true
+            }
+            Self::RightClickDelay => {
+                settings.rightclick_delay = settings.rightclick_delay.next();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn enum_lang_key(self, settings: &VrSettings) -> String {
+        match self {
+            Self::HudLockTo => settings.vr_hud_lock_mode.lang_key(),
+            Self::RenderCrosshairMode => settings.render_in_game_crosshair_mode.lang_key(),
+            Self::ChatNotifications => settings.chat_notifications.lang_key(),
+            Self::RenderBlockOutlineMode => settings.render_block_outline_mode.lang_key(),
+            Self::MirrorDisplay => settings.display_mirror_mode.lang_key(),
+            Self::PhysicalKeyboardTheme => settings.physical_keyboard_theme.lang_key(),
+            Self::InertiaFactor => settings.inertia_factor.lang_key(),
+            Self::WeaponCollision => settings.weapon_collision.lang_key(),
+            Self::FreemoveMode => settings.vr_free_move_mode.lang_key(),
+            Self::BowMode => settings.bow_mode.lang_key(),
+            Self::MenuWorldSelection => settings.menu_world_selection.lang_key(),
+            Self::RightClickDelay => settings.rightclick_delay.lang_key(),
+            _ => self.name().to_owned(),
+        }
+    }
 }
 
 /// A dynamically typed option value, useful for generic option UIs.
@@ -885,5 +1189,106 @@ mod tests {
             Some(OptionValue::Bool(false))
         );
         assert_eq!(VrOption::ResetOrigin.value_in(&settings), None);
+    }
+
+    #[test]
+    fn set_option_value_toggles_cycles_and_applies_hooks() {
+        let mut settings = VrSettings::default();
+        assert!(VrOption::BcbOn.set_option_value(&mut settings));
+        assert!(!settings.vr_show_blue_circle_buddy);
+
+        assert!(VrOption::HudLockTo.set_option_value(&mut settings));
+        assert_eq!(settings.vr_hud_lock_mode, crate::enums::HudLock::Hand);
+
+        assert!(VrOption::MirrorDisplay.set_option_value(&mut settings));
+        assert_eq!(
+            settings.display_mirror_mode,
+            crate::enums::MirrorMode::Single
+        );
+        settings.display_mirror_mode = crate::enums::MirrorMode::ThirdPerson;
+        assert!(VrOption::MirrorDisplay.set_option_value(&mut settings));
+        assert_eq!(settings.display_mirror_mode, crate::enums::MirrorMode::Off);
+
+        assert!(VrOption::MixedRealityKeyColor.set_option_value(&mut settings));
+        assert_eq!(
+            settings.mixed_reality_key_color,
+            crate::math::RgbColor::new(255, 0, 0)
+        );
+
+        assert!(VrOption::HudHide.set_option_value(&mut settings));
+        assert!(settings.hide_gui);
+        assert!(!VrOption::Dummy.set_option_value(&mut settings));
+        assert!(!VrOption::HrtfSelection.set_option_value(&mut settings));
+    }
+
+    #[test]
+    fn set_option_float_value_applies_transforms_and_hooks() {
+        let mut settings = VrSettings::default();
+        settings.world_rotation = 90.0;
+        assert!(VrOption::WorldRotationIncrement.set_option_float_value(&mut settings, 3.0));
+        assert_eq!(settings.world_rotation_increment, 90.0);
+        assert_eq!(settings.world_rotation, 0.0);
+
+        assert!(VrOption::WorldScale.set_option_float_value(&mut settings, 18.0));
+        assert_eq!(settings.world_scale, 3.0);
+
+        assert!(VrOption::TeleportUpLimit.set_option_float_value(&mut settings, 3.9));
+        assert_eq!(settings.vr_teleport_up_limit, 3);
+
+        assert!(VrOption::MonoFov.set_option_float_value(&mut settings, 100.0));
+        assert_eq!(settings.mono_fov, 100.0);
+        assert!(!VrOption::BcbOn.set_option_float_value(&mut settings, 1.0));
+    }
+
+    #[test]
+    fn display_string_formats_java_values() {
+        let mut settings = VrSettings::default();
+        assert_eq!(
+            VrOption::WorldRotationIncrement.display_string(&settings, "Rot: "),
+            "Rot: 45°"
+        );
+        settings.world_rotation_increment = 0.0;
+        assert_eq!(
+            VrOption::WorldRotationIncrement.display_string(&settings, "Rot: "),
+            "Rot: vivecraft.options.smooth"
+        );
+        assert_eq!(
+            VrOption::HudOpacity.display_string(&settings, "HUD: "),
+            "HUD: vivecraft.options.opaque"
+        );
+        settings.hud_opacity = 0.5;
+        assert_eq!(
+            VrOption::HudOpacity.display_string(&settings, "HUD: "),
+            "HUD: 50%"
+        );
+        assert_eq!(
+            VrOption::HudDistance.display_string(&settings, "Dist: "),
+            "Dist: 1.25m"
+        );
+        assert_eq!(
+            VrOption::WorldScale.display_string(&settings, "Scale: "),
+            "Scale: 1.00x"
+        );
+        assert_eq!(
+            VrOption::MixedRealityKeyColor.display_string(&settings, "Key: "),
+            "Key: vivecraft.options.color.black"
+        );
+        assert_eq!(
+            VrOption::HudHide.display_string(&settings, "HUD Hide: "),
+            "HUD Hide: vivecraft.options.no"
+        );
+        assert_eq!(
+            VrOption::TeleportUpLimit.display_string(&settings, "Up: "),
+            "Up: 1"
+        );
+        settings.vr_teleport_up_limit = 0;
+        assert_eq!(
+            VrOption::TeleportUpLimit.display_string(&settings, "Up: "),
+            "Up: options.off"
+        );
+        assert_eq!(
+            VrOption::ReloadExternalCamera.display_string(&settings, ""),
+            "vivecraft.options.RELOAD_EXTERNAL_CAMERA"
+        );
     }
 }

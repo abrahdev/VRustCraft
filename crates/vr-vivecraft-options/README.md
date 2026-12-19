@@ -56,7 +56,7 @@ and `mixedRealityKeyColor` use comma-separated values.
 | 1 | `version` | `version` | `version` | 0 (`UNKNOWN_VERSION`) |
 | 2 | `stereoProviderPluginID` | `stereoProviderPluginID` | `stereo_provider_plugin_id` | `openvr` |
 | 3 | `badStereoProviderPluginID` | `badStereoProviderPluginID` | `bad_stereo_provider_plugin_id` | "" |
-| 4 | `smoothRunTickCount` | `smoothRunTickCount` | `smooth_run_tick_count` | `20` |
+| 4 | `smoothRunTickCount` | `smoothRunTickCount` | `smooth_run_tick_count` | `21` (Java 20 normalized to positive odd) |
 | 5 | `smoothTick` | `smoothTick` | `smooth_tick` | `false` |
 | 6 | `vrQuickCommands` | `QUICKCOMMAND_0..11` | `vr_quick_commands` | 12 quick-command defaults |
 | 7 | `vrRadialItems` | `RADIAL_0..7` | `vr_radial_items` | 8 radial binding defaults |
@@ -68,7 +68,7 @@ and `mixedRealityKeyColor` use comma-separated values.
 | 13 | `xSensitivity` | `xSensitivity` | `x_sensitivity` | `1.0` |
 | 14 | `ySensitivity` | `ySensitivity` | `y_sensitivity` | `1.0` |
 | 15 | `keyholeX` | `keyholeX` | `keyhole_x` | `15.0` |
-| 16 | `headToHmdLength` | `headToHmdLength` | `head_to_hmd_length` | `0.10` |
+| 16 | `headToHmdLength` | `headToHmdLength` | `head_to_hmd_length` | `0.10000000149011612` (Java `0.10f` promoted to double) |
 | 17 | `autoCalibration` | `autoCalibration` | `auto_calibration` | `-1.0` |
 | 18 | `manualCalibration` | `manualCalibration` | `manual_calibration` | `-1.0` |
 | 19 | `alwaysSimulateKeyboard` | `alwaysSimulateKeyboard` | `always_simulate_keyboard` | `false` |
@@ -261,7 +261,11 @@ numeric converters for the enums that had `convertOption` in Java:
   an empty string is kept too -- there is no fallback to `Default`);
   `from_json_str` is the strict typed loader with validation.
 - `to_json_string` serialises with Java's `JSONObject.toString(3)` three-space
-  indentation.
+  indentation and preserves unknown top-level root keys in `extra_root`.
+- A missing or empty profile returns an empty map (no `ProfileNotFound`) when
+  applying/loading: `load_vr_settings` starts from defaults and
+  `load_vr_settings_into` / `apply_profile_to_settings` re-apply only the keys
+  present in a partial profile over existing settings.
 - Profile operations return `ProfileError` with Vivecraft's wording:
   `set_current_profile`, `create_profile`, `rename_profile` (cannot rename
   `Default`), `duplicate_profile`, `delete_profile` (cannot delete `Default`;
@@ -271,7 +275,8 @@ numeric converters for the enums that had `convertOption` in Java:
   `Mc`/`Of`/`Controller` untouched; `load_vr_settings` applies the map through
   the same lenient parser as the client.
 - `load_controller_defaults` parses all 26 `DEFAULT_BINDINGS` into the current
-  profile's `Controller` set.
+  profile's `Controller` set, and is a no-op when the selected profile is
+  missing or empty like Java's `getCurrentProfile() == null`.
 - `parse_legacy_settings` / `decode_config_lines` parse the legacy `key:value`
   text form, splitting on the first colon.
 
@@ -284,9 +289,12 @@ names: `limitedTeleport`, `teleportLimitUp`, `teleportLimitDown`,
 Java float options (`worldScale` and the three teleport limits, whose stored
 values are integers); unknown names/sub-keys are ignored, malformed values
 return `ServerOverrideError`, and min/max on the non-float `limitedTeleport` is
-rejected like Java's `checkFloat`. Effective getters return the server value or
-fall back to the local setting; `worldScale` clamps with float bounds and the
-teleport limits clamp with `(int)`-cast bounds (`(int)Float.MIN_VALUE == 0`,
+rejected like Java's `checkFloat`. `apply_entries`/`apply_packet` process a
+whole packet with Java's per-pair try/catch semantics, collecting errors and
+continuing with later overrides. Effective getters return the server value or
+fall back to the local setting; `worldScale` clamps with float bounds (default
+minimum `Float.MIN_VALUE` = `f32::from_bits(1)`) and the teleport limits clamp
+with `(int)`-cast bounds (`(int)Float.MIN_VALUE == 0`,
 `(int)Float.MAX_VALUE == i32::MAX` by default); `reset_all` clears every
 override and bound on disconnect.
 
@@ -294,7 +302,10 @@ override and bound on disconnect.
 
 `ExternalCameraConfig::parse_cfg` reads `x`, `y`, `z`, `rx`, `ry`, `rz` and
 `fov` (default `40`), ignoring unknown keys; malformed known keys or non-finite
-values return `ExternalCameraError`. `apply_to` sets both the fixed and moving
+values return `ExternalCameraError`. This is a deliberate hardening over Java's
+raw split/no-trim/non-finite-tolerant `loadExternalCameraConfig`: whitespace is
+trimmed, a known key without `=` errors, and non-finite values are rejected.
+`apply_to` sets both the fixed and moving
 camera offsets, converts Euler degrees with the quaternion of
 `settings.external_camera_angle_order` into both camera quaternions, and sets
 `mixedRealityFov`. `to_cfg_string` serialises the file back.
@@ -311,8 +322,9 @@ volumes/names assigned by each `setStyle` branch.
 `VrSettings::sanitize()` clamps values to the ranges declared by `VrOptions`
 and consuming code, replaces non-finite floats with their defaults, wraps
 `worldRotation` into `[0, 360)`, restricts `worldRotationIncrement` to
-`0/10/36/45/90/180`, normalizes invalid quaternions to identity, enforces
-positive `smoothRunTickCount`, clamps teleport limits and hardware detection,
+`0/10/36/45/90/180`, normalizes invalid quaternions to identity, makes
+`smoothRunTickCount` positive and odd (even values increment, default 20 -> 21),
+clamps teleport limits and hardware detection,
 replaces empty provider/keyboard/notification strings with defaults, promotes
 `badStereoProviderPluginID`, and force-disables `physicalGuiEnabled` (the
 codec already ignores its stored value and forces it to `false` like
@@ -328,8 +340,34 @@ the known ones by `write_into_config_map`. Split-array keys are recognised only
 with the exact canonical suffix (`QUICKCOMMAND_0..11`, `RADIAL_0..7`,
 `RADIALALT_0..7`); non-canonical (`_01`, `_+1`) or out-of-range indices are
 reported as unknown and preserved, like Java's exact `fieldConfigMap` lookup.
-Non-finite floats/doubles are serialised with Java's `NaN`, `Infinity` and
-`-Infinity` spellings.
+Floats/doubles are serialised with Java `Float.toString`/`Double.toString`
+notation (`NaN`, `Infinity`, `-Infinity`, decimal for `1e-3 <= |x| < 1e7`,
+`d.dddE±n` otherwise). CSV vectors/colors use Java `split(",")` semantics:
+trailing empty fields are discarded and fields after the third are ignored.
+
+## Option operations, defaults and calibration
+
+- `VrSettings::load_defaults` / `reset_settings` restore `VrSettings::default()`
+  (the crate has no mutable defaults JSON snapshot).
+- `VrOption::set_option_value`, `set_option_float_value`, `on_option_change`
+  and `display_string` provide the pure option mutation/formatting logic
+  (boolean toggles, enum cycling, mirror/key-color cycles, world-scale and
+  rotation-increment transforms, and resetting `worldRotation` to `0` when the
+  increment changes). `HUD_HIDE` toggles the persisted `hide_gui` mirror and
+  `MONO_FOV` updates the `mono_fov` mirror; the game layer forwards them to
+  vanilla `options.hideGui`/`options.fov`.
+- `AutoCalibration::calibrate_manual` stores the average HMD pivot height and
+  returns the rounded height percentage; `VrSettings::player_height` mirrors
+  `getPlayerHeight`.
+- `parse_keyboard_theme` reads `keyboardtheme.txt` (`id=r,g,b`, `#` comments,
+  malformed lines skipped) into key-id RGB colors.
+
+Runtime-only PCVR/side-effect hooks are intentionally not modelled here:
+OpenVR/SteamVR provider and input actions, mirror/mixed-reality framebuffer
+reinitialisation, room recentering on world scale, HRTF sound-engine reload,
+physical keyboard rendering/scale application, and actual vanilla option
+save/load. This crate stays deterministic and dependency-free; callers apply
+those runtime hooks through the option metadata/hooks exposed here.
 
 ## Build and test
 

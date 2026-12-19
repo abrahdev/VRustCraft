@@ -136,6 +136,25 @@ fn sanitize_i32(
     sanitized
 }
 
+/// Minecraft's `addRunTickTimeNanos` patch clamps `smoothRunTickCount` to at
+/// least 1 and increments even values (`% 2 == 0 -> ++`), so the effective
+/// count is always positive and odd (the Java default 20 becomes 21).
+fn sanitize_smooth_run_tick_count(value: i32, changes: &mut Vec<SanitizeChange>) -> i32 {
+    let mut sanitized = value.max(1);
+    if sanitized % 2 == 0 {
+        sanitized += 1;
+    }
+    if sanitized != value {
+        changes.push(SanitizeChange::new(
+            "smoothRunTickCount",
+            value.to_string(),
+            sanitized.to_string(),
+            "must be a positive odd count (minimum 1, even values increment)",
+        ));
+    }
+    sanitized
+}
+
 fn sanitize_angle_360(field: &str, value: f32, changes: &mut Vec<SanitizeChange>) -> f32 {
     let sanitized = if !value.is_finite() {
         0.0
@@ -288,13 +307,8 @@ impl VrSettings {
             &mut changes,
         );
 
-        self.smooth_run_tick_count = sanitize_i32(
-            "smoothRunTickCount",
-            self.smooth_run_tick_count,
-            1,
-            i32::MAX,
-            &mut changes,
-        );
+        self.smooth_run_tick_count =
+            sanitize_smooth_run_tick_count(self.smooth_run_tick_count, &mut changes);
 
         self.world_scale = sanitize_f32(
             "worldScale",
@@ -328,7 +342,7 @@ impl VrSettings {
         self.head_to_hmd_length = sanitize_f64_finite(
             "headToHmdLength",
             self.head_to_hmd_length,
-            0.10,
+            0.10_f32 as f64,
             &mut changes,
         );
         self.auto_calibration = sanitize_f32(
@@ -653,7 +667,7 @@ mod tests {
         assert!(!changes.is_empty());
         assert_eq!(settings.world_scale, 1.0);
         assert_eq!(settings.hud_scale, 1.0);
-        assert_eq!(settings.head_to_hmd_length, 0.10);
+        assert_eq!(settings.head_to_hmd_length, 0.10_f32 as f64);
         assert_eq!(settings.jump_threshold, 0.05);
         assert_eq!(settings.origin_offset, Vec3::new(0.0, 2.0, 0.0));
         assert_eq!(settings.vr_fixed_camrot_quat, Quaternion::IDENTITY);
@@ -714,12 +728,23 @@ mod tests {
     }
 
     #[test]
-    fn smooth_tick_count_must_be_positive() {
+    fn smooth_tick_count_must_be_positive_and_odd() {
         let mut settings = VrSettings::default();
+        assert_eq!(settings.smooth_run_tick_count, 21);
+        assert!(settings.sanitize().is_empty());
+
         settings.smooth_run_tick_count = 0;
         settings.sanitize();
         assert_eq!(settings.smooth_run_tick_count, 1);
+
+        settings.smooth_run_tick_count = -4;
+        settings.sanitize();
+        assert_eq!(settings.smooth_run_tick_count, 1);
+
         settings.smooth_run_tick_count = 20;
+        let changes = settings.sanitize();
+        assert_eq!(settings.smooth_run_tick_count, 21);
+        assert_eq!(changes[0].field, "smoothRunTickCount");
         assert!(settings.sanitize().is_empty());
     }
 
