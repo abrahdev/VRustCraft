@@ -21,7 +21,9 @@
 //! platform info without calling `finish_and_exit`.
 
 use super::*;
-use crate::vr::camera::{NEAR_PLANE, VrRig, conservative_fov_degrees};
+use crate::vr::camera::{
+    NEAR_PLANE, VrRig, conservative_fov_degrees, merged_head_pose,
+};
 use crate::vr::frame::{VR_UI_HEIGHT, VR_UI_WIDTH, VrUiLayout};
 use crate::vr::input::{
     HandPoses, KEY_BACK, KEY_FORWARD, KEY_JUMP, KEY_LEFT, KEY_RIGHT, KEY_SNEAK, KEY_SPRINT,
@@ -31,6 +33,7 @@ use crate::vr::input::{
     ui_laser_input,
 };
 use crate::vr::runtime::{VrPlatformState, is_swapchain_state};
+use crate::vr::setup::{self, SetupPhase, VrSetup, VrSetupInput};
 use horizon_client::datapack::DataPack;
 use horizon_client::hud::GuiScale;
 use horizon_client::input_mode::InputMode;
@@ -140,6 +143,10 @@ struct VrFrameSlot {
     rig: VrRig,
     /// Head (`stage_from_head`) pose used to place the rig at the frame's camera.
     head_stage: XrPose,
+    /// `Frame::camera` of the last fully drawn frame: the rig follows game-player camera
+    /// movement by this delta, keeping the roomscale offset untouched. `None` on the first
+    /// frame (explicit anchor at the game camera).
+    last_camera: Option<glam::DVec3>,
     /// Conservative symmetric vertical FOV (degrees) covering every eye's asymmetric FOV.
     culling_fov_degrees: f32,
     /// Whether `consume_vr_frame` drew this XR frame. An unconsumed frame must be
@@ -244,18 +251,10 @@ fn clear_vr_frame() {
     });
 }
 
-/// Head pose for the rig: eye 0's orientation at the midpoint of the views' positions so
-/// stereo eye offsets stay symmetric around the game camera.
+/// Head pose for the rig from both eye poses: mean position and slerped orientation, so
+/// yaw/pitch/aiming read the merged head rather than eye 0 alone.
 fn head_pose_from_eyes(eyes: &[EyeFrame]) -> XrPose {
-    let Some(first) = eyes.first() else {
-        return XrPose::IDENTITY;
-    };
-    let mut sum = first.pose.position;
-    for eye in &eyes[1..] {
-        sum += eye.pose.position;
-    }
-    let position = sum / eyes.len().max(1) as f32;
-    XrPose::new(position, first.pose.orientation)
+    merged_head_pose(eyes.iter().map(|eye| eye.pose))
 }
 
 /// Conservative culling FOV covering every XR eye's asymmetric extents on the eye image's
@@ -293,6 +292,7 @@ fn begin_vr_frame(
     targets: &[EyeTarget<'_>],
     rig: VrRig,
     head_stage: XrPose,
+    last_camera: Option<glam::DVec3>,
 ) -> VrFrameGuard {
     clear_ui_snapshot();
     let culling_fov_degrees = culling_fov_from_eyes(eyes, targets);
@@ -318,6 +318,7 @@ fn begin_vr_frame(
             targets: target_buffer,
             rig,
             head_stage,
+            last_camera,
             culling_fov_degrees,
             consumed: false,
         });
@@ -325,9 +326,14 @@ fn begin_vr_frame(
     VrFrameGuard
 }
 
-/// Take the frame's final rig and whether the game consumed/drew it, then clean the slot.
-fn finish_vr_frame(guard: VrFrameGuard) -> Option<(VrRig, bool)> {
-    let result = VR_FRAME.with(|cell| cell.borrow().as_ref().map(|slot| (slot.rig, slot.consumed)));
+/// Take the frame's final rig, last camera and whether the game consumed/drew it, then
+/// clean the slot.
+fn finish_vr_frame(guard: VrFrameGuard) -> Option<(VrRig, Option<glam::DVec3>, bool)> {
+    let result = VR_FRAME.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|slot| (slot.rig, slot.last_camera, slot.consumed))
+    });
     drop(guard);
     result
 }
@@ -353,7 +359,22 @@ pub(super) fn consume_vr_frame(renderer: &mut Renderer, frame: &Frame<'_>) -> Op
             return Some(Ok(true));
         }
         let mut rig = slot.rig;
-        rig.place_head_at(slot.head_stage, frame.camera);
+        // Persistent roomscale anchor: the first drawn frame places the stage origin so the
+        // tracked head sits at the game camera; later frames follow game-camera movement
+        // (locomotion/teleport/respawn) by moving the origin by the same delta. The HMD's
+        // physical offset in stage space stays untouched, so roomscale/crouch/lean work.
+        let next_camera = if frame.camera.is_finite() {
+            match slot.last_camera {
+                Some(last) if (frame.camera - last).is_finite() => {
+                    rig.move_origin(frame.camera - last);
+                }
+                Some(_) => {}
+                None => rig.place_head_at(slot.head_stage, frame.camera),
+            }
+            Some(frame.camera)
+        } else {
+            slot.last_camera
+        };
         let mut result: Result<bool> = Ok(true);
         for (eye, target) in slot.eyes.iter().zip(slot.targets.iter()) {
             let eye_view =
@@ -373,12 +394,12 @@ pub(super) fn consume_vr_frame(renderer: &mut Renderer, frame: &Frame<'_>) -> Op
                 }
             }
         }
-        rig.update_head(slot.head_stage);
-        slot.rig = rig;
         // Only a fully drawn frame is presentable; a partial/refused draw leaves the frame
         // unconsumed so the XR driver aborts the swapchain image instead of showing it.
         slot.consumed = matches!(result, Ok(true));
         if slot.consumed {
+            slot.rig = rig;
+            slot.last_camera = next_camera;
             capture_ui_snapshot(frame);
         }
         Some(result)
@@ -500,8 +521,10 @@ enum BootStep {
 }
 
 /// One boot/loading stereo frame: draws the wordmark, logs, progress and any failure message
-/// with `draw_boot` on `HudAtlas::boot`, one `HudBatch` and one `loading_frame` rendered into
-/// both eye targets with `render_eye_to_view`.
+/// with `draw_boot` on `HudAtlas::boot` (or the larger setup card when `show_logs` is false),
+/// one `HudBatch` and one `loading_frame` rendered into both eye targets with
+/// `render_eye_to_view`. When controller actions are available, the frame is sampled and
+/// `on_input` receives it after a focused rendered frame (VR setup menu input).
 #[allow(clippy::too_many_arguments)]
 fn boot_frame(
     platform: &mut VrPlatformState,
@@ -511,19 +534,45 @@ fn boot_frame(
     batch_slot: &mut Option<((u32, u32), HudBatch)>,
     logs: &mut Vec<String>,
     logs_at: &mut Instant,
-    status: &str,
+    status_lines: &[String],
     failure: Option<&str>,
+    show_logs: bool,
+    mut on_input: impl FnMut(&VrInputFrame),
 ) -> Result<BootStep> {
+    let sampled_frame: RefCell<Option<VrInputFrame>> = RefCell::new(None);
+    let focused = Cell::new(false);
     let outcome = {
-        let VrPlatformState { frame_driver, .. } = platform;
+        let VrPlatformState {
+            frame_driver,
+            actions,
+            ..
+        } = platform;
         frame_driver.run_frame_multi(
-            |_session: &openxr::Session<openxr::Vulkan>,
+            |session: &openxr::Session<openxr::Vulkan>,
              _time: openxr::Time|
-             -> std::result::Result<(), horizon_xr_gpu::XrGpuError> { Ok(()) },
+             -> std::result::Result<(), horizon_xr_gpu::XrGpuError> {
+                if show_logs {
+                    // Boot/loading/error frames do not consume controller input.
+                    return Ok(());
+                }
+                let frame = match actions.as_mut() {
+                    Some(actions) => match actions.sync_and_read(session) {
+                        Ok(frame) => frame,
+                        Err(error) => {
+                            log::warn!("VR: XR input sync failed while booting: {error}");
+                            VrInputFrame::default()
+                        }
+                    },
+                    None => VrInputFrame::default(),
+                };
+                *sampled_frame.borrow_mut() = Some(frame);
+                Ok(())
+            },
             |eyes: &[EyeFrame], targets: &[EyeTarget<'_>]| -> std::result::Result<(), String> {
                 let (Some(first_eye), Some(first_target)) = (eyes.first(), targets.first()) else {
                     return Err("no XR views".into());
                 };
+                focused.set(first_eye.focused);
                 let size = (first_target.texture.width(), first_target.texture.height());
                 if size.0 == 0 || size.1 == 0 {
                     return Err(format!("eye target is empty ({}x{})", size.0, size.1));
@@ -542,23 +591,33 @@ fn boot_frame(
                 }
                 let batch = &mut batch_slot.as_mut().expect("batch").1;
                 clear_hud_batch(batch);
-                if logs_at.elapsed() >= Duration::from_millis(200) {
-                    *logs_at = Instant::now();
-                    *logs = crate::logging::recent_lines();
-                }
-                let line_count = logs.len() + 1 + failure.map_or(0, |f| f.lines().count() + 1);
-                let mut display = Vec::with_capacity(line_count);
-                display.extend(logs.iter().cloned());
-                if failure.is_none() && !status.is_empty() {
-                    display.push(status.to_owned());
-                }
-                if let Some(failure) = failure {
-                    display.push("VRustCraft could not start:".to_owned());
-                    for line in failure.lines() {
-                        display.push(line.to_owned());
+                if show_logs {
+                    if logs_at.elapsed() >= Duration::from_millis(200) {
+                        *logs_at = Instant::now();
+                        *logs = crate::logging::recent_lines();
                     }
+                    let line_count =
+                        logs.len() + status_lines.len() + failure.map_or(0, |f| f.lines().count() + 1);
+                    let mut display = Vec::with_capacity(line_count);
+                    display.extend(logs.iter().cloned());
+                    if failure.is_none() {
+                        display.extend(status_lines.iter().cloned());
+                    } else if let Some(failure) = failure {
+                        display.push("VRustCraft could not start:".to_owned());
+                        for line in failure.lines() {
+                            display.push(line.to_owned());
+                        }
+                    }
+                    crate::ui_theme::draw_boot(atlas, batch, &display);
+                } else if failure.is_some() {
+                    let mut display = vec!["VRustCraft could not start:".to_owned()];
+                    if let Some(failure) = failure {
+                        display.extend(failure.lines().map(str::to_owned));
+                    }
+                    crate::ui_theme::draw_boot(atlas, batch, &display);
+                } else {
+                    draw_setup_boot(atlas, batch, status_lines);
                 }
-                crate::ui_theme::draw_boot(atlas, batch, &display);
                 let mut frame = super::loading_window::loading_frame(batch);
                 let head = head_pose_from_eyes(eyes);
                 let camera = glam::DVec3::new(0.5, 100.0, 0.5);
@@ -590,6 +649,11 @@ fn boot_frame(
             },
         )
     };
+    if matches!(outcome, Ok(FrameOutcome::Rendered)) && focused.get() {
+        if let Some(frame) = sampled_frame.into_inner() {
+            on_input(&frame);
+        }
+    }
     match outcome {
         Ok(FrameOutcome::Rendered) => Ok(BootStep::Continue),
         Ok(FrameOutcome::Skipped) => {
@@ -605,6 +669,94 @@ fn boot_frame(
         }
         Err(error) => Err(format!("XR frame: {error}").into()),
     }
+}
+
+/// Draw the VR setup status text in a readable centered card over the black boot screen,
+/// using the boot HUD font.
+fn draw_setup_boot(atlas: &HudAtlas, batch: &mut HudBatch, lines: &[String]) {
+    use crate::ui_theme::{Face, Ui, color};
+    batch.fill(
+        atlas,
+        0.0,
+        0.0,
+        batch.width,
+        batch.height,
+        color::hex(0x000000, 255),
+    );
+    let mut ui = Ui::new(atlas, batch, (0.0, 0.0));
+    let max_w = (ui.w * 0.74).max(280.0);
+    let body_size = (ui.w / 58.0).clamp(12.0, 20.0);
+    let title_size = (body_size * 1.4).clamp(16.0, 26.0);
+    let mut wrapped = Vec::new();
+    for (index, text) in lines.iter().enumerate() {
+        let (face, size) = if index == 0 {
+            (Face::Semibold, title_size)
+        } else {
+            (Face::Regular, body_size)
+        };
+        for chunk in wrap_boot_text(&ui, face, size, text, max_w) {
+            wrapped.push((face, size, chunk));
+        }
+    }
+    let line_gap = 1.38;
+    let total: f32 = wrapped.iter().map(|(_, size, _)| size * line_gap).sum();
+    let mut y = ((ui.h - total) / 2.0).max(14.0);
+    for (index, (face, size, text)) in wrapped.into_iter().enumerate() {
+        let ink = if index == 0 || face == Face::Semibold {
+            color::text()
+        } else {
+            color::muted()
+        };
+        ui.text_centered(face, size, ui.w / 2.0, y, ink, &text);
+        y += size * line_gap;
+    }
+    ui.finish();
+}
+
+/// Word-wrap `text` to `max_w` dp in the boot card font, hard-breaking a word wider than the
+/// line (paths/URLs).
+fn wrap_boot_text(
+    ui: &crate::ui_theme::Ui<'_>,
+    face: crate::ui_theme::Face,
+    size: f32,
+    text: &str,
+    max_w: f32,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in text.lines() {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            let candidate = if line.is_empty() {
+                word.to_owned()
+            } else {
+                format!("{line} {word}")
+            };
+            if ui.measure(face, size, &candidate) <= max_w {
+                line = candidate;
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            if ui.measure(face, size, word) <= max_w {
+                line = word.to_owned();
+                continue;
+            }
+            let mut piece = String::new();
+            for ch in word.chars() {
+                let next = format!("{piece}{ch}");
+                if !piece.is_empty() && ui.measure(face, size, &next) > max_w {
+                    lines.push(std::mem::take(&mut piece));
+                }
+                piece.push(ch);
+            }
+            if !piece.is_empty() {
+                line = piece;
+            }
+        }
+        lines.push(line);
+    }
+    lines
 }
 
 /// Keep showing the boot screen with a clear message until Destroy or `FrameOutcome::Exit`.
@@ -656,8 +808,10 @@ fn run_error_screen(
             &mut batch_slot,
             &mut logs,
             &mut logs_at,
-            "",
+            &[],
             Some(failure),
+            true,
+            |_| {},
         )? {
             BootStep::Continue => {}
             BootStep::Exit => break,
@@ -781,29 +935,12 @@ fn run_vr_inner(
         return Ok(VrOutcome::Stopped);
     }
 
-    // Read the sound events on a worker from the start, as the flat loading screen does, and
-    // open the device with the pre-read registry instead of blocking the handoff on
-    // `Audio::with_device`'s own `SoundRegistry::load`.
-    let mut sound_registry = if options.execution_role.is_client() {
-        let root = vanilla_root.clone();
-        match std::thread::Builder::new()
-            .name("vr-sound-registry".into())
-            .spawn(move || {
-                // Older builds left the sounds out.
-                horizon_client::preparer::complete_sounds(&root);
-                horizon_client::sound_events::SoundRegistry::load(
-                    &horizon_assets::resource_source::ResourceSource::directory(root),
-                )
-            }) {
-            Ok(worker) => Some(worker),
-            Err(error) => {
-                log::warn!("VR: could not start the sound registry worker: {error}");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    // The sound registry worker starts once the VR setup flow has made the resources
+    // available (see below), before the resource loader, so it reads the real prepared
+    // sounds instead of an empty/missing folder.
+    let mut sound_registry: Option<
+        std::thread::JoinHandle<horizon_client::sound_events::SoundRegistry>,
+    > = None;
 
     let boot_atlas = HudAtlas::boot();
     let mut boot_renderer = Some(match platform.build_boot_renderer(&boot_atlas) {
@@ -822,6 +959,115 @@ fn run_vr_inner(
     let mut batch_slot = None;
     let mut logs = Vec::new();
     let mut logs_at = Instant::now() - Duration::from_secs(1);
+    let mut background_paused = lifecycle.paused;
+
+    // First start / missing resources: run the account + game-files + preparation (or import)
+    // flow on the stereo boot screen until the prepared resources are usable in `vanilla_root`.
+    let mut setup = if setup::resources_ready(&vanilla_root) {
+        None
+    } else {
+        log::info!("VR: prepared resources missing; starting the VR setup flow");
+        Some(VrSetup::new(
+            vanilla_root.clone(),
+            vec![crate::import::inbox_dir()],
+        ))
+    };
+    if let Some(controller) = setup.as_mut() {
+        let mut setup_input = VrSetupInput::new();
+        loop {
+            let events = lifecycle.pump();
+            if events.destroyed || lifecycle.destroyed {
+                log::info!("VR: destroyed during setup");
+                return Ok(VrOutcome::Stopped);
+            }
+            if events.paused || events.stopped {
+                background_paused = true;
+                log::info!("VR: activity paused during setup");
+                setup_input.reset();
+            }
+            if events.resumed {
+                background_paused = false;
+                log::info!("VR: activity resumed during setup");
+            }
+            if background_paused != lifecycle.paused {
+                background_paused = lifecycle.paused;
+            }
+            if background_paused {
+                let session_exit = match platform.frame_driver.poll_session_events() {
+                    Ok(outcome) => matches!(outcome, Some(FrameOutcome::Exit)),
+                    Err(error) => {
+                        return Err(format!("XR session events: {error}").into());
+                    }
+                };
+                if session_exit {
+                    return Ok(VrOutcome::Stopped);
+                }
+                setup_input.reset();
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            let phase = controller.poll();
+            if matches!(phase, SetupPhase::Ready) {
+                log::info!("VR: setup complete; prepared resources are ready");
+                break;
+            }
+            let lines = controller.status_lines();
+            let mut action = None;
+            let step = boot_frame(
+                &mut platform,
+                boot_renderer.as_mut().expect("boot renderer"),
+                &boot_atlas,
+                &mut rig,
+                &mut batch_slot,
+                &mut logs,
+                &mut logs_at,
+                &lines,
+                None,
+                false,
+                |frame: &VrInputFrame| {
+                    action = setup_input.update(&config.input, frame.clone());
+                },
+            )?;
+            if let Some(action) = action {
+                if let SetupPhase::DeviceCode { link, .. } = controller.phase().clone()
+                    && action == setup::Action::Confirm
+                {
+                    if horizon_client::platform::open_link(&link) != Some(true) {
+                        log::warn!("VR: could not open sign-in link in browser: {link}");
+                    }
+                } else {
+                    controller.apply_action(action);
+                }
+                if matches!(controller.poll(), SetupPhase::Ready) {
+                    log::info!("VR: setup complete; prepared resources are ready");
+                    break;
+                }
+            }
+            match step {
+                BootStep::Continue => {}
+                BootStep::Exit => return Ok(VrOutcome::Stopped),
+            }
+        }
+    }
+    drop(setup);
+
+    if options.execution_role.is_client() {
+        let root = vanilla_root.clone();
+        match std::thread::Builder::new()
+            .name("vr-sound-registry".into())
+            .spawn(move || {
+                // Older builds left the sounds out.
+                horizon_client::preparer::complete_sounds(&root);
+                horizon_client::sound_events::SoundRegistry::load(
+                    &horizon_assets::resource_source::ResourceSource::directory(root),
+                )
+            }) {
+            Ok(worker) => sound_registry = Some(worker),
+            Err(error) => {
+                log::warn!("VR: could not start the sound registry worker: {error}");
+            }
+        }
+    }
 
     let progress = Progress::new();
     let mut handle: Option<std::thread::JoinHandle<()>> = None;
@@ -841,7 +1087,6 @@ fn run_vr_inner(
     }
     let mut gui: Option<UiResources> = None;
     let mut ui_root: Option<PathBuf> = None;
-    let mut background_paused = lifecycle.paused;
 
     let end = 'loading: loop {
         let events = lifecycle.pump();
@@ -948,8 +1193,10 @@ fn run_vr_inner(
             &mut batch_slot,
             &mut logs,
             &mut logs_at,
-            &status,
+            std::slice::from_ref(&status),
             failure.as_deref(),
+            true,
+            |_| {},
         ) {
             Ok(step) => step,
             Err(error) => {
@@ -1191,6 +1438,11 @@ fn run_game_loop(
         flow: Cell::new(ControlFlow::Poll),
     };
     let mut rig = VrRig::from_config(&config);
+    rig.set_seated(config.comfort.mode.is_seated());
+    if config.comfort.allow_origin_offset || config.comfort.mode.is_seated() {
+        rig.set_origin_offset(config.comfort.origin_offset.as_dvec3());
+    }
+    let mut last_camera: Option<glam::DVec3> = None;
     let mut input_state = VrInputState::new();
     let mut game_input = VrGameInput::new();
     let eye_size = game
@@ -1344,16 +1596,33 @@ fn run_game_loop(
                     // Take this frame's valid sample; on sync failure reuse the last valid frame
                     // instead of the default (which would release held controls and make flanks).
                     let frame_input = retained_input.borrow_mut().take();
+                    let playing = game.vr_playing();
+                    // Head pose is the merged pose of both eyes; the rig keeps its persistent
+                    // anchor (consume_vr_frame follows frame.camera movement by the camera delta),
+                    // so roomscale/crouch/lean are physical offsets, not re-anchored away.
                     rig.update_head(head);
-                    rig.apply_input(&frame_input, &config, dt);
-                    rig.update_head(head);
+                    rig.apply_input_if(&frame_input, &config, dt, playing);
                     input_state.update(&config.input, frame_input);
                     game.set_vr_look(rig.starling_yaw_degrees(), rig.starling_pitch_degrees());
+                    let poses = hand_poses.get();
+                    let aim = if playing {
+                        crate::vr::aim::aim_from_state(
+                            head,
+                            &poses,
+                            &input_state,
+                            rig.world_from_stage_rotation(),
+                            crate::vr::aim::DEFAULT_DOMINANT_HAND,
+                            config.input.trigger_threshold,
+                        )
+                    } else {
+                        None
+                    };
+                    game.set_vr_aim(aim);
                     let ui_pointer_engaged = ui_input.update_pointer(
                         game,
                         &ctl,
                         head,
-                        &hand_poses.get(),
+                        &poses,
                         input_state.frame(),
                     );
                     game_input.apply(game, &ctl, &input_state, &config, ui_pointer_engaged);
@@ -1379,8 +1648,9 @@ fn run_game_loop(
                     input_state.reset();
                     rig.reset_turn_latch();
                     ui_input.cancel_and_dispatch(game, &ctl);
+                    game.set_vr_aim(None);
                 }
-                let frame_guard = begin_vr_frame(eyes, targets, rig, head);
+                let frame_guard = begin_vr_frame(eyes, targets, rig, head, last_camera);
                 if focused {
                     game.idle(&ctl);
                 } else {
@@ -1388,10 +1658,11 @@ fn run_game_loop(
                         .map_err(|error| error.to_string())?;
                 }
                 let finished = finish_vr_frame(frame_guard);
-                let Some((updated_rig, consumed)) = finished else {
+                let Some((updated_rig, updated_camera, consumed)) = finished else {
                     return Err(UNCONSUMED_FRAME_ERROR.to_string());
                 };
                 rig = updated_rig;
+                last_camera = updated_camera;
                 if let Some(error) = game.error.take() {
                     return Err(error.to_string());
                 }
@@ -1510,6 +1781,7 @@ fn run_game_loop(
         }
     }
     ui_input.cancel_and_dispatch(game, &ctl);
+    game.set_vr_aim(None);
     clear_ui_snapshot();
     game_input.release_all(game, &ctl);
     retained_input.borrow_mut().reset();
@@ -1591,6 +1863,7 @@ fn reset_vr_input_with(
     input_state.reset();
     rig.reset_turn_latch();
     ui_input.cancel_and_dispatch(game, event_loop);
+    game.set_vr_aim(None);
     game_input.release_all(game, event_loop);
     game_input.suppress_until_neutral();
     if clear_retained {

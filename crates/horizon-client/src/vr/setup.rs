@@ -1286,14 +1286,21 @@ impl<B: SetupBackend> VrSetup<B> {
                 code: Some(code.clone()),
                 link: Some(link.clone()),
                 progress: None,
-                actions: vec![ActionHint {
-                    action: Action::Back,
-                    control: "B".into(),
-                    label: tr_or("horizon.account.cancel", "Cancel"),
-                }],
+                actions: vec![
+                    ActionHint {
+                        action: Action::Confirm,
+                        control: "A / RT".into(),
+                        label: tr_or("horizon.vr_setup.open_link_action", "Open link"),
+                    },
+                    ActionHint {
+                        action: Action::Back,
+                        control: "B".into(),
+                        label: tr_or("horizon.account.cancel", "Cancel"),
+                    },
+                ],
                 hint: tr_or(
                     "horizon.vr_setup.hint_device_code",
-                    "B: cancel sign-in · the game continues automatically when you finish",
+                    "A / RT: open the link in the browser · B: cancel sign-in · the game continues automatically when you finish",
                 ),
                 notice: self.notice.clone(),
             },

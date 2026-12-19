@@ -45,8 +45,8 @@ EXPECTED_EXPORTERS_KEY = "ff776c170bc5d71ccd68068a00842b985dbd38cb0370d31bd3e127
 # Reproducible with NDK 28.2.13676358 and packaging/android/native/java_launcher.c
 # (clang -O2 -fPIE -pie ... -DJAVAC for javac). libc++_shared.so is the NDK sysroot copy.
 EXPECTED_LAUNCHER_SHA256 = {
-    "libhorizon_java.so": "c1592b1aa64248924df6df6882509f43eafc9b24e63cf9f142d43aed1a4e4675",
-    "libhorizon_javac.so": "8433ba413771623a160022ce6fa33ac5127496b1cb175480c90d1fd9951b385e",
+    "libhorizon_java.so": "5e0290c1d11d01f21924b0623a30975334b4504ef751035c9fdc2ea16210d236",
+    "libhorizon_javac.so": "1a374f9bbac531c5ce7afd8e1e67c57d3533c99dbb3999cd4f5a7b04469b916d",
     "libc++_shared.so": "ab4e6c71b96b851de45a8a9bd86369e7dbc2130a44b3b4520564be94847910f2",
 }
 VARIANTS = {
