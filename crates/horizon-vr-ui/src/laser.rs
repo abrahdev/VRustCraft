@@ -17,7 +17,7 @@
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
-use crate::panel::{HitTestParams, PanelHit, Pose, StarlingScreen, UiPanel};
+use crate::panel::{HitTestParams, PanelHit, Pose, StarlingScreen, UiPanel, is_valid_pose};
 
 /// Default maximum laser distance in metres (panel intended ~1.5 m away).
 pub const DEFAULT_LASER_DISTANCE_M: f32 = 5.0;
@@ -432,6 +432,27 @@ impl LaserPointer {
         if input.modifiers != self.modifiers {
             self.modifiers = input.modifiers;
             events.push(PointerEvent::ModifiersChanged(self.modifiers));
+        }
+
+        if !is_valid_pose(input.aim) || !is_valid_pose(head_pose) {
+            for button in PointerButton::ALL {
+                let value = values[button.index()];
+                let state = &mut self.buttons[button.index()];
+                let was_active = state.latched || state.captured;
+                if state.captured {
+                    state.captured = false;
+                    events.push(PointerEvent::Up { button });
+                }
+                state.latched = false;
+                if was_active || value >= config.press_threshold {
+                    state.requires_release = true;
+                }
+            }
+            self.hover = None;
+            self.smoothed_screen = None;
+            self.last_screen = None;
+            self.scroll_accum = 0.0;
+            return events;
         }
 
         let hit = panel.hit_test(
@@ -1890,6 +1911,175 @@ mod tests {
             vec![PointerEvent::ModifiersChanged(PointerModifiers::NONE)]
         );
         assert!(laser.modifiers().is_empty());
+    }
+
+    #[test]
+    fn invalid_aim_and_head_poses_reject_hover_and_release_safely() {
+        let center = center_aim();
+        let invalid_poses = [
+            Pose {
+                position: Vec3::new(f32::NAN, 0.0, 2.0),
+                orientation: glam::Quat::IDENTITY,
+            },
+            Pose {
+                position: Vec3::new(0.0, f32::INFINITY, 2.0),
+                orientation: glam::Quat::IDENTITY,
+            },
+            Pose {
+                position: Vec3::new(0.0, 0.0, 2.0),
+                orientation: glam::Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
+            },
+            Pose {
+                position: Vec3::new(0.0, 0.0, 2.0),
+                orientation: glam::Quat::from_xyzw(f32::NAN, 0.0, 0.0, 1.0),
+            },
+            Pose {
+                position: Vec3::new(0.0, 0.0, 2.0),
+                orientation: glam::Quat::from_xyzw(0.0, 0.0, f32::INFINITY, 1.0),
+            },
+        ];
+
+        for invalid in invalid_poses {
+            let mut panel = panel();
+            let screen = screen();
+            let mut laser = exact_laser();
+
+            laser.update(
+                &mut panel,
+                Pose::IDENTITY,
+                &screen,
+                &LaserInput {
+                    aim: center,
+                    ..LaserInput::default()
+                },
+            );
+            let events = laser.update(
+                &mut panel,
+                Pose::IDENTITY,
+                &screen,
+                &button_input(center, PointerButton::Primary, 0.8),
+            );
+            assert_eq!(
+                events,
+                vec![PointerEvent::Down {
+                    button: PointerButton::Primary
+                }]
+            );
+            assert!(laser.is_dragging());
+
+            // An invalid pose must not hover, click or scroll; an active drag
+            // gets a safe Up and the button must be released before pressing.
+            let events = laser.update(
+                &mut panel,
+                Pose::IDENTITY,
+                &screen,
+                &LaserInput {
+                    aim: invalid,
+                    trigger: 0.8,
+                    scroll: 1.0,
+                    ..LaserInput::default()
+                },
+            );
+            assert_eq!(
+                events,
+                vec![PointerEvent::Up {
+                    button: PointerButton::Primary
+                }],
+                "invalid aim {invalid:?}"
+            );
+            assert!(laser.hover().is_none());
+            assert!(laser.cursor_screen().is_none());
+            assert!(!laser.is_dragging());
+            assert!(!laser.is_trigger_down());
+
+            let events = laser.update(
+                &mut panel,
+                Pose::IDENTITY,
+                &screen,
+                &LaserInput {
+                    aim: invalid,
+                    trigger: 0.8,
+                    scroll: 1.0,
+                    ..LaserInput::default()
+                },
+            );
+            assert!(events.is_empty(), "invalid pose repeats no events");
+
+            let events = laser.update(
+                &mut panel,
+                Pose::IDENTITY,
+                &screen,
+                &button_input(center, PointerButton::Primary, 0.8),
+            );
+            assert_eq!(
+                events,
+                vec![PointerEvent::Move { x: 200.0, y: 112.5 }],
+                "valid pose returns with Move but cannot press while held"
+            );
+            assert!(!laser.is_dragging());
+
+            let events = laser.update(
+                &mut panel,
+                Pose::IDENTITY,
+                &screen,
+                &button_input(center, PointerButton::Primary, 0.2),
+            );
+            assert!(events.is_empty());
+            let events = laser.update(
+                &mut panel,
+                Pose::IDENTITY,
+                &screen,
+                &button_input(center, PointerButton::Primary, 0.8),
+            );
+            assert_eq!(
+                events,
+                vec![PointerEvent::Down {
+                    button: PointerButton::Primary
+                }]
+            );
+        }
+
+        // An invalid head pose is rejected the same way, even for a world panel.
+        let mut panel = panel();
+        let screen = screen();
+        let mut laser = exact_laser();
+        laser.update(
+            &mut panel,
+            Pose::IDENTITY,
+            &screen,
+            &LaserInput {
+                aim: center,
+                ..LaserInput::default()
+            },
+        );
+        laser.update(
+            &mut panel,
+            Pose::IDENTITY,
+            &screen,
+            &button_input(center, PointerButton::Primary, 0.8),
+        );
+        let invalid_head = Pose {
+            position: Vec3::new(f32::NAN, 0.0, 0.0),
+            orientation: glam::Quat::IDENTITY,
+        };
+        let events = laser.update(
+            &mut panel,
+            invalid_head,
+            &screen,
+            &LaserInput {
+                aim: center,
+                trigger: 0.8,
+                ..LaserInput::default()
+            },
+        );
+        assert_eq!(
+            events,
+            vec![PointerEvent::Up {
+                button: PointerButton::Primary
+            }]
+        );
+        assert!(laser.hover().is_none());
+        assert!(!laser.is_dragging());
     }
 
     #[test]

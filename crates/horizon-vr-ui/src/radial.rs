@@ -162,8 +162,13 @@ impl RadialMenu {
         let half_wedge = PI / self.config.slots as f32;
         let hysteresis = self.config.angle_hysteresis_degrees.to_radians();
         let theta = vector.y.atan2(vector.x);
-        let candidate_distance = angular_distance(theta, self.slot_center_angle(candidate));
-        if candidate_distance <= half_wedge - hysteresis {
+        // Keep the current slot until the direction leaves the wedge expanded
+        // by the hysteresis margin. Comparing against the current slot (rather
+        // than requiring the candidate to be deep inside its own wedge) keeps
+        // hysteresis around the crossed boundary from trapping or skipping
+        // slots when the pointer jumps near a candidate's boundary.
+        let current_distance = angular_distance(theta, self.slot_center_angle(current));
+        if current_distance > half_wedge + hysteresis {
             self.selected = Some(candidate);
         }
         self.selected
@@ -435,6 +440,43 @@ mod tests {
         assert_eq!(immediate.update(direction(90.0, 1.0)), Some(0));
         assert_eq!(immediate.update(direction(67.4, 1.0)), Some(1));
         assert_eq!(immediate.update(direction(90.0, 1.0)), Some(0));
+    }
+
+    #[test]
+    fn continuous_crossings_around_the_wheel_reach_every_slot() {
+        // Fine steps around the full wheel must visit every slot in order.
+        let mut menu = RadialMenu::default();
+        let mut visited = std::collections::BTreeSet::new();
+        for step in 0..360 {
+            let selection = menu.update(direction(90.0 - step as f32, 1.0));
+            assert!(selection.is_some());
+            visited.insert(selection.unwrap());
+        }
+        assert_eq!(visited.len(), 8);
+
+        // Coarser frame-to-frame steps (36 degrees) must not get trapped in
+        // the angular hysteresis band near a boundary and skip slots.
+        let mut coarse = RadialMenu::default();
+        let mut coarse_seen = std::collections::BTreeSet::new();
+        for step in 0..11 {
+            let selection = coarse.update(direction(step as f32 * 36.0, 1.0));
+            coarse_seen.insert(selection.unwrap());
+        }
+        assert_eq!(coarse_seen.len(), 8, "visited slots: {coarse_seen:?}");
+
+        // A held direction near a boundary switches once the margin is crossed
+        // and does not stay stuck when moving onward around the wheel.
+        let mut hold = RadialMenu::new(RadialConfig {
+            angle_hysteresis_degrees: 5.0,
+            ..RadialConfig::default()
+        })
+        .unwrap();
+        assert_eq!(hold.update(direction(90.0, 1.0)), Some(0));
+        assert_eq!(hold.update(direction(65.0, 1.0)), Some(0));
+        assert_eq!(hold.update(direction(60.0, 1.0)), Some(1));
+        assert_eq!(hold.update(direction(30.0, 1.0)), Some(1));
+        assert_eq!(hold.update(direction(20.0, 1.0)), Some(1));
+        assert_eq!(hold.update(direction(15.0, 1.0)), Some(2));
     }
 
     #[test]

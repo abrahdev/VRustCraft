@@ -729,14 +729,17 @@ impl StarlingScreen {
         }
     }
 
-    /// Converts UV coordinates to GUI screen coordinates.
+    /// Converts UV coordinates to GUI screen coordinates (`uv * gui_size - origin`).
     pub fn uv_to_gui(&self, uv: Vec2) -> Vec2 {
-        uv * self.gui_size
+        uv * self.gui_size - self.origin
     }
 
-    /// Converts GUI screen coordinates to UV coordinates.
+    /// Converts GUI screen coordinates to UV coordinates (`(gui + origin) / gui_size`).
     pub fn gui_to_uv(&self, gui: Vec2) -> Vec2 {
-        Vec2::new(gui.x / self.gui_size.x, gui.y / self.gui_size.y)
+        Vec2::new(
+            (gui.x + self.origin.x) / self.gui_size.x,
+            (gui.y + self.origin.y) / self.gui_size.y,
+        )
     }
 
     /// Converts GUI screen coordinates to physical window pixels
@@ -1080,17 +1083,17 @@ mod tests {
         assert_vec2_close(panel.uv_to_pixel(uv), pixel);
 
         let gui = panel.pixel_to_screen(pixel, &screen);
-        assert_vec2_close(gui, Vec2::new(128.0, 64.0));
+        assert_vec2_close(gui, Vec2::new(120.0, 60.0));
         assert_vec2_close(panel.screen_to_pixel(gui, &screen), pixel);
         assert_vec2_close(screen.window_to_gui(screen.gui_to_window(gui)), gui);
 
         let window = panel.pixel_to_window(pixel, &screen);
-        assert_vec2_close(window, Vec2::new(272.0, 136.0));
+        assert_vec2_close(window, Vec2::new(256.0, 128.0));
         assert_vec2_close(panel.window_to_pixel(window, &screen), pixel);
 
         assert_vec2_close(
             panel.pixel_to_screen(panel.pixel_size(), &screen),
-            Vec2::new(512.0, 256.0),
+            Vec2::new(504.0, 252.0),
         );
 
         let odd = StarlingScreen::new([1601, 901], 4.0, [0.0, 0.0]);
@@ -1099,6 +1102,39 @@ mod tests {
         assert_vec2_close(corner_gui, Vec2::new(400.25, 225.25));
         assert_vec2_close(odd.gui_to_window(corner_gui), Vec2::new(1601.0, 901.0));
         assert_vec2_close(odd.gui_to_uv(corner_gui), Vec2::ONE);
+    }
+
+    #[test]
+    fn uv_to_gui_subtracts_origin_and_is_coherent_with_gui_mapping() {
+        let screen = StarlingScreen::new([800, 600], 2.0, [16.0, 8.0]);
+        assert_vec2_close(screen.gui_size, Vec2::new(400.0, 300.0));
+
+        for uv in [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(0.25, 0.75),
+            Vec2::new(0.5, 0.5),
+            Vec2::new(1.0, 1.0),
+        ] {
+            let gui = screen.uv_to_gui(uv);
+            assert_vec2_close(gui, uv * screen.gui_size - screen.origin);
+            assert_vec2_close(screen.gui_to_uv(gui), uv);
+            let window = screen.gui_to_window(gui);
+            assert_vec2_close(window, uv * Vec2::new(800.0, 600.0));
+        }
+        assert_vec2_close(screen.uv_to_gui(Vec2::ZERO), Vec2::new(-16.0, -8.0));
+        assert_vec2_close(screen.uv_to_gui(Vec2::ONE), Vec2::new(384.0, 292.0));
+
+        let panel = UiPanel::world(1.6, 0.9, 1600, 900, Pose::IDENTITY).unwrap();
+        for pixel in [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(400.0, 225.0),
+            Vec2::new(1600.0, 900.0),
+        ] {
+            let gui = panel.pixel_to_screen(pixel, &screen);
+            assert_vec2_close(panel.screen_to_pixel(gui, &screen), pixel);
+            let window = panel.pixel_to_window(pixel, &screen);
+            assert_vec2_close(panel.window_to_pixel(window, &screen), pixel);
+        }
     }
 
     #[test]

@@ -19,7 +19,7 @@ use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
 use crate::laser::{PointerButton, PointerEvent, PointerModifiers};
-use crate::panel::{PanelHit, StarlingScreen, UiPanel};
+use crate::panel::{PanelHit, PanelSpace, StarlingScreen, UiPanel, is_valid_pose};
 
 /// Default delay before a held key starts repeating.
 pub const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
@@ -372,7 +372,7 @@ impl KeyboardLayout {
         screen: &StarlingScreen,
         screen_point: Vec2,
     ) -> Option<VirtualKey> {
-        if !screen_point.is_finite() {
+        if !screen_point.is_finite() || !panel_is_usable(panel) || !screen_is_usable(screen) {
             return None;
         }
         self.hit_test_uv(panel.screen_to_uv(screen_point, screen))
@@ -557,14 +557,20 @@ impl VirtualKeyboard {
         events
     }
 
-    /// Processes laser pointer events for one frame at `now`, advancing key
-    /// repeat first and returning keyboard events in order.
+    /// Processes laser pointer events for one frame at `now`, returning
+    /// keyboard events in order.
     ///
     /// Only the primary button presses/releases keys; secondary, middle and
     /// wheel events are ignored by the keyboard. [`PointerEvent::Move`] and
     /// primary button edges are hit-tested against the layout through the
     /// panel and Starling GUI screen coordinates, so a smoothed laser cursor
     /// highlights and presses the actual key under it.
+    ///
+    /// Pointer events are applied before auto-repeat advances: an `Up` in this
+    /// frame releases the key without emitting repeats first, and key repeat
+    /// never runs unless a key is actually held down. Leaving the panel/layout
+    /// clears the hover; when the laser loses the panel entirely, call
+    /// [`VirtualKeyboard::pointer_lost`].
     pub fn process_pointer(
         &mut self,
         events: &[PointerEvent],
@@ -572,7 +578,10 @@ impl VirtualKeyboard {
         screen: &StarlingScreen,
         now: Instant,
     ) -> Vec<VirtualKeyEvent> {
-        let mut out = self.update(now);
+        if !panel_is_usable(panel) || !screen_is_usable(screen) {
+            return self.pointer_lost();
+        }
+        let mut out = Vec::new();
         for event in events {
             match *event {
                 PointerEvent::Move { x, y } => {
@@ -606,7 +615,19 @@ impl VirtualKeyboard {
                 | PointerEvent::Scroll { .. } => {}
             }
         }
+        out.extend(self.update(now));
         out
+    }
+
+    /// Clears hover/pointer tracking when the laser leaves the panel or the
+    /// panel is hidden. A key still held by the pointer is released and its
+    /// `Released` event returned.
+    pub fn pointer_lost(&mut self) -> Vec<VirtualKeyEvent> {
+        let mut events = Vec::new();
+        self.release_active(&mut events);
+        self.pointer_screen = None;
+        self.hovered = None;
+        events
     }
 
     /// Releases the active key (if any), clears hover and modifiers, and
@@ -690,6 +711,29 @@ impl VirtualKeyboard {
             text: None,
         });
     }
+}
+
+fn screen_is_usable(screen: &StarlingScreen) -> bool {
+    screen.gui_size.is_finite()
+        && screen.gui_size.x > 0.0
+        && screen.gui_size.y > 0.0
+        && screen.gui_scale.is_finite()
+        && screen.gui_scale > 0.0
+        && screen.origin.is_finite()
+}
+
+fn panel_is_usable(panel: &UiPanel) -> bool {
+    let pose_valid = match panel.space {
+        PanelSpace::World(pose) => is_valid_pose(pose),
+        PanelSpace::HeadLocked { offset_from_head } => is_valid_pose(offset_from_head),
+    };
+    panel.width_m.is_finite()
+        && panel.width_m > 0.0
+        && panel.height_m.is_finite()
+        && panel.height_m > 0.0
+        && panel.pixel_width > 0
+        && panel.pixel_height > 0
+        && pose_valid
 }
 
 #[cfg(test)]
@@ -851,6 +895,14 @@ mod tests {
         assert_eq!(
             layout.hit_test_screen(&panel, &screen, back_to_gui),
             Some(key)
+        );
+
+        let shore = StarlingScreen::new([1600, 900], 4.0, [8.0, 4.0]);
+        let offset_gui = shore.uv_to_gui(uv);
+        assert_eq!(
+            layout.hit_test_screen(&panel, &shore, offset_gui),
+            Some(key),
+            "non-zero interface origin must round-trip through uv_to_gui/gui_to_uv"
         );
 
         let aim = aim_for_uv(&panel, uv);
@@ -1362,6 +1414,196 @@ mod tests {
         assert_eq!(kb.hovered_key(), None);
         assert!(kb.cancel().is_empty());
         assert!(kb.update(t0 + Duration::from_secs(1)).is_empty());
+    }
+
+    #[test]
+    fn pointer_up_at_repeat_time_releases_without_repeats_and_no_phase_sticks() {
+        let panel = panel();
+        let screen = screen();
+        let mut kb = keyboard();
+        let t0 = Instant::now();
+        let pressed = press(&mut kb, &panel, &screen, VirtualKey::Character('a'), t0);
+        assert_eq!(pressed.len(), 1);
+        assert_eq!(kb.pressed_key(), Some(VirtualKey::Character('a')));
+
+        // Long after the repeat delay, the Up event must release the key
+        // without emitting repeats first.
+        let released = kb.process_pointer(
+            &[PointerEvent::Up {
+                button: PointerButton::Primary,
+            }],
+            &panel,
+            &screen,
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(
+            released,
+            vec![VirtualKeyEvent {
+                key: VirtualKey::Character('a'),
+                state: KeyState::Released,
+                repeat: false,
+                modifiers: KeyModifiers::NONE,
+                text: None,
+            }]
+        );
+        assert!(kb.update(t0 + Duration::from_secs(2)).is_empty());
+
+        // A tap whose Down and Up arrive in one frame emits only the press
+        // and release edges, never a repeat.
+        let point = {
+            let layout = kb.layout().clone();
+            key_screen_point(&layout, &screen, VirtualKey::Character('b'))
+        };
+        let events = kb.process_pointer(
+            &[
+                PointerEvent::Move {
+                    x: point.x,
+                    y: point.y,
+                },
+                PointerEvent::Down {
+                    button: PointerButton::Primary,
+                },
+                PointerEvent::Up {
+                    button: PointerButton::Primary,
+                },
+            ],
+            &panel,
+            &screen,
+            t0 + Duration::from_secs(3),
+        );
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].state, KeyState::Pressed);
+        assert!(!events[0].repeat);
+        assert_eq!(events[1].state, KeyState::Released);
+        assert!(kb.pressed_key().is_none());
+        assert!(kb.update(t0 + Duration::from_secs(4)).is_empty());
+
+        // A fresh keyboard with no key down never repeats.
+        let mut idle = keyboard();
+        assert!(idle.update(t0 + Duration::from_secs(5)).is_empty());
+    }
+
+    #[test]
+    fn hover_clears_when_leaving_panel_and_pointer_lost_releases_the_key() {
+        let panel = panel();
+        let screen = screen();
+        let mut kb = keyboard();
+        let t0 = Instant::now();
+        let layout = kb.layout().clone();
+        let a_point = key_screen_point(&layout, &screen, VirtualKey::Character('a'));
+        let b_point = key_screen_point(&layout, &screen, VirtualKey::Character('b'));
+
+        let events = kb.process_pointer(
+            &[PointerEvent::Move {
+                x: a_point.x,
+                y: a_point.y,
+            }],
+            &panel,
+            &screen,
+            t0,
+        );
+        assert!(events.is_empty());
+        assert_eq!(kb.hovered_key(), Some(VirtualKey::Character('a')));
+
+        // Leaving the screen/panel clears the hover.
+        let events = kb.process_pointer(
+            &[PointerEvent::Move {
+                x: -20.0,
+                y: screen.gui_size.y + 20.0,
+            }],
+            &panel,
+            &screen,
+            t0,
+        );
+        assert!(events.is_empty());
+        assert_eq!(kb.hovered_key(), None);
+        assert!(kb.process_pointer(&[], &panel, &screen, t0).is_empty());
+
+        // Moving over a gap clears hover too, then moving onto a key sets it.
+        let gap = {
+            let q = layout.key_bounds(VirtualKey::Character('q')).unwrap();
+            let w = layout.key_bounds(VirtualKey::Character('w')).unwrap();
+            Vec2::new((q.u_max + w.u_min) * 0.5, q.center_uv().y)
+        };
+        let gap_screen = screen.uv_to_gui(gap);
+        kb.process_pointer(
+            &[
+                PointerEvent::Move {
+                    x: a_point.x,
+                    y: a_point.y,
+                },
+                PointerEvent::Move {
+                    x: gap_screen.x,
+                    y: gap_screen.y,
+                },
+            ],
+            &panel,
+            &screen,
+            t0,
+        );
+        assert_eq!(kb.hovered_key(), None);
+        kb.process_pointer(
+            &[PointerEvent::Move {
+                x: b_point.x,
+                y: b_point.y,
+            }],
+            &panel,
+            &screen,
+            t0,
+        );
+        assert_eq!(kb.hovered_key(), Some(VirtualKey::Character('b')));
+
+        // Losing/invalidating the panel stops hover hit-testing, even with no
+        // new pointer event in the frame.
+        let mut hidden = panel.clone();
+        hidden.width_m = f32::NAN;
+        let events = kb.process_pointer(&[], &hidden, &screen, t0);
+        assert!(events.is_empty());
+        assert_eq!(kb.hovered_key(), None);
+
+        kb.process_pointer(
+            &[PointerEvent::Move {
+                x: a_point.x,
+                y: a_point.y,
+            }],
+            &panel,
+            &screen,
+            t0,
+        );
+        assert_eq!(kb.hovered_key(), Some(VirtualKey::Character('a')));
+        kb.process_pointer(
+            &[PointerEvent::Move {
+                x: a_point.x,
+                y: a_point.y,
+            }],
+            &hidden,
+            &screen,
+            t0,
+        );
+        assert_eq!(kb.hovered_key(), None);
+        let mut invalid_pose = panel.clone();
+        invalid_pose.set_world_pose(crate::panel::Pose {
+            position: Vec3::new(f32::NAN, 0.0, 0.0),
+            orientation: glam::Quat::IDENTITY,
+        });
+        assert_eq!(
+            layout.hit_test_screen(&invalid_pose, &screen, b_point),
+            None
+        );
+
+        // Losing the panel while a key is held clears hover and releases the
+        // key so repeats cannot keep firing.
+        let pressed = press(&mut kb, &panel, &screen, VirtualKey::Character('a'), t0);
+        assert_eq!(pressed.len(), 1);
+        assert_eq!(kb.pressed_key(), Some(VirtualKey::Character('a')));
+        let released = kb.pointer_lost();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].key, VirtualKey::Character('a'));
+        assert_eq!(released[0].state, KeyState::Released);
+        assert_eq!(kb.pressed_key(), None);
+        assert_eq!(kb.hovered_key(), None);
+        assert!(kb.pointer_lost().is_empty());
+        assert!(kb.update(t0 + Duration::from_secs(2)).is_empty());
     }
 
     #[test]
