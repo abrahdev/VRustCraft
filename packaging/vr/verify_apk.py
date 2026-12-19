@@ -9,6 +9,8 @@ Checks the manifest, signature, native libraries and packaging without needing a
 
 import argparse
 import hashlib
+import io
+import json
 import os
 import re
 import subprocess
@@ -32,6 +34,9 @@ VARIANTS = {
         "require_internet": False,
         "required_devices": ("quest3",),
         "optional_native_libs": (),
+        "required_native_libs": (),
+        "required_assets": (),
+        "java_launchers": False,
         "required_exports": (),
     },
     "starling": {
@@ -41,7 +46,14 @@ VARIANTS = {
         "lib_name": "horizon_android",
         "require_internet": True,
         "required_devices": ("quest3", "quest3s", "quest2", "questpro"),
-        "optional_native_libs": ("libc++_shared.so",),
+        "optional_native_libs": (),
+        "required_native_libs": (
+            "libstarling_java.so",
+            "libstarling_javac.so",
+            "libc++_shared.so",
+        ),
+        "required_assets": ("assets/prepare-kit.zip",),
+        "java_launchers": True,
         "required_exports": ("ANativeActivity_onCreate", "android_main"),
     },
 }
@@ -184,6 +196,162 @@ def has_defined_dynamic_symbol(readelf: Path, library: Path, symbol: str) -> boo
     return False
 
 
+def safe_relative_name(name: str) -> bool:
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and not name.startswith("/")
+        and "\\" not in name
+        and all(part not in ("", ".", "..") for part in name.split("/"))
+    )
+
+
+def prepare_kit_exporter_key(entries: dict) -> str:
+    """horizon-prepare's exporter bundle key over the kit's own files."""
+    digest = hashlib.sha256()
+    digest.update(b"exporters-v1 --release -proc:none -encoding UTF-8")
+    compiler = (
+        entries["crates/horizon-prepare/src/exporters.rs"]
+        .decode("utf-8")
+        .replace("\r", "")
+    )
+    digest.update(compiler.encode("utf-8"))
+    sources = sorted(
+        name
+        for name in entries
+        if name.startswith("mods/horizon/src/test/java/") and name.endswith(".java")
+    )
+    for name in [*sources, "research-lock.json"]:
+        data = entries[name].replace(b"\r", b"")
+        digest.update(f"{name}\0{len(data)}\0".encode("utf-8"))
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def verify_prepare_kit(data: bytes, check) -> None:
+    """assets/prepare-kit.zip carries only Horizon/Starling sources, pins and exporter classes."""
+    try:
+        kit = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile as error:
+        check("prepare-kit.zip is a valid ZIP", False, str(error))
+        return
+    with kit:
+        infos = kit.infolist()
+        names = [info.filename for info in infos]
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        check("prepare-kit.zip no duplicate entries", not duplicates, ", ".join(duplicates[:8]))
+        check("prepare-kit.zip CRC integrity", kit.testzip() is None)
+        check("prepare-kit.zip entries sorted", names == sorted(names))
+        check(
+            "prepare-kit.zip fixed timestamps",
+            all(info.date_time == (2026, 1, 1, 0, 0, 0) for info in infos),
+            ", ".join(sorted({str(info.date_time) for info in infos})[:4]),
+        )
+        exact = {
+            "research-lock.json",
+            "crates/horizon-prepare/src/exporters.rs",
+            "exporters/manifest.json",
+        }
+        java_prefix = "mods/horizon/src/test/java/dev/horizonlab/parity/"
+        foreign = []
+        for name in names:
+            if not safe_relative_name(name):
+                foreign.append(name)
+                continue
+            if name in exact:
+                continue
+            if name.startswith(java_prefix) and name.endswith(".java"):
+                continue
+            if (
+                (
+                    name.startswith("exporters/server/dev/horizonlab/parity/")
+                    or name.startswith("exporters/client/dev/horizonlab/parity/")
+                )
+                and name.endswith(".class")
+            ):
+                continue
+            foreign.append(name)
+        check(
+            "prepare-kit.zip entries are Horizon/Starling only",
+            not foreign,
+            ", ".join(foreign[:5]),
+        )
+        missing = sorted(exact - set(names))
+        check("prepare-kit.zip required entries present", not missing, ", ".join(missing))
+        if missing or foreign:
+            return
+        java_sources = [
+            name for name in names if name.startswith(java_prefix) and name.endswith(".java")
+        ]
+        check(
+            "prepare-kit.zip carries exporter Java sources",
+            bool(java_sources),
+            f"{len(java_sources)} files",
+        )
+        entries = {name: kit.read(name) for name in names}
+        try:
+            lock = json.loads(entries["research-lock.json"].decode("utf-8"))
+            minecraft = lock.get("minecraft", {})
+            lock_ok = (
+                isinstance(minecraft, dict)
+                and isinstance(minecraft.get("version"), str)
+                and bool(minecraft["version"])
+                and isinstance(minecraft.get("java_major"), int)
+                and minecraft["java_major"] > 0
+                and isinstance(minecraft.get("client_sha1"), str)
+                and isinstance(minecraft.get("server_sha1"), str)
+            )
+        except (AttributeError, UnicodeDecodeError, ValueError):
+            lock_ok = False
+        check("prepare-kit research-lock.json shape", lock_ok)
+        try:
+            manifest = json.loads(entries["exporters/manifest.json"].decode("utf-8"))
+            classes = manifest.get("classes", {})
+            key = manifest.get("key", "")
+            shape_ok = (
+                isinstance(classes, dict)
+                and bool(classes)
+                and isinstance(key, str)
+                and bool(re.fullmatch(r"[0-9a-f]{64}", key))
+                and all(
+                    isinstance(name, str)
+                    and isinstance(digest, str)
+                    and safe_relative_name(name)
+                    and (
+                        name.startswith("server/dev/horizonlab/parity/")
+                        or name.startswith("client/dev/horizonlab/parity/")
+                    )
+                    and name.endswith(".class")
+                    for name, digest in classes.items()
+                )
+            )
+        except (AttributeError, UnicodeDecodeError, ValueError):
+            manifest, classes, key, shape_ok = {}, {}, "", False
+        check("prepare-kit exporters manifest shape", shape_ok)
+        actual_classes = {
+            name[len("exporters/"):]: hashlib.sha256(entries[name]).hexdigest()
+            for name in names
+            if name.startswith("exporters/") and name.endswith(".class")
+        }
+        check(
+            "prepare-kit exporter classes exact and intact",
+            bool(classes)
+            and set(classes) == set(actual_classes)
+            and all(classes.get(name) == digest for name, digest in actual_classes.items()),
+            f"{len(actual_classes)} classes",
+        )
+        try:
+            computed = prepare_kit_exporter_key(entries)
+            key_ok = computed == key
+        except (KeyError, UnicodeDecodeError):
+            computed, key_ok = "", False
+        check(
+            "prepare-kit exporter key matches sources",
+            key_ok,
+            f"manifest {key} source {computed}" if not key_ok else "",
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description="Static verification of a VRustCraft APK.")
     parser.add_argument("apk", help="path to the APK")
@@ -208,11 +376,16 @@ def main():
     lib_filename = f"lib{variant['lib_name']}.so"
     game_lib = f"lib/{ABI}/{lib_filename}"
     loader = f"lib/{ABI}/libopenxr_loader.so"
+    required_native_entries = [
+        f"lib/{ABI}/{name}" for name in variant["required_native_libs"]
+    ]
     required_entries = {
         "AndroidManifest.xml",
         "resources.arsc",
         game_lib,
         loader,
+        *required_native_entries,
+        *variant["required_assets"],
     }
     optional_entries = {f"lib/{ABI}/{name}" for name in variant["optional_native_libs"]}
     allowed_entries = required_entries | optional_entries
@@ -431,20 +604,27 @@ def main():
             if n.startswith("lib/") and not n.startswith(f"lib/{ABI}/")
         ]
         check("only arm64-v8a native libraries", not stray_abis, ", ".join(stray_abis[:4]))
-        native_entries = [game_lib, loader] + [
-            entry for entry in sorted(optional_entries) if entry in names
-        ]
+        native_entries = (
+            [game_lib, loader]
+            + required_native_entries
+            + [entry for entry in sorted(optional_entries) if entry in names]
+        )
         stored = all(
             name in infos and infos[name].compress_type == zipfile.ZIP_STORED
             for name in native_entries
         )
         check("native libraries stored uncompressed (16 KiB page aligned)", stored)
+        allowed_assets = set(variant["required_assets"])
         forbidden = [
             n
             for n in names
-            if n.startswith("assets/") or n.endswith((".class", ".jar", ".mcworld", ".hmod"))
+            if (n.startswith("assets/") and n not in allowed_assets)
+            or n.endswith((".class", ".jar", ".mcworld", ".hmod"))
         ]
         check("no Mojang jars/assets", not forbidden, ", ".join(forbidden[:5]))
+        for asset in sorted(allowed_assets):
+            if asset in names and asset == "assets/prepare-kit.zip":
+                verify_prepare_kit(zf.read(asset), check)
         needed_by_lib = {}
         for name in native_entries:
             if name not in names:
@@ -468,6 +648,34 @@ def main():
                     )
             hdr = run([readelf, "-h", out]).stdout
             check(f"{Path(name).name} machine AArch64", "AArch64" in hdr)
+            if name in {
+                f"lib/{ABI}/libstarling_java.so",
+                f"lib/{ABI}/libstarling_javac.so",
+            }:
+                entry_point = re.search(
+                    r"Entry point address:\s+(0x[0-9a-fA-F]+)", hdr
+                )
+                check(
+                    f"{Path(name).name} is a PIE executable",
+                    re.search(r"Type:\s+DYN\b", hdr) is not None
+                    and entry_point is not None
+                    and int(entry_point.group(1), 16) != 0,
+                )
+                javac_marker = b"jdk.compiler/com.sun.tools.javac.Main"
+                markers_ok = (
+                    b"starling java:" in data
+                    and b"JLI_Launch" in data
+                    and b"STARLING_JAVA_HOME" in data
+                    and b"libc++_shared.so" in data
+                )
+                if name.endswith("libstarling_javac.so"):
+                    markers_ok = markers_ok and javac_marker in data
+                else:
+                    markers_ok = markers_ok and javac_marker not in data
+                check(
+                    f"{Path(name).name} carries the Starling Java launcher markers",
+                    markers_ok,
+                )
             program = run([readelf, "-l", out]).stdout
             load_lines = [line for line in program.splitlines() if line.strip().startswith("LOAD")]
             check(f"{Path(name).name} has LOAD segments", bool(load_lines))
@@ -505,6 +713,30 @@ def main():
                 bool(required_by),
                 ", ".join(required_by) if required_by else "no packaged library needs it",
             )
+        if variant["java_launchers"]:
+            launchers = [
+                f"lib/{ABI}/libstarling_java.so",
+                f"lib/{ABI}/libstarling_javac.so",
+            ]
+            libcxx = f"lib/{ABI}/libc++_shared.so"
+            launcher_bytes = {name: zf.read(name) for name in launchers if name in names}
+            check(
+                "Starling Java launchers packaged",
+                len(launcher_bytes) == len(launchers),
+                ", ".join(sorted(names & set(launchers))),
+            )
+            check(
+                "Starling Java launchers distinct",
+                len(launcher_bytes) == len(launchers)
+                and len({hashlib.sha256(data).hexdigest() for data in launcher_bytes.values()})
+                == len(launchers),
+            )
+            check(
+                "Starling Java launchers dlopen libc++_shared.so",
+                len(launcher_bytes) == len(launchers)
+                and all(b"libc++_shared.so" in data for data in launcher_bytes.values()),
+            )
+            check("libc++_shared.so packaged with Starling Java launchers", libcxx in names)
 
     if failures:
         print(f"FAILED {len(failures)} check(s): {', '.join(failures)}")

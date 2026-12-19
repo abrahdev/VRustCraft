@@ -14,6 +14,8 @@ Minecraft assets or binaries.
 
 import argparse
 import hashlib
+import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -60,6 +62,8 @@ VARIANTS = {
         "manifest": "AndroidManifest.xml",
         "strip_flag": "--strip-debug",
         "build_std": False,
+        "prepare_kit": False,
+        "java_launchers": False,
     },
     "starling": {
         "application_id": STARLING_APPLICATION_ID,
@@ -71,6 +75,9 @@ VARIANTS = {
         "manifest": "AndroidManifest.starling.xml",
         "strip_flag": "--strip-unneeded",
         "build_std": True,
+        # Horizon/Starling's own on-device preparation assets: no Mojang files.
+        "prepare_kit": True,
+        "java_launchers": True,
     },
 }
 
@@ -88,6 +95,254 @@ def variant_settings(variant: str) -> dict:
         return VARIANTS[variant]
     except KeyError:
         sys.exit(f"build_vr_apk: unknown variant {variant!r}")
+
+
+_ANDROID_BUILDER = None
+
+
+def android_builder():
+    """The existing Android packager module, for its shared kit/launcher helpers."""
+    global _ANDROID_BUILDER
+    if _ANDROID_BUILDER is None:
+        path = ROOT / "packaging" / "android" / "build_apk.py"
+        if not path.is_file():
+            sys.exit(f"build_vr_apk: missing shared packaging helpers {path}")
+        spec = importlib.util.spec_from_file_location("vrustcraft_android_build_apk", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _ANDROID_BUILDER = module
+    return _ANDROID_BUILDER
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def sha1_file(path: Path):
+    if not path.is_file():
+        return None
+    digest = hashlib.sha1()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def exporter_key(root: Path) -> str:
+    """horizon-prepare's bundle key (crates/horizon-prepare/src/exporters.rs `key`)."""
+    compiler = root / "crates" / "horizon-prepare" / "src" / "exporters.rs"
+    parity = root / "mods" / "horizon" / "src" / "test" / "java"
+    lock = root / "research-lock.json"
+    if not compiler.is_file() or not parity.is_dir() or not lock.is_file():
+        sys.exit("build_vr_apk: prepare-kit sources are missing from the checkout")
+    digest = hashlib.sha256()
+    digest.update(b"exporters-v1 --release -proc:none -encoding UTF-8")
+    digest.update(compiler.read_text(encoding="utf-8").replace("\r", "").encode("utf-8"))
+    sources = sorted(
+        (p for p in parity.rglob("*.java") if p.is_file()),
+        key=lambda p: p.relative_to(root).as_posix(),
+    )
+    for path in [*sources, lock]:
+        data = path.read_bytes().replace(b"\r", b"")
+        name = path.relative_to(root).as_posix()
+        digest.update(f"{name}\0{len(data)}\0".encode("utf-8"))
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def valid_exporters_bundle(root: Path):
+    bundle = root / "exporters"
+    try:
+        manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("key"), str):
+        return None
+    classes = manifest.get("classes")
+    if not isinstance(classes, dict) or not classes:
+        return None
+    if manifest["key"] != exporter_key(root):
+        return None
+    for name, checksum in classes.items():
+        if (
+            not isinstance(name, str)
+            or not isinstance(checksum, str)
+            or not (
+                name.startswith("server/dev/horizonlab/parity/")
+                or name.startswith("client/dev/horizonlab/parity/")
+            )
+            or not name.endswith(".class")
+            or ".." in name.split("/")
+            or "\\" in name
+        ):
+            return None
+        path = bundle / name
+        if not path.is_file() or sha256_file(path) != checksum:
+            return None
+    return manifest
+
+
+def cached_exporter_inputs_ready(root: Path) -> bool:
+    """Whether tools/build_android_exporters.py can build without any network access."""
+    try:
+        pins = json.loads((root / "research-lock.json").read_text(encoding="utf-8"))["minecraft"]
+        version = pins["version"]
+        accepted = [pins["manifest_sha1"], *pins.get("accepted_manifest_sha1", [])]
+        home = root / ".local" / "android-exporter-inputs"
+        manifest = home / "versions" / version / f"{version}.json"
+        if sha1_file(manifest) not in accepted:
+            return False
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        jars = {
+            "client": home / "versions" / version / f"{version}.jar",
+            "server": home / "server.jar",
+        }
+        for name, path in jars.items():
+            item = data["downloads"][name]
+            if item["sha1"] != pins[name + "_sha1"] or sha1_file(path) != item["sha1"]:
+                return False
+        for library in data.get("libraries", []):
+            artifact = library.get("downloads", {}).get("artifact")
+            if not artifact:
+                continue
+            relative = artifact["path"]
+            if relative.startswith("/") or "\\" in relative or ".." in relative.split("/"):
+                return False
+            path = home / "libraries" / relative
+            if sha1_file(path) != artifact.get("sha1"):
+                return False
+        return True
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
+def ensure_exporters_bundle(root: Path) -> dict:
+    manifest = valid_exporters_bundle(root)
+    if manifest is not None:
+        print(
+            f"build_vr_apk: reusing verified exporter bundle {root / 'exporters'} "
+            f"(key {manifest['key']})",
+            flush=True,
+        )
+        return manifest
+    if not cached_exporter_inputs_ready(root):
+        sys.exit(
+            "build_vr_apk: exporters/ is missing or does not match the pinned sources, and "
+            ".local/android-exporter-inputs is not complete. This build never downloads Mojang "
+            "files: run tools/build_android_exporters.py where the pinned inputs are available, "
+            "then retry."
+        )
+    print(
+        "build_vr_apk: rebuilding exporter classes from local pinned inputs (no downloads)",
+        flush=True,
+    )
+    env = dict(os.environ)
+    for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET"):
+        env.pop(name, None)
+    run(sys.executable, root / "tools" / "build_android_exporters.py", env=env, cwd=root)
+    manifest = valid_exporters_bundle(root)
+    if manifest is None:
+        sys.exit("build_vr_apk: tools/build_android_exporters.py made no valid exporters bundle")
+    return manifest
+
+
+def build_prepare_kit(root: Path, manifest: dict, destination: Path) -> Path:
+    """assets/prepare-kit.zip: Horizon/Starling's own exporter sources, pins and classes."""
+    builder = android_builder()
+    entries = []
+    for entry in builder.PREPARE_KIT:
+        path = root / entry
+        if not path.exists():
+            sys.exit(f"build_vr_apk: prepare-kit source {path} not found")
+        files = (
+            sorted(
+                (p for p in path.rglob("*.java") if p.is_file()),
+                key=lambda p: p.relative_to(root).as_posix(),
+            )
+            if path.is_dir()
+            else [path]
+        )
+        for file in files:
+            entries.append((file.relative_to(root).as_posix(), file))
+    entries.append(("exporters/manifest.json", root / "exporters" / "manifest.json"))
+    for name in sorted(manifest["classes"]):
+        entries.append((f"exporters/{name}", root / "exporters" / name))
+    entries.sort(key=lambda item: item[0])
+    names = [name for name, _ in entries]
+    if len(set(names)) != len(names):
+        sys.exit("build_vr_apk: duplicate entries in prepare-kit.zip")
+    for name, source in entries:
+        if (
+            name.startswith("/")
+            or "\\" in name
+            or ".." in name.split("/")
+            or not source.is_file()
+        ):
+            sys.exit(f"build_vr_apk: invalid prepare-kit entry {name!r}")
+        if name.endswith((".jar", ".class")) and not (
+            name.startswith(
+                (
+                    "exporters/server/dev/horizonlab/parity/",
+                    "exporters/client/dev/horizonlab/parity/",
+                )
+            )
+            and name.endswith(".class")
+        ):
+            sys.exit(f"build_vr_apk: refusing non-Horizon prepare-kit entry {name!r}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_suffix(".zip.tmp")
+    temporary.unlink(missing_ok=True)
+    with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as kit:
+        for name, source in entries:
+            info = zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            kit.writestr(info, source.read_bytes())
+    os.replace(temporary, destination)
+    print(
+        f"build_vr_apk: assets/prepare-kit.zip: {len(entries)} Horizon/Starling entries, "
+        f"{destination.stat().st_size} bytes, sha256 {sha256_file(destination)}",
+        flush=True,
+    )
+    return destination
+
+
+def stage_starling_assets(out: Path) -> Path:
+    folder = out / "assets"
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True)
+    manifest = ensure_exporters_bundle(ROOT)
+    build_prepare_kit(ROOT, manifest, folder / "prepare-kit.zip")
+    return folder
+
+
+def stage_java_launchers(ndk: Path, out: Path, staged: Path) -> None:
+    """Build java_launcher.c as libstarling_java.so / libstarling_javac.so + libc++_shared.so."""
+    folder = out / "launchers"
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True)
+    built = android_builder().build_launchers(ndk, folder)
+    expected = {"libstarling_java.so", "libstarling_javac.so", "libc++_shared.so"}
+    if set(built) != expected:
+        sys.exit(
+            f"build_vr_apk: build_launchers returned {sorted(built)}, expected {sorted(expected)}"
+        )
+    for name in sorted(built):
+        source = Path(built[name])
+        if not source.is_file():
+            sys.exit(f"build_vr_apk: missing built launcher library {source}")
+        target = staged / name
+        shutil.copyfile(source, target)
+        print(
+            f"build_vr_apk: lib/{ABI}/{name} from {source} "
+            f"(sha256 {sha256_file(target)})",
+            flush=True,
+        )
 
 
 def sdk_dir() -> Path:
@@ -272,17 +527,25 @@ def package_apk(profile: str, out: Path, sdk: Path, ndk: Path, env: dict,
         shutil.copyfile(libcxx, staged / "libc++_shared.so")
     print("build_vr_apk: NEEDED", needed, flush=True)
 
+    assets_dir = None
+    if settings["prepare_kit"]:
+        assets_dir = stage_starling_assets(out)
+    if settings["java_launchers"]:
+        stage_java_launchers(ndk, out, staged)
+
     manifest = write_manifest(out, settings["manifest"], application_id, label, lib_name)
     base = out / "base.apk"
     base.unlink(missing_ok=True)
-    run(
+    link = [
         tool(build_tools, "aapt2"), "link", "-o", base,
         "--manifest", manifest,
         "-I", android_jar,
         "--min-sdk-version", str(MIN_SDK), "--target-sdk-version", str(TARGET_SDK),
         "--version-code", str(version_code), "--version-name", version_name,
-        env=env,
-    )
+    ]
+    if assets_dir is not None:
+        link += ["-A", str(assets_dir)]
+    run(*link, env=env)
 
     unsigned = out / "unsigned.apk"
     shutil.copyfile(base, unsigned)
