@@ -35,6 +35,7 @@ pub mod context;
 pub mod driver;
 pub mod session;
 pub mod swapchain;
+pub mod ui_layer;
 
 use thiserror::Error;
 
@@ -126,6 +127,9 @@ pub enum XrGpuError {
     /// The caller's per-frame input hook failed for a rendered frame.
     #[error("OpenXR input hook failed: {0}")]
     Input(String),
+    /// A UI quad layer descriptor, swapchain size, pose or sub-image is invalid.
+    #[error(transparent)]
+    UiLayer(#[from] ui_layer::UiLayerError),
 }
 
 pub use context::{
@@ -136,4 +140,9 @@ pub use session::{XrRuntime, XrSession, create_vulkan_session, fov_from_openxr, 
 pub use swapchain::{
     WaitImageOutcome, XrStereoSwapchain, map_texture_usage_to_hal, negotiate_vr_format,
     vk_format_to_wgpu, wgpu_format_to_vk,
+};
+pub use ui_layer::{
+    DEFAULT_UI_ASPECT_TOLERANCE, DEFAULT_UI_FORMAT, MAX_UI_PIXEL_DIMENSION, MAX_UI_QUAD_SIZE_M,
+    MIN_UI_QUAD_SIZE_M, UiLayerError, UiQuadLayer, UiQuadSpace, UiSubImage, XrUiSwapchain,
+    build_ui_quad_layer, validate_quad_aspect, validate_ui_image_rect,
 };
