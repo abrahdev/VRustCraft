@@ -9,7 +9,9 @@ description = "Scheduling hints for the game's threads and its allocator, and th
 [dependencies]
 horizon-guest-stack = { path = "../horizon-guest-stack" }
 mimalloc = { version = "0.1.52", default-features = false }
-libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
+# local_dynamic_tls: Android's bionic linker refuses libraries dlopened with static TLS
+# (R_AARCH64_TLS_TPREL64 / initial-exec); dynamic TLS resolves through __tls_get_addr.
+libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended", "local_dynamic_tls"] }
 
 [target.'cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"
