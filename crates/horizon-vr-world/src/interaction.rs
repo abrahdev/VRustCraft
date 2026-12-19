@@ -537,16 +537,30 @@ impl InteractMachine {
                 if self.pending_trigger {
                     return None;
                 }
-                if self.state == InteractState::Placing {
+                // The held item may change while grip stays down, so dispatch by the
+                // current frame rather than the state entered on the first press.
+                if frame.placing {
                     if self.place_cooldown > 0.0 {
                         return None;
                     }
                     return self.emit_place(frame);
                 }
+                // No block target and item use disabled: there is no valid action, so
+                // drop any stale Using/active_block state instead of keeping it alive.
+                if !self.config.allow_item_use && frame.target.is_none() {
+                    self.clear_active();
+                    return None;
+                }
                 if self.use_cooldown > 0.0 {
                     return None;
                 }
-                self.emit_use(frame)
+                match self.emit_use(frame) {
+                    Some(action) => Some(action),
+                    None => {
+                        self.clear_active();
+                        None
+                    }
+                }
             }
         }
     }
@@ -566,7 +580,8 @@ impl InteractMachine {
                 && let Some(target) = frame.target
             {
                 // A grip press during the trigger action stays pending until the trigger
-                // is released, then fires once without repeating while held.
+                // is released, then starts the grip action (which repeats while held
+                // according to the place cooldown or use interval).
                 self.pending_grip = grip_requested && grip.held;
                 self.state = InteractState::Breaking;
                 self.active_block = Some(target.block);
@@ -981,7 +996,7 @@ mod tests {
             1e-6,
             "place cooldown",
         );
-        // Holding grip does not repeat.
+        // Holding grip does not repeat before the place cooldown expires.
         assert_eq!(
             machine.update(0.1, GestureInput::new(0.0, 1.0), frame),
             None
@@ -1062,7 +1077,8 @@ mod tests {
         );
         assert_eq!(machine.state(), InteractState::Idle);
         assert_eq!(machine.active_block(), None);
-        // Pressing again uses again (Use has no cooldown).
+        // Pressing again after the 0.2 s use interval has elapsed uses again.
+        assert_eq!(machine.use_cooldown_remaining(), 0.0);
         assert_eq!(
             machine.update(0.0, GestureInput::new(0.0, 0.6), frame),
             Some(WorldAction::Use([7, 70, 3]))
@@ -1281,14 +1297,19 @@ mod tests {
             Some(WorldAction::Use([3, 64, 4]))
         );
         assert_eq!(machine.state(), InteractState::Using);
-        // Holding grip does not repeat.
+        // Holding grip remains silent inside the 0.2 s use interval, then repeats Use.
         assert_eq!(
             machine.update(0.1, GestureInput::new(0.0, 1.0), frame),
             None
         );
         assert_eq!(machine.state(), InteractState::Using);
         assert_eq!(
-            machine.update(0.1, GestureInput::new(0.0, 0.0), frame),
+            machine.update(0.1, GestureInput::new(0.0, 1.0), frame),
+            Some(WorldAction::Use([3, 64, 4]))
+        );
+        assert_eq!(machine.state(), InteractState::Using);
+        assert_eq!(
+            machine.update(0.0, GestureInput::new(0.0, 0.0), frame),
             None
         );
         assert_eq!(machine.state(), InteractState::Idle);
@@ -1319,6 +1340,15 @@ mod tests {
         assert_eq!(
             placing.update(0.1, GestureInput::new(0.0, 1.0), placing_frame),
             None
+        );
+        assert_eq!(placing.state(), InteractState::Placing);
+        // After the 0.2 s place cooldown the held grip places again.
+        assert_eq!(
+            placing.update(0.1, GestureInput::new(0.0, 1.0), placing_frame),
+            Some(WorldAction::Place {
+                block: [3, 64, 4],
+                pos: [3, 65, 4]
+            })
         );
         assert_eq!(placing.state(), InteractState::Placing);
     }
@@ -1744,5 +1774,81 @@ mod tests {
             machine.update(0.05, GestureInput::new(1.0, 0.0), frame),
             Some(WorldAction::Break([8, 64, 8]))
         );
+    }
+
+    #[test]
+    fn held_grip_dispatches_repetition_from_current_placing_flag() {
+        let mut machine = InteractMachine::default();
+        let target = hit([1, 64, 2], [1, 0, 0]);
+        let placing_frame = InteractionFrame::new(Some(target), true, &[]);
+        let use_frame = InteractionFrame::new(Some(target), false, &[]);
+
+        // Start with a block item held: grip places and enters Placing.
+        assert_eq!(
+            machine.update(0.0, GestureInput::new(0.0, 1.0), placing_frame),
+            Some(WorldAction::Place {
+                block: [1, 64, 2],
+                pos: [2, 64, 2]
+            })
+        );
+        assert_eq!(machine.state(), InteractState::Placing);
+
+        // Swap to a non-block item while grip stays held: repeat must be Use, not Place.
+        assert_eq!(
+            machine.update(0.2, GestureInput::new(0.0, 1.0), use_frame),
+            Some(WorldAction::Use([1, 64, 2]))
+        );
+        assert_eq!(machine.state(), InteractState::Using);
+        assert_eq!(machine.active_block(), Some([1, 64, 2]));
+
+        // Swap back to a block item while grip stays held: repeat must be Place, not Use.
+        assert_eq!(
+            machine.update(0.2, GestureInput::new(0.0, 1.0), placing_frame),
+            Some(WorldAction::Place {
+                block: [1, 64, 2],
+                pos: [2, 64, 2]
+            })
+        );
+        assert_eq!(machine.state(), InteractState::Placing);
+    }
+
+    #[test]
+    fn failed_held_use_clears_active_block_and_returns_to_idle() {
+        let mut machine = InteractMachine::new(InteractConfig {
+            allow_item_use: false,
+            ..Default::default()
+        });
+        let target = hit([1, 64, 2], [0, 1, 0]);
+        let block_frame = InteractionFrame::new(Some(target), false, &[]);
+        let empty = InteractionFrame::default();
+
+        assert_eq!(
+            machine.update(0.0, GestureInput::new(0.0, 1.0), block_frame),
+            Some(WorldAction::Use([1, 64, 2]))
+        );
+        assert_eq!(machine.state(), InteractState::Using);
+        assert_eq!(machine.active_block(), Some([1, 64, 2]));
+
+        // Losing the target with item use disabled leaves no valid action: clear state.
+        assert_eq!(
+            machine.update(0.2, GestureInput::new(0.0, 1.0), empty),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Idle);
+        assert_eq!(machine.active_block(), None);
+
+        // The stale state is also cleared immediately if the target is lost inside the
+        // use interval.
+        machine.reset();
+        assert_eq!(
+            machine.update(0.0, GestureInput::new(0.0, 1.0), block_frame),
+            Some(WorldAction::Use([1, 64, 2]))
+        );
+        assert_eq!(
+            machine.update(0.05, GestureInput::new(0.0, 1.0), empty),
+            None
+        );
+        assert_eq!(machine.state(), InteractState::Idle);
+        assert_eq!(machine.active_block(), None);
     }
 }

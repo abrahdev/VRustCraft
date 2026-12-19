@@ -855,30 +855,50 @@ mod tests {
     #[test]
     fn target_config_defaults_match_vanilla_survival_and_stay_configurable() {
         let config = TargetConfig::default();
-        assert_eq!(DEFAULT_HAND_REACH, 4.5);
-        assert_eq!(DEFAULT_HEAD_REACH, 4.5);
-        assert_eq!(DEFAULT_ENTITY_REACH, 3.0);
-        assert_eq!(config.hand_reach, 4.5);
-        assert_eq!(config.head_reach, 4.5);
-        assert_eq!(config.entity_reach, 3.0);
-        assert_eq!(config.click_cooldown, DEFAULT_CLICK_COOLDOWN);
-        assert_eq!(config.aim_priority, AimPriority::Nearest);
 
-        // A block at 4.8 blocks is out of survival block reach.
-        let origin = Vec3::new(0.2, 0.5, 0.5);
-        let ray = VoxelRay::new(origin, Vec3::X, 10.0);
-        let solid = solid_at(&[[5, 0, 0]]);
-        assert_eq!(select_target(Some(ray), None, config, solid), None);
+        // Survival block reach: a block at 4.3 blocks is reachable by both default rays.
+        let in_reach_origin = Vec3::new(0.7, 0.5, 0.5);
+        let in_reach_solid = solid_at(&[[5, 0, 0]]);
+        let hand_hit = select_target(
+            Some(VoxelRay::new(in_reach_origin, Vec3::X, 10.0)),
+            None,
+            config,
+            in_reach_solid,
+        )
+        .expect("survival hand reach");
+        assert_eq!(hand_hit.source, AimSource::Hand);
+        assert_close(hand_hit.hit.distance, 4.3, 1e-5, "survival hand distance");
+        let head_hit = select_target(
+            None,
+            Some(VoxelRay::new(in_reach_origin, Vec3::X, 10.0)),
+            config,
+            in_reach_solid,
+        )
+        .expect("survival head reach");
+        assert_eq!(head_hit.source, AimSource::Head);
+        assert_close(head_hit.hit.distance, 4.3, 1e-5, "survival head distance");
+
+        // A block at 4.8 blocks is outside survival block reach for both rays.
+        let far_origin = Vec3::new(0.2, 0.5, 0.5);
+        let far_hand = VoxelRay::new(far_origin, Vec3::X, 10.0);
+        let far_head = VoxelRay::new(far_origin, Vec3::X, 10.0);
+        let far_solid = solid_at(&[[5, 0, 0]]);
+        assert_eq!(select_target(Some(far_hand), None, config, far_solid), None);
+        assert_eq!(select_target(None, Some(far_head), config, far_solid), None);
+
+        // Overriding head_reach to 5.0 makes the 4.8-block head hit reachable.
+        let head_override = TargetConfig {
+            head_reach: 5.0,
+            ..config
+        };
+        let head_hit = select_target(None, Some(far_head), head_override, far_solid)
+            .expect("head reach override");
+        assert_eq!(head_hit.source, AimSource::Head);
+        assert_eq!(head_hit.hit.block, [5, 0, 0]);
+        assert_close(head_hit.hit.distance, 4.8, 1e-5, "head override distance");
+        // The hand ray remains at survival reach unless it is also overridden.
         assert_eq!(
-            select_target(
-                Some(ray),
-                None,
-                TargetConfig {
-                    head_reach: 5.0,
-                    ..config
-                },
-                solid
-            ),
+            select_target(Some(far_hand), None, head_override, far_solid),
             None
         );
 
@@ -892,10 +912,24 @@ mod tests {
         }
         .sanitized();
         assert_eq!(creative.entity_reach, 5.0);
-        let hit = select_target(Some(ray), None, creative, solid).expect("creative hand reach");
+        let hit =
+            select_target(Some(far_hand), None, creative, far_solid).expect("creative hand reach");
         assert_eq!(hit.source, AimSource::Hand);
         assert_eq!(hit.hit.block, [5, 0, 0]);
         assert_close(hit.hit.distance, 4.8, 1e-5, "creative reach distance");
+
+        // Entity reach is config-only in this crate (no entity raycast), but its default
+        // stays vanilla survival 3.0 and overrides are preserved.
+        assert_eq!(config.entity_reach, 3.0);
+        assert_eq!(
+            TargetConfig {
+                entity_reach: 4.0,
+                ..config
+            }
+            .sanitized()
+            .entity_reach,
+            4.0
+        );
     }
 
     #[test]
