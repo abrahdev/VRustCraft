@@ -55,6 +55,13 @@ fn reveal_pending(revealed: Option<u64>, now: u64) -> bool {
     revealed.is_some_and(|at| now <= at + STALE_FRAMES)
 }
 
+/// The window id a synthetic pointer/key event travels under: the real window's, or
+/// `WindowId::dummy()` in the windowless VR runtime (`handle_window_event_as` accepts it when
+/// `windowless_vr_active()`). `None` when there is neither a window nor windowless VR.
+fn synthetic_window_id(window: Option<WindowId>, windowless_vr: bool) -> Option<WindowId> {
+    window.or_else(|| windowless_vr.then(WindowId::dummy))
+}
+
 /// A focus step that ran off the visible part of a list: the list was
 /// scrolled and the step runs again once a new frame is drawn. When the
 /// targets didn't move (nothing scrolled), the step takes vanilla's vague
@@ -568,10 +575,15 @@ impl Game<'_> {
 
     /// Send the window a pointer move to `at` (GUI pixels), as the mouse would.
     fn pad_pointer_to(&mut self, event_loop: &dyn EventLoopCtl, at: (f32, f32)) {
-        let (Some(window), Some(batch)) = (self.window.as_ref(), self.gui_batch()) else {
+        let Some(batch) = self.gui_batch() else {
             return;
         };
-        let id = window.id();
+        let Some(id) = synthetic_window_id(
+            self.window.as_ref().map(|w| w.id()),
+            self.windowless_vr_active(),
+        ) else {
+            return;
+        };
         let at = (
             at.0.clamp(0.0, batch.width - 1.0),
             at.1.clamp(0.0, batch.height - 1.0),
@@ -590,7 +602,10 @@ impl Game<'_> {
     }
 
     fn pad_pointer_button(&mut self, event_loop: &dyn EventLoopCtl, right: bool, pressed: bool) {
-        let Some(id) = self.window.as_ref().map(|w| w.id()) else {
+        let Some(id) = synthetic_window_id(
+            self.window.as_ref().map(|w| w.id()),
+            self.windowless_vr_active(),
+        ) else {
             return;
         };
         self.pad.menu.held[usize::from(right)] = pressed;
@@ -691,7 +706,10 @@ impl Game<'_> {
     fn pad_wheel(&mut self, event_loop: &dyn EventLoopCtl, x: f32, y: f32) {
         // Another row can scroll under the armed button's rect.
         self.pad.menu.armed = None;
-        let Some(id) = self.window.as_ref().map(|w| w.id()) else {
+        let Some(id) = synthetic_window_id(
+            self.window.as_ref().map(|w| w.id()),
+            self.windowless_vr_active(),
+        ) else {
             return;
         };
         self.pad_synthetic_event(
@@ -2329,7 +2347,13 @@ impl Game<'_> {
         menu.pending = None;
         menu.nudge = None;
         let real = menu.real_pointer;
-        if let (Some(position), Some(id)) = (real, self.window.as_ref().map(|w| w.id())) {
+        if let (Some(position), Some(id)) = (
+            real,
+            synthetic_window_id(
+                self.window.as_ref().map(|w| w.id()),
+                self.windowless_vr_active(),
+            ),
+        ) {
             self.pad_synthetic_event(
                 event_loop,
                 id,
@@ -2695,6 +2719,14 @@ pub(super) fn another_screen_is_front(shown: &mut u64, front: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_pointer_events_use_dummy_id_only_in_windowless_vr() {
+        let real = WindowId::dummy();
+        assert_eq!(synthetic_window_id(Some(real), false), Some(real));
+        assert_eq!(synthetic_window_id(None, true), Some(WindowId::dummy()));
+        assert_eq!(synthetic_window_id(None, false), None);
+    }
 
     #[test]
     fn a_focus_that_lost_its_widget_goes_beside_it() {

@@ -10037,7 +10037,12 @@ impl Game<'_> {
                         Screen::Playing => {
                             if pressed && !self.captured {
                                 self.capture(true);
-                                return Ok(());
+                                // A real window swallows the click that grabbed the pointer.
+                                // Windowless VR has no pointer grab to wait for: the synthetic
+                                // press (RT/LT) is the action itself and goes on once captured.
+                                if !self.windowless_vr_active() || !self.captured {
+                                    return Ok(());
+                                }
                             }
                             let input = horizon_client::keybinds::mouse_name(button);
                             if self.key_mapping_canceled(Some(input.as_str()), pressed) {

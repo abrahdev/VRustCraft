@@ -41,16 +41,18 @@ fn horizon_vr_from_args_file(app: &AndroidApp) -> Option<String> {
     value
 }
 
-/// Whether this activity should start VR-first.
+/// Pure VR-first decision used by [`requested`]:
 ///
-/// `HORIZON_VR` overrides detection (`1`/`true`/`vr` forces VR, `0`/`false` forces flat):
-/// the app's `horizon-args.txt` setting wins (it is applied over the process environment by
-/// the preamble), then the process environment. Without an override the activity's intent
-/// categories decide. The triggers of a plain Starling activity (LAUNCHER only) are never in
-/// the VR categories, so the flat start is unchanged.
-pub fn requested(app: &AndroidApp) -> bool {
-    let override_value =
-        horizon_vr_from_args_file(app).or_else(|| std::env::var("HORIZON_VR").ok());
+/// 1. runtime `HORIZON_VR` override (`1`/`true`/`vr` forces VR, `0`/`false`/`flat`/`2d` forces
+///    flat); an unrecognised value falls through;
+/// 2. a Starling VR build (`HORIZON_VR_BUILD=1` at compile time) starts VR-first even when
+///    Android's launcher intent omits the VR category;
+/// 3. otherwise the activity's intent categories decide.
+fn requested_vr(
+    override_value: Option<&str>,
+    build_vr_default: bool,
+    has_vr_category: impl FnOnce() -> bool,
+) -> bool {
     if let Some(value) = override_value {
         match value.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "vr" | "on" => return true,
@@ -58,7 +60,29 @@ pub fn requested(app: &AndroidApp) -> bool {
             _ => {}
         }
     }
-    activity_has_vr_category(app)
+    if build_vr_default {
+        true
+    } else {
+        has_vr_category()
+    }
+}
+
+/// Whether this activity should start VR-first.
+///
+/// `HORIZON_VR` overrides detection (`1`/`true`/`vr` forces VR, `0`/`false` forces flat):
+/// the app's `horizon-args.txt` setting wins (it is applied over the process environment by
+/// the preamble), then the process environment. Without it, a `HORIZON_VR_BUILD=1` build
+/// starts VR-first (the Quest library intent may not carry the VR category), and otherwise
+/// the activity's intent categories decide. The triggers of a plain Starling activity
+/// (LAUNCHER only) are never in the VR categories, so the flat start is unchanged.
+pub fn requested(app: &AndroidApp) -> bool {
+    let override_value =
+        horizon_vr_from_args_file(app).or_else(|| std::env::var("HORIZON_VR").ok());
+    requested_vr(
+        override_value.as_deref(),
+        option_env!("HORIZON_VR_BUILD") == Some("1"),
+        || activity_has_vr_category(app),
+    )
 }
 
 fn activity_has_vr_category(app: &AndroidApp) -> bool {
@@ -81,7 +105,9 @@ fn activity_has_vr_category(app: &AndroidApp) -> bool {
     // above), valid for the lifetime of the NativeActivity; `JObject::from_raw` borrows it
     // for the JNI calls below and never deletes it.
     let activity = unsafe { jni::objects::JObject::from_raw(activity_ptr.cast()) };
-    let result = (|| -> jni::errors::Result<bool> {
+    // A local frame bounds the Intent/category local references on this attached thread; the
+    // outer exception check clears anything a failed framework call left pending.
+    let result = env.with_local_frame(16, |env| -> jni::errors::Result<bool> {
         let intent = env
             .call_method(&activity, "getIntent", "()Landroid/content/Intent;", &[])?
             .l()?;
@@ -103,9 +129,8 @@ fn activity_has_vr_category(app: &AndroidApp) -> bool {
             }
         }
         Ok(false)
-    })();
+    });
     if env.exception_check().unwrap_or(false) {
-        let _ = env.exception_describe();
         let _ = env.exception_clear();
     }
     result.unwrap_or(false)
@@ -124,8 +149,13 @@ pub fn android_main(
     if vm.is_null() || activity.is_null() {
         log::error!("Starling VR: the activity has no JVM/activity pointer");
         crate::android::finish_activity();
+        crate::android::clear_activity_state();
         return;
     }
+    // Drop any previous start's thread-local platform info/active flag before installing this
+    // activity's handle (a cached process can relaunch another VR activity).
+    crate::vr::clear_platform_info();
+    crate::vr::set_active(false);
     // SAFETY: the JVM and activity pointers are valid for the activity's lifetime; the
     // platform info is moved into the thread-local scope below and dropped by
     // `clear_platform_info` before `android_main` returns, after the XR runtime has been
@@ -156,11 +186,15 @@ pub fn android_main(
             crate::android::finish_process();
             crate::android::end_process();
         }
-        // Normal flat exit: the same activity finish + process end as `android::main`.
-        crate::android::finish_and_exit();
+        // Normal flat exit: winit cannot make a second event loop in this process, so end the
+        // activity and process exactly as the flat android_main would (without going through
+        // the VR entry's `finish_and_exit` call).
+        crate::android::finish_winit_path();
     }
     if destroyed {
         // Process cleanup always runs; JNI `activity.finish()` is only for a normal exit.
+        // Returning from android_main lets android-activity finish the destroyed activity; the
+        // process may be cached and a later VR activity can start again in it.
         log::info!(
             "Starling VR: activity destroyed; resources released, returning from android_main"
         );
@@ -168,5 +202,37 @@ pub fn android_main(
     } else {
         // Normal exit or error: finish the activity without the flat path's blocking sleep/_exit.
         crate::android::finish_activity();
+    }
+    crate::android::clear_activity_state();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::requested_vr;
+
+    #[test]
+    fn runtime_override_wins_and_invalid_values_fall_through() {
+        assert!(requested_vr(Some("1"), false, || false));
+        assert!(requested_vr(Some(" VR "), false, || panic!(
+            "category must not be read"
+        )));
+        assert!(!requested_vr(Some("0"), true, || panic!(
+            "category must not be read"
+        )));
+        assert!(!requested_vr(Some("flat"), true, || true));
+        assert!(!requested_vr(Some("2d"), true, || true));
+        assert!(!requested_vr(Some("off"), true, || true));
+        // Unknown override falls through to the build default/category.
+        assert!(requested_vr(Some("bogus"), true, || false));
+        assert!(requested_vr(Some("bogus"), false, || true));
+    }
+
+    #[test]
+    fn vr_build_starts_vr_without_launcher_category() {
+        assert!(requested_vr(None, true, || panic!(
+            "category must not be read"
+        )));
+        assert!(!requested_vr(None, false, || false));
+        assert!(requested_vr(None, false, || true));
     }
 }

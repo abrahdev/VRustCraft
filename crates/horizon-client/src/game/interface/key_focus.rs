@@ -498,6 +498,19 @@ mod tests {
     }
 
     #[test]
+    fn arrow_then_enter_presses_the_focused_title_button() {
+        let targets = [button(164.0, 60.0), button(164.0, 84.0)];
+        let Act::Focus(i) = act(Nav::Arrow(Button::DPadDown), None, &targets, CTX) else {
+            panic!("the first title arrow must focus a button");
+        };
+        assert_eq!(
+            act(Nav::Select, Some(targets[i]), &targets, CTX),
+            Act::Press,
+            "Enter after the arrow activates the focused button"
+        );
+    }
+
+    #[test]
     fn an_arrow_from_no_focus_starts_at_the_screens_edge() {
         let targets = [
             button(164.0, 60.0),

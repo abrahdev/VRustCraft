@@ -153,7 +153,7 @@ impl Game<'_> {
     /// `CodeOfConductScreen.onResult`: accepting tells the server, declining
     /// ends the connection. The entry keeps the text only when it was
     /// accepted with the box ticked, else the stored text is cleared.
-    fn answer_code_of_conduct(&mut self, accepted: bool) -> Result<()> {
+    pub(super) fn answer_code_of_conduct(&mut self, accepted: bool) -> Result<()> {
         let Some(prompt) = self.code_of_conduct.take() else {
             return Ok(());
         };

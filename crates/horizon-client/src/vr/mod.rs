@@ -2,11 +2,13 @@
 //!
 //! The pure parts live on every target so the pose/projection/input rules have host tests:
 //! [`camera`] (stage rig, f64 camera-relative eye views, yaw/pitch sign), [`input`] (frame
-//! state over `horizon_xr::input`) and [`frame`] (the boot/title Starling frame). On Android
-//! the [`runtime`] module opens OpenXR through `horizon-xr-gpu`, creates the wgpu device and
-//! swapchain and owns their destruction order; [`actions`] adapts Touch Plus OpenXR actions
-//! to `horizon_xr::input::VrInputFrame`; [`android`] is the NativeActivity entry point sharing
-//! the flat Android preamble.
+//! state over `horizon_xr::input` plus sanitized [`HandPose`]/[`HandPoses`] controller poses)
+//! and [`frame`] (the boot/title Starling frame). On Android the [`runtime`] module opens
+//! OpenXR through `horizon-xr-gpu`, creates the wgpu device and swapchain and owns their
+//! destruction order; [`actions`] adapts Touch Plus OpenXR actions (buttons/axes and
+//! left/right `aim`/`grip` pose action spaces) to `horizon_xr::input::VrInputFrame` and
+//! [`HandPoses`]; [`android`] is the NativeActivity entry point sharing the flat Android
+//! preamble.
 //!
 //! T1b scope (game/runtime/vr.rs): the resource loader runs without winit while the boot
 //! screen is drawn in stereo with `Renderer::new_vr`; the loaded pack builds the real VR
@@ -25,6 +27,7 @@ use horizon_xr::VrConfig;
 pub mod camera;
 pub mod frame;
 pub mod input;
+pub mod jni_hooks;
 pub mod lifecycle;
 
 #[cfg(target_os = "android")]
@@ -42,6 +45,7 @@ pub use android::{android_main, requested};
 pub use camera::{EyeView, VrRig};
 #[cfg(target_os = "android")]
 pub use input::VrInputState;
+pub use input::{HandPose, HandPoses};
 #[cfg(target_os = "android")]
 pub use runtime::VrPlatformState;
 

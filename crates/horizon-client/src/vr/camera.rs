@@ -19,12 +19,12 @@
 //! Android runtime links `horizon-xr-gpu`.
 
 use glam::{DQuat, DVec3, Mat4, Quat, Vec3};
-use horizon_xr::input::{VrInputFrame, snap_requested};
+use horizon_xr::input::{VrInputFrame, look_axes, snap_requested};
 use horizon_xr::math::{
     Fov, Pose, StageWorld, asymmetric_projection, eye_view, look_yaw_pitch, smooth_turn,
     world_from_stage,
 };
-use horizon_xr::{GameAction, SnapTurnState, VrConfig};
+use horizon_xr::{SnapTurnState, VrConfig};
 
 /// Starling-compatible view and projection matrices for one OpenXR eye:
 /// `eye_from_stage = inverse(stage_from_eye)` and the asymmetric reversed-Z projection.
@@ -143,21 +143,22 @@ impl VrRig {
         self.translation = camera_world - rotation * head;
     }
 
-    /// Apply the rig's turn input (right stick by default) for one frame.
+    /// Apply the rig's turn input (the stick(s) bound to `Turn`, right stick by default) for
+    /// one frame.
     ///
-    /// Snap turn uses the configured hysteresis (`snap_turn_threshold` / `snap_turn_release`)
-    /// and step; smooth turn integrates `smooth_turn_speed_deg_s * dt`. The turn rotates the
-    /// stage about its origin for now: pivoting around the head (so a snap turn never moves
-    /// the player) and locomotion with the left stick are T2.
+    /// The turn axis comes from [`horizon_xr::input::look_axes`], so rebinding the stick or
+    /// `Turn` in `vr.json` works the same as the default. Snap turn uses the configured
+    /// hysteresis (`snap_turn_threshold` / `snap_turn_release`) and step; smooth turn integrates
+    /// `smooth_turn_speed_deg_s * dt`. The turn rotates the stage about its origin for now:
+    /// pivoting around the head (so a snap turn never moves the player) and locomotion with the
+    /// left stick are T2.
     pub fn apply_input(&mut self, frame: &VrInputFrame, config: &VrConfig, dt: f32) {
-        if config.input.bindings.right_stick != Some(GameAction::Turn) {
-            return;
-        }
-        let x = frame.stick(horizon_xr::VrHand::Right)[0];
+        // `look_axes` already applies the radial deadzone and rescales the deflection to 0..=1.
+        let x = look_axes(&config.input, frame)[0];
         if config.comfort.smooth_turn {
             let delta = smooth_turn(
                 x,
-                config.input.deadzone,
+                0.0,
                 config.comfort.smooth_turn_speed_deg_s.to_radians(),
                 dt,
             );
@@ -270,6 +271,7 @@ fn head_world_of(stage: Pose, stage_from_head: Pose) -> Pose {
 mod tests {
     use super::*;
     use glam::{Quat, Vec3};
+    use horizon_xr::GameAction;
 
     fn assert_vec_close(a: Vec3, b: Vec3, what: &str) {
         assert!((a - b).length() < 1e-4, "{what}: {a:?} != {b:?}");
@@ -369,6 +371,7 @@ mod tests {
     #[test]
     fn snap_and_smooth_turn_rotate_the_rig() {
         let mut config = VrConfig::default();
+        let step = config.comfort.snap_turn_degrees;
         let mut rig = VrRig::from_config(&config);
         let push = VrInputFrame {
             right_stick: [1.0, 0.0],
@@ -376,13 +379,13 @@ mod tests {
         };
         rig.apply_input(&push, &config, 1.0 / 72.0);
         assert!(
-            (rig.rig_yaw.to_degrees() - 30.0).abs() < 1e-3,
+            (rig.rig_yaw.to_degrees() - step).abs() < 1e-3,
             "snap yaw {}",
             rig.rig_yaw.to_degrees()
         );
         // Holding the stick does not repeat the snap until it is released.
         rig.apply_input(&push, &config, 1.0 / 72.0);
-        assert!((rig.rig_yaw.to_degrees() - 30.0).abs() < 1e-3);
+        assert!((rig.rig_yaw.to_degrees() - step).abs() < 1e-3);
 
         config.comfort.smooth_turn = true;
         config.comfort.smooth_turn_speed_deg_s = 90.0;
@@ -392,6 +395,101 @@ mod tests {
             (smooth.rig_yaw.to_degrees() - 45.0).abs() < 1e-2,
             "smooth yaw {}",
             smooth.rig_yaw.to_degrees()
+        );
+    }
+
+    #[test]
+    fn turn_follows_the_bound_look_axes() {
+        let mut config = VrConfig::default();
+        let frame = VrInputFrame {
+            left_stick: [1.0, 0.0],
+            right_stick: [1.0, 0.0],
+            ..Default::default()
+        };
+        // With Turn unbound, a deflected right stick does nothing.
+        config.input.bindings.right_stick = None;
+        let mut rig = VrRig::from_config(&config);
+        rig.apply_input(&frame, &config, 1.0 / 72.0);
+        assert_eq!(rig.rig_yaw, 0.0);
+
+        // Rebinding Turn to the left stick (and Move to the right) turns from the left x axis.
+        config.input.bindings.left_stick = Some(GameAction::Turn);
+        config.input.bindings.right_stick = Some(GameAction::Move);
+        let step = config.comfort.snap_turn_degrees;
+        let mut rig = VrRig::from_config(&config);
+        rig.apply_input(
+            &VrInputFrame {
+                left_stick: [1.0, 0.0],
+                right_stick: [0.0, 0.0],
+                ..Default::default()
+            },
+            &config,
+            1.0 / 72.0,
+        );
+        assert!(
+            (rig.rig_yaw.to_degrees() - step).abs() < 1e-3,
+            "rebound snap yaw {}",
+            rig.rig_yaw.to_degrees()
+        );
+        // Snap hysteresis still needs the stick to return to centre before another step.
+        rig.apply_input(
+            &VrInputFrame {
+                left_stick: [1.0, 0.0],
+                ..Default::default()
+            },
+            &config,
+            1.0 / 72.0,
+        );
+        assert!((rig.rig_yaw.to_degrees() - step).abs() < 1e-3);
+        rig.apply_input(&VrInputFrame::default(), &config, 1.0 / 72.0);
+        rig.apply_input(
+            &VrInputFrame {
+                left_stick: [1.0, 0.0],
+                ..Default::default()
+            },
+            &config,
+            1.0 / 72.0,
+        );
+        assert!((rig.rig_yaw.to_degrees() - 2.0 * step).abs() < 1e-3);
+
+        config.comfort.smooth_turn = true;
+        config.comfort.smooth_turn_speed_deg_s = 90.0;
+        let mut smooth = VrRig::from_config(&config);
+        smooth.apply_input(
+            &VrInputFrame {
+                left_stick: [1.0, 0.0],
+                ..Default::default()
+            },
+            &config,
+            0.5,
+        );
+        assert!(
+            (smooth.rig_yaw.to_degrees() - 45.0).abs() < 1e-2,
+            "rebound smooth yaw {}",
+            smooth.rig_yaw.to_degrees()
+        );
+    }
+
+    #[test]
+    fn smooth_turn_uses_the_rescaled_look_axis_once() {
+        let mut config = VrConfig::default();
+        config.input.deadzone = 0.2;
+        config.comfort.smooth_turn = true;
+        config.comfort.smooth_turn_speed_deg_s = 90.0;
+        let mut rig = VrRig::from_config(&config);
+        rig.apply_input(
+            &VrInputFrame {
+                right_stick: [0.6, 0.0],
+                ..Default::default()
+            },
+            &config,
+            0.5,
+        );
+        // 0.6 raw with deadzone 0.2 rescales to 0.5; 0.5 * 90 deg/s * 0.5 s = 22.5 deg.
+        assert!(
+            (rig.rig_yaw.to_degrees() - 22.5).abs() < 1e-2,
+            "smooth yaw {}",
+            rig.rig_yaw.to_degrees()
         );
     }
 

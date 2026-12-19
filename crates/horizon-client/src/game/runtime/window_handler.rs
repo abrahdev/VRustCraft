@@ -507,7 +507,7 @@ impl ApplicationHandler for Game<'_> {
             // Still the key's handling: a mod's key hook may reach the clipboard.
             self.dispatch_key_notifications(
                 key_code,
-                layout_key.as_deref(),
+                layout_key,
                 raw_code,
                 action,
                 modifiers,

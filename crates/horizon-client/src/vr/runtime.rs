@@ -14,17 +14,20 @@
 //! Remaining work after T1b: quad-layer UI/laser (T3), interaction with the world through
 //! hands/rays (T4), full locomotion/comfort (T2), setup/login flows and the 2D-to-VR handoff.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use horizon_xr::VrConfig;
 use horizon_xr_gpu::{
-    XrFrameDriver, XrGpuError, XrRuntime, XrStereoSwapchain, create_wgpu_device_for_views,
-    create_wgpu_instance,
+    EyeFrame, EyeTarget, FrameOutcome, XrFrameDriver, XrGpuError, XrRuntime, XrStereoSwapchain,
+    create_wgpu_device_for_views, create_wgpu_instance,
 };
 use wgpu::Features;
 
 use super::actions::VrActions;
+use super::input::HandPoses;
 use crate::gfx::{DisplayReading, FrameRequest, Renderer, VrGpuInit};
 use crate::graphics::{Graphics, GraphicsApi};
 use crate::hud::HudAtlas;
@@ -52,14 +55,78 @@ fn vr_device_features() -> Features {
         | Features::FLOAT32_FILTERABLE
 }
 
+/// Wrapper around [`XrFrameDriver`] that forwards the frame's predicted display time to the
+/// action adapter before invoking the caller's `before_locate` hook.
+///
+/// The T1b hook in `game/runtime/vr.rs` calls `VrActions::sync_and_read(session)` without a
+/// time argument; installing the time in the shared slot lets that hook sample the aim/grip
+/// pose action spaces with the correct prediction while keeping the existing input signature
+/// and behavior unchanged. `VrActions::sync_and_read_ext`/`read_hand_poses` remain available
+/// for callers that pass the predicted display time explicitly.
+pub(crate) struct VrFrameDriver {
+    inner: XrFrameDriver,
+    frame_time: Rc<Cell<Option<openxr::Time>>>,
+}
+
+impl VrFrameDriver {
+    fn new(inner: XrFrameDriver, frame_time: Rc<Cell<Option<openxr::Time>>>) -> Self {
+        Self { inner, frame_time }
+    }
+
+    pub fn run_frame_multi<H, F>(
+        &mut self,
+        mut before_locate: H,
+        draw_views: F,
+    ) -> Result<FrameOutcome, XrGpuError>
+    where
+        H: FnMut(&openxr::Session<openxr::Vulkan>, openxr::Time) -> Result<(), XrGpuError>,
+        F: FnMut(&[EyeFrame], &[EyeTarget<'_>]) -> Result<(), String>,
+    {
+        let frame_time = self.frame_time.clone();
+        self.inner.run_frame_multi(
+            move |session, predicted_display_time| {
+                frame_time.set(Some(predicted_display_time));
+                let result = before_locate(session, predicted_display_time);
+                // Clear after the hook whether it consumed the time or failed early.
+                frame_time.set(None);
+                result
+            },
+            draw_views,
+        )
+    }
+
+    pub fn poll_session_events(&mut self) -> Result<Option<FrameOutcome>, XrGpuError> {
+        self.inner.poll_session_events()
+    }
+
+    pub fn replace_swapchain(
+        &mut self,
+        swapchain: XrStereoSwapchain,
+    ) -> Result<XrStereoSwapchain, XrGpuError> {
+        self.inner.replace_swapchain(swapchain)
+    }
+
+    pub fn space_is_local_fallback(&self) -> bool {
+        self.inner.space_is_local_fallback()
+    }
+}
+
 /// The live OpenXR session, swapchain/frame driver, actions and matching wgpu objects.
 ///
 /// Fields are declared in destruction order (Rust drops top to bottom): actions and the frame
 /// driver (swapchain before session) are destroyed before the wgpu device/queue, adapter,
 /// instance and OpenXR runtime instance.
+///
+/// Controller poses: `actions` samples the Touch/Touch Plus aim/grip action spaces each frame
+/// (the frame driver wrapper supplies the predicted display time to the T1b hook), and
+/// [`Self::hand_poses`] exposes the cached [`HandPoses`] for future T3b/T4b consumers. Poses
+/// are in the action set's OpenXR reference space (`STAGE`, or `LOCAL` when STAGE is
+/// unavailable; the same space as [`EyeFrame::pose`]) with OpenXR conventions (`+Y` up, `-Z`
+/// forward, metres). Transform them into the Minecraft world with the active `VrRig`'s
+/// stage-to-world transform (`VrRig::stage_world()` / `world_from_stage`).
 pub struct VrPlatformState {
     pub(crate) actions: Option<VrActions>,
-    pub(crate) frame_driver: XrFrameDriver,
+    pub(crate) frame_driver: VrFrameDriver,
     /// A clone of the OpenXR session handle used to recreate the swapchain. The last session
     /// reference is dropped here, after the frame driver, and before the Vulkan objects.
     session_handle: openxr::Session<openxr::Vulkan>,
@@ -196,8 +263,12 @@ impl VrPlatformState {
             }
         };
         let session_handle = session.session.clone();
+        let frame_time = actions
+            .as_ref()
+            .map(VrActions::frame_time_slot)
+            .unwrap_or_default();
         let frame_driver = match XrFrameDriver::new(&runtime, session, swapchain) {
-            Ok(driver) => driver,
+            Ok(driver) => VrFrameDriver::new(driver, frame_time),
             Err(error) => {
                 // The failed driver construction dropped the session wrapper; destroy the action
                 // set before the last session reference (drop order on `?` would reverse them).
@@ -206,7 +277,10 @@ impl VrPlatformState {
                 return Err(format!("OpenXR frame driver: {error}"));
             }
         };
-        if frame_driver.space_is_local_fallback() {
+        let actions_local_fallback = actions
+            .as_ref()
+            .is_some_and(VrActions::reference_space_is_local_fallback);
+        if frame_driver.space_is_local_fallback() || actions_local_fallback {
             log::warn!(
                 "VR: STAGE reference space unavailable, using LOCAL; floor/eye-height calibration is T2"
             );
@@ -241,6 +315,24 @@ impl VrPlatformState {
 
     pub fn eye_size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// The latest synchronized left/right aim and grip controller poses.
+    ///
+    /// Poses are in the OpenXR reference space (`STAGE`, or `LOCAL` fallback), in metres with
+    /// `+Y` up and `-Z` forward (`HandPose::pose` gives the usable `horizon_xr::math::Pose`
+    /// and `HandPose::forward` the aim ray direction). Each pose's `valid` flag must be
+    /// checked: a missing/tracking-lost controller yields `valid = false` with finite fields.
+    /// Returns all-invalid poses when controller actions are unavailable.
+    ///
+    /// Future `game/runtime/vr.rs` wiring can read this from `VrPlatformState` (or
+    /// `actions.as_ref().map(VrActions::hand_poses)`) once per frame; the T1b frame loop
+    /// already updates it from the hook.
+    pub fn hand_poses(&self) -> HandPoses {
+        self.actions
+            .as_ref()
+            .map(VrActions::hand_poses)
+            .unwrap_or_default()
     }
 
     /// The `VrGpuInit` handed to `Renderer::new_vr`/the windowless renderer builder.

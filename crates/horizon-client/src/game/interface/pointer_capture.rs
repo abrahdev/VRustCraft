@@ -17,6 +17,18 @@ fn regrab_after_run(android: bool, internal_grab: bool, captured: bool, grab_mod
     !android && !internal_grab && captured != grab_mode
 }
 
+/// The captured state of a windowless VR runtime: it follows `capture` and the active input
+/// mode exactly as Android's windowed capture does, without a window or pointer capture.
+fn windowless_vr_captured(
+    capture: bool,
+    keyboard_mouse: bool,
+    input_mode: horizon_client::input_mode::InputMode,
+) -> bool {
+    capture
+        && keyboard_mouse
+        && input_mode == horizon_client::input_mode::InputMode::KeyboardMouse
+}
+
 impl Game<'_> {
     /// The options `MouseHandler.turnPlayer` reads.
     pub(super) fn look_options(&self) -> LookOptions {
@@ -212,7 +224,18 @@ impl Game<'_> {
             // InputQuirks.RESTORE_KEY_STATE_AFTER_MOUSE_GRAB is off (macOS).
             self.restore_held_keys();
         }
-        let Some(window) = &self.window else { return };
+        let Some(window) = &self.window else {
+            // Windowless VR has no winit window to grab: the OpenXR runtime owns the
+            // controllers, and the game's mouse buttons arrive as synthetic events. Track
+            // the same captured state as the Android windowed path (so `Screen::Playing`
+            // does not swallow every RT/LT press behind `capture(true); return`), but do
+            // not ask the activity for a pointer capture it does not have a window for.
+            if self.windowless_vr_active() {
+                self.captured = windowless_vr_captured(capture, self.keyboard_mouse, self.input_mode);
+                self.capture_mode = None;
+            }
+            return;
+        };
         let size = self.renderer.as_ref().map_or_else(
             || window.inner_size().into(),
             |r| [r.config.width, r.config.height],
@@ -450,7 +473,30 @@ fn top_screen_pauses(dialog: Option<bool>, book: Option<bool>, screen: bool, win
 
 #[cfg(test)]
 mod tests {
-    use super::{regrab_after_run, studio_suppresses_focus_pause, top_screen_pauses};
+    use super::{
+        regrab_after_run, studio_suppresses_focus_pause, top_screen_pauses, windowless_vr_captured,
+    };
+    use horizon_client::input_mode::InputMode;
+
+    #[test]
+    fn windowless_vr_tracks_capture_without_a_window() {
+        assert!(windowless_vr_captured(
+            true,
+            true,
+            InputMode::KeyboardMouse
+        ));
+        assert!(!windowless_vr_captured(
+            false,
+            true,
+            InputMode::KeyboardMouse
+        ));
+        assert!(!windowless_vr_captured(true, true, InputMode::Pad));
+        assert!(!windowless_vr_captured(
+            true,
+            false,
+            InputMode::KeyboardMouse
+        ));
+    }
 
     #[test]
     fn studio_replay_and_freecam_never_pause_on_focus_loss() {

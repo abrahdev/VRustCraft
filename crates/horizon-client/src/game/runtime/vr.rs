@@ -23,7 +23,7 @@ use crate::vr::input::{
     KEY_BACK, KEY_FORWARD, KEY_JUMP, KEY_LEFT, KEY_RIGHT, KEY_SNEAK, KEY_SPRINT, MOUSE_ATTACK,
     MOUSE_USE, RetainedInput, TAP_BACK, TAP_CONFIRM, TAP_DROP, TAP_INVENTORY, TAP_NAV_DOWN,
     TAP_NAV_LEFT, TAP_NAV_RIGHT, TAP_NAV_UP, TAP_PAUSE, VrControlOutput, VrControlState,
-    VrInputState,
+    VrInputState, suppressed_frame,
 };
 use crate::vr::runtime::{VrPlatformState, is_swapchain_state};
 use horizon_client::datapack::DataPack;
@@ -36,16 +36,6 @@ use horizon_xr_gpu::{EyeFrame, EyeTarget, FrameOutcome};
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
-/// Key sent for each bit of [`VrControlOutput::keys`], in bit order.
-const KEY_CODES: [KeyCode; 7] = [
-    KeyCode::KeyW,
-    KeyCode::KeyS,
-    KeyCode::KeyA,
-    KeyCode::KeyD,
-    KeyCode::Space,
-    KeyCode::ShiftLeft,
-    KeyCode::ControlLeft,
-];
 const KEY_BITS: [u16; 7] = [
     KEY_FORWARD,
     KEY_BACK,
@@ -55,7 +45,26 @@ const KEY_BITS: [u16; 7] = [
     KEY_SNEAK,
     KEY_SPRINT,
 ];
+/// The vanilla default keys of the held movement/jump bits (indices 0..5 in [`KEY_BITS`]).
+/// They are dispatched as the mapping's default key through `mapped_key`, not as a physical
+/// key through keybind translation, so a rebind of W/A/S/D/Space never makes VR inert.
+const HELD_ACTION_KEYS: [Mapping; 5] = [
+    Mapping::Forward,
+    Mapping::Back,
+    Mapping::Left,
+    Mapping::Right,
+    Mapping::Jump,
+];
 const UNCONSUMED_FRAME_ERROR: &str = "VR frame was not consumed by the game";
+
+/// The default logical key of a vanilla action mapping (its key is an `Action::key`).
+fn action_key(action: Mapping) -> KeyCode {
+    action
+        .key()
+        .unwrap_or_else(|| panic!("{} has no keyboard default", action.name()))
+}
+
+
 
 /// The loop's side of [`EventLoopCtl`] for the VR runtime (like `HeadlessLoop`).
 struct VrLoop {
@@ -69,6 +78,45 @@ impl EventLoopCtl for VrLoop {
     }
     fn set_control_flow(&self, flow: ControlFlow) {
         self.flow.set(flow);
+    }
+}
+
+/// Android activity lifecycle folded across the VR runtime's blocking handoff and save
+/// phases. `take_activity_events` polls the activity looper, which unblocks `onPause`/
+/// `onStop`/`onDestroy` on the Java thread; draining between phases (and while saving)
+/// keeps those callbacks from waiting on the game thread and turns `Destroy` into an abort.
+struct VrLifecycle {
+    destroyed: bool,
+    paused: bool,
+}
+
+impl VrLifecycle {
+    fn new() -> Self {
+        let state = crate::android::activity_state();
+        Self {
+            destroyed: state.destroyed,
+            paused: state.paused,
+        }
+    }
+
+    fn pump(&mut self) -> crate::vr::lifecycle::ActivityEvents {
+        let events = crate::android::take_activity_events();
+        if events.destroyed {
+            self.destroyed = true;
+        }
+        if events.paused || events.stopped {
+            self.paused = true;
+        }
+        if events.resumed && !events.paused && !events.stopped {
+            self.paused = false;
+        }
+        events
+    }
+
+    /// Drain the queue and report whether the activity has been destroyed.
+    fn pump_destroyed(&mut self) -> bool {
+        let _ = self.pump();
+        self.destroyed
     }
 }
 
@@ -416,10 +464,11 @@ fn run_error_screen(
     let mut batch_slot = None;
     let mut logs = crate::logging::recent_lines();
     let mut logs_at = Instant::now() - Duration::from_secs(1);
-    let mut background_paused = crate::android::activity_state().paused;
+    let mut lifecycle = VrLifecycle::new();
+    let mut background_paused = lifecycle.paused;
     loop {
-        let events = crate::android::take_activity_events();
-        if events.destroyed {
+        let events = lifecycle.pump();
+        if events.destroyed || lifecycle.destroyed {
             break;
         }
         if events.paused || events.stopped {
@@ -427,6 +476,9 @@ fn run_error_screen(
         }
         if events.resumed {
             background_paused = false;
+        }
+        if background_paused != lifecycle.paused {
+            background_paused = lifecycle.paused;
         }
         if background_paused {
             // Do not draw or present while the activity is paused/stopped; keep draining the
@@ -568,6 +620,11 @@ fn run_vr_inner(
         platform.format(),
         config.display_mode
     );
+    let mut lifecycle = VrLifecycle::new();
+    if lifecycle.pump_destroyed() {
+        log::info!("VR: destroyed before loading started");
+        return Ok(VrOutcome::Stopped);
+    }
 
     // Read the sound events on a worker from the start, as the flat loading screen does, and
     // open the device with the pre-read registry instead of blocking the handoff on
@@ -601,6 +658,11 @@ fn run_vr_inner(
             return Err(error.into());
         }
     });
+    if lifecycle.pump_destroyed() {
+        log::info!("VR: destroyed while building the boot renderer");
+        let _ = join_if_finished(&mut sound_registry, "sound registry worker");
+        return Ok(VrOutcome::Stopped);
+    }
     let mut rig = VrRig::from_config(&config);
     let mut batch_slot = None;
     let mut logs = Vec::new();
@@ -624,11 +686,11 @@ fn run_vr_inner(
     }
     let mut gui: Option<UiResources> = None;
     let mut ui_root: Option<PathBuf> = None;
-    let mut background_paused = crate::android::activity_state().paused;
+    let mut background_paused = lifecycle.paused;
 
     let end = 'loading: loop {
-        let events = crate::android::take_activity_events();
-        if events.destroyed {
+        let events = lifecycle.pump();
+        if events.destroyed || lifecycle.destroyed {
             break LoadEnd::Exit;
         }
         if events.paused || events.stopped {
@@ -638,6 +700,9 @@ fn run_vr_inner(
         if events.resumed {
             background_paused = false;
             log::info!("VR: activity resumed while loading resources");
+        }
+        if background_paused != lifecycle.paused {
+            background_paused = lifecycle.paused;
         }
         if background_paused {
             // Keep the activity lifecycle queue and OpenXR session events drained without
@@ -755,6 +820,11 @@ fn run_vr_inner(
         }
         LoadEnd::Ready(pair) => *pair,
     };
+    if lifecycle.pump_destroyed() {
+        log::info!("VR: destroyed before the world renderer was built");
+        let _ = join_if_finished(&mut sound_registry, "sound registry worker");
+        return Ok(VrOutcome::Stopped);
+    }
 
     // A missing/broken resource load above stayed on the error screen until Destroy/Exit;
     // here the resources are in: build the real renderer on the OpenXR device.
@@ -786,6 +856,11 @@ fn run_vr_inner(
         }
     };
     drop(boot_renderer);
+    if lifecycle.pump_destroyed() {
+        log::info!("VR: destroyed while building the world renderer");
+        let _ = join_if_finished(&mut sound_registry, "sound registry worker");
+        return Ok(VrOutcome::Stopped);
+    }
 
     let mut menu =
         match super::startup_menu::StartupMenu::new(&options, loaded.pack_error.as_deref()) {
@@ -802,6 +877,11 @@ fn run_vr_inner(
                 return Ok(VrOutcome::Completed(Ok(())));
             }
         };
+    if lifecycle.pump_destroyed() {
+        log::info!("VR: destroyed before the startup menu was ready");
+        let _ = join_if_finished(&mut sound_registry, "sound registry worker");
+        return Ok(VrOutcome::Stopped);
+    }
     let additional: Arc<[Arc<DataPack>]> = pack_finders::data_packs(&options.mods).into();
     let root = ui_root.unwrap_or_else(|| loaded.root.clone());
     menu.set_root(
@@ -818,16 +898,36 @@ fn run_vr_inner(
         &horizon_client::lang::code(),
     ));
     crate::ui_theme::reset_atlas();
+    if lifecycle.pump_destroyed() {
+        log::info!("VR: destroyed while setting up the startup menu");
+        let _ = join_if_finished(&mut sound_registry, "sound registry worker");
+        return Ok(VrOutcome::Stopped);
+    }
 
     let audio = if options.execution_role.is_client() {
         let registry = match sound_registry.take() {
-            Some(worker) => worker.join().unwrap_or_else(|panic| {
-                log::warn!(
-                    "VR: sound registry worker panicked: {}",
-                    panic_message(panic)
-                );
-                horizon_client::sound_events::SoundRegistry::load(&loaded.pack.source)
-            }),
+            Some(worker) => {
+                // Joining can wait on a slow sound pack; drain Android lifecycle meanwhile
+                // so onPause/onDestroy are not blocked behind this handoff.
+                while !worker.is_finished() {
+                    if lifecycle.pump_destroyed() {
+                        log::info!("VR: destroyed while waiting for the sound registry");
+                        drop(worker);
+                        return Ok(VrOutcome::Stopped);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                match worker.join() {
+                    Ok(registry) => registry,
+                    Err(panic) => {
+                        log::warn!(
+                            "VR: sound registry worker panicked: {}",
+                            panic_message(panic)
+                        );
+                        horizon_client::sound_events::SoundRegistry::load(&loaded.pack.source)
+                    }
+                }
+            }
             None => horizon_client::sound_events::SoundRegistry::load(&loaded.pack.source),
         };
         let mut audio = Audio::with_registry(&loaded.pack.source, registry);
@@ -841,6 +941,10 @@ fn run_vr_inner(
     } else {
         Audio::silent(&loaded.pack.source)
     };
+    if lifecycle.pump_destroyed() {
+        log::info!("VR: destroyed while creating audio");
+        return Ok(VrOutcome::Stopped);
+    }
 
     let Loaded {
         game_cpu,
@@ -879,6 +983,11 @@ fn run_vr_inner(
     else {
         return Ok(VrOutcome::Completed(Ok(())));
     };
+    if lifecycle.pump_destroyed() {
+        log::info!("VR: destroyed while starting the game");
+        drop(game);
+        return Ok(VrOutcome::Stopped);
+    }
     game.renderer = Some(renderer);
     game.window = None;
     game.windowless_vr = true;
@@ -895,11 +1004,17 @@ fn run_vr_inner(
     );
     game.settings.save(&Game::options_path());
     horizon_client::preparer::drop_downloads(&vanilla_root);
+    if lifecycle.pump_destroyed() {
+        log::info!("VR: destroyed during the game handoff");
+        drop(game);
+        drop(platform);
+        return Ok(VrOutcome::Stopped);
+    }
     log::info!(
         "VR: startup handoff {} ms, title/screen ready",
         handoff.elapsed().as_millis()
     );
-    let result = run_game_loop(&mut platform, &mut game, config);
+    let result = run_game_loop(&mut platform, &mut game, config, lifecycle);
     clear_vr_frame();
     drop(game);
     drop(platform);
@@ -914,6 +1029,7 @@ fn run_game_loop(
     platform: &mut VrPlatformState,
     game: &mut Game<'static>,
     config: VrConfig,
+    mut lifecycle: VrLifecycle,
 ) -> Result<()> {
     let ctl = VrLoop {
         exit: Cell::new(false),
@@ -928,10 +1044,12 @@ fn run_game_loop(
     // freshly reset input edges.
     let retained_input = RefCell::new(RetainedInput::new());
     let mut was_focused = false;
+    // We suspended audio/server/the screen for an unfocused or skipped frame and owe the next
+    // focused frame `vr_focus_gained`.
+    let mut vr_suspended = false;
     // Apply the current lifecycle state at handoff: a Pause/Stop that arrived while resources
     // were loading must not be lost (the loading loop keeps `ActivityLifecycle.paused`).
-    let initial_state = crate::android::activity_state();
-    let mut background_paused = initial_state.paused && !initial_state.destroyed;
+    let mut background_paused = lifecycle.paused;
     if background_paused {
         game.vr_pause_for_background();
     }
@@ -942,26 +1060,26 @@ fn run_game_loop(
     let mut game_error: Option<String> = None;
 
     loop {
-        let events = crate::android::take_activity_events();
-        if events.destroyed || ctl.exit.get() {
+        let was_paused = background_paused;
+        let events = lifecycle.pump();
+        if events.destroyed || lifecycle.destroyed || ctl.exit.get() {
             break;
         }
-        if events.paused || events.stopped {
-            if !background_paused {
-                background_paused = true;
-                reset_vr_input(
-                    &mut input_state,
-                    &mut rig,
-                    &mut game_input,
-                    game,
-                    &ctl,
-                    &retained_input,
-                );
-                game.vr_pause_for_background();
-            }
+        background_paused = lifecycle.paused;
+        if background_paused && !was_paused {
+            reset_vr_input(
+                &mut input_state,
+                &mut rig,
+                &mut game_input,
+                game,
+                &ctl,
+                &retained_input,
+            );
+            game.vr_pause_for_background();
+            vr_suspended = false;
+            was_focused = false;
         }
-        if events.resumed && background_paused {
-            background_paused = false;
+        if !background_paused && was_paused {
             reset_vr_input(
                 &mut input_state,
                 &mut rig,
@@ -971,6 +1089,7 @@ fn run_game_loop(
                 &retained_input,
             );
             game.vr_resume_from_background();
+            vr_suspended = false;
             last_frame = Instant::now();
         }
         if background_paused {
@@ -1023,10 +1142,47 @@ fn run_game_loop(
                 let first = eyes.first().ok_or("no XR views")?;
                 let focused = first.focused;
                 let now = Instant::now();
-                let dt = now.duration_since(last_frame).as_secs_f32().clamp(0.0, 0.1);
-                last_frame = now;
-                if focused != was_focused {
-                    if !focused {
+                let mut dt = now.duration_since(last_frame).as_secs_f32().clamp(0.0, 0.1);
+                let head = head_pose_from_eyes(eyes);
+                if focused {
+                    // Reset on entering FOCUSED too (not only on leaving it): the sample the
+                    // hook just recorded stays pending so the suppression check can see whether
+                    // a control is still held, but all old edges/latches and outputs are gone.
+                    if !was_focused || vr_suspended {
+                        reset_vr_input_with(
+                            &mut input_state,
+                            &mut rig,
+                            &mut game_input,
+                            game,
+                            &ctl,
+                            &retained_input,
+                            false,
+                        );
+                        if vr_suspended {
+                            game.vr_focus_gained();
+                            vr_suspended = false;
+                        }
+                        was_focused = true;
+                        last_frame = now;
+                        dt = 0.0;
+                    }
+                    // Take this frame's valid sample; on sync failure reuse the last valid frame
+                    // instead of the default (which would release held controls and make flanks).
+                    let frame_input = retained_input.borrow_mut().take();
+                    rig.update_head(head);
+                    rig.apply_input(&frame_input, &config, dt);
+                    rig.update_head(head);
+                    input_state.update(&config.input, frame_input);
+                    game.set_vr_look(
+                        rig.starling_yaw_degrees(),
+                        rig.starling_pitch_degrees(),
+                    );
+                    game_input.apply(game, &ctl, &input_state, &config);
+                } else {
+                    // VISIBLE (session unfocused): freeze the game. Reset/suppress held input
+                    // once on the transition, discard samples while unfocused, and render the
+                    // last world frame without ticking the world, server or audio.
+                    if was_focused || !vr_suspended {
                         reset_vr_input(
                             &mut input_state,
                             &mut rig,
@@ -1035,31 +1191,20 @@ fn run_game_loop(
                             &ctl,
                             &retained_input,
                         );
+                        game.vr_focus_lost();
+                        vr_suspended = true;
+                        was_focused = false;
                     }
-                    was_focused = focused;
-                }
-                // Take this frame's valid sample; on sync failure reuse the last valid frame
-                // instead of the default (which would release held controls and make flanks).
-                let frame_input = retained_input.borrow_mut().take();
-                let head = head_pose_from_eyes(eyes);
-                rig.update_head(head);
-                if focused {
-                    rig.apply_input(&frame_input, &config, dt);
-                    rig.update_head(head);
-                } else {
+                    retained_input.borrow_mut().reset();
+                    input_state.reset();
                     rig.reset_turn_latch();
                 }
-                // VISIBLE frames still sample input and update the head camera, but gameplay
-                // actions stay frozen (`eye.focused == false`).
-                input_state.update(&config.input, frame_input);
-                game.set_vr_look(rig.starling_yaw_degrees(), rig.starling_pitch_degrees());
-                if focused {
-                    game_input.apply(game, &ctl, &input_state, &config);
-                } else {
-                    game_input.release_all(game, &ctl);
-                }
                 let frame_guard = begin_vr_frame(eyes, targets, rig, head);
-                game.idle(&ctl);
+                if focused {
+                    game.idle(&ctl);
+                } else {
+                    game.vr_render_frozen(&ctl).map_err(|error| error.to_string())?;
+                }
                 let finished = finish_vr_frame(frame_guard);
                 let Some((updated_rig, consumed)) = finished else {
                     return Err(UNCONSUMED_FRAME_ERROR.to_string());
@@ -1095,16 +1240,26 @@ fn run_game_loop(
         match result {
             Ok(FrameOutcome::Rendered) => {}
             Ok(FrameOutcome::Skipped) => {
-                // Not RUNNING/focused/should_render: re-arm latches, release held input and
-                // avoid a busy spin.
-                reset_vr_input(
-                    &mut input_state,
-                    &mut rig,
-                    &mut game_input,
-                    game,
-                    &ctl,
-                    &retained_input,
-                );
+                // The driver does not call the input hook on skipped frames and may skip many
+                // in a row (session not renderable, `should_render=false`, invalid view pose).
+                // Reset/suppress once on the transition instead of every skipped frame; the
+                // hook will sample the next rendered frame and held controls stay suppressed
+                // until neutral. Taps already delivered on the previous drawn frame were
+                // applied; a press+release wholly inside skipped frames cannot be observed
+                // without the driver sampling input there (deferred to horizon-xr-gpu).
+                if !vr_suspended {
+                    reset_vr_input(
+                        &mut input_state,
+                        &mut rig,
+                        &mut game_input,
+                        game,
+                        &ctl,
+                        &retained_input,
+                    );
+                    game.vr_focus_lost();
+                    vr_suspended = true;
+                    was_focused = false;
+                }
                 std::thread::sleep(Duration::from_millis(2));
             }
             Ok(FrameOutcome::Exit) => break,
@@ -1144,7 +1299,7 @@ fn run_game_loop(
     game_input.release_all(game, &ctl);
     retained_input.borrow_mut().reset();
     clear_vr_frame();
-    game.shut_down();
+    shut_down_vr(game, &mut lifecycle);
     log::info!("VR: game loop ended after {frames} rendered frame(s)");
     if let Some(error) = game_error {
         game.error = Some(error.into());
@@ -1158,8 +1313,34 @@ fn run_game_loop(
     result
 }
 
+/// Drive the closing save (the same one `Game::shut_down` waits for) in polled steps while
+/// draining Android lifecycle events between them, then let `shut_down` do its remaining
+/// cleanup. This keeps `onPause`/`onStop`/`onDestroy` from blocking on the Java thread while a
+/// VR world save is in progress on the game thread.
+fn shut_down_vr(game: &mut Game<'static>, lifecycle: &mut VrLifecycle) {
+    if let Err(error) = game.begin_closing_save(true) {
+        log::warn!("Horizon: failed to begin the closing save: {error}");
+    }
+    while game.pending_save.is_some() {
+        let _ = lifecycle.pump();
+        match game.poll_closing_save() {
+            Ok(_) => {}
+            Err(error) => {
+                log::warn!("Horizon: failed to save the world on exit: {error}");
+                break;
+            }
+        }
+        if game.pending_save.is_some() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    game.shut_down();
+}
+
 /// Re-arm held input, latches and retained samples after pause/resume/focus loss/skipped or
-/// aborted frames.
+/// aborted frames. `clear_retained` is false when entering FOCUSED so the fresh sample the
+/// input hook just recorded survives for neutral-control detection on the first frame.
+#[allow(clippy::too_many_arguments)]
 fn reset_vr_input(
     input_state: &mut VrInputState,
     rig: &mut VrRig,
@@ -1168,19 +1349,39 @@ fn reset_vr_input(
     event_loop: &dyn EventLoopCtl,
     retained_input: &RefCell<RetainedInput>,
 ) {
+    reset_vr_input_with(input_state, rig, game_input, game, event_loop, retained_input, true);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reset_vr_input_with(
+    input_state: &mut VrInputState,
+    rig: &mut VrRig,
+    game_input: &mut VrGameInput,
+    game: &mut Game<'_>,
+    event_loop: &dyn EventLoopCtl,
+    retained_input: &RefCell<RetainedInput>,
+    clear_retained: bool,
+) {
     input_state.reset();
     rig.reset_turn_latch();
     game_input.release_all(game, event_loop);
-    retained_input.borrow_mut().reset();
+    game_input.suppress_until_neutral();
+    if clear_retained {
+        retained_input.borrow_mut().reset();
+    }
 }
 
 /// VR controller -> existing game input pipeline adapter. The pure [`VrControlState`] maps
 /// one sampled frame to desired controls; this adapter emits only transitions through the
-/// real key/mouse input paths (`Game::vr_synthetic_key_input` and synthetic mouse events with
-/// `InputOrigin::Agent`) and releases everything on focus loss/skipped frames/teardown.
+/// real game actions/state (vanilla default keys bypassing physical-key keybind translation,
+/// toggle state for sneak/sprint, mouse mapping state for attack/use) and releases everything
+/// on focus loss/skipped frames/teardown. After a reset, `suppress` keeps every held control
+/// off until the player returns every control to neutral, so a trigger held across a focus
+/// loss/pause/skip cannot fire without a fresh press.
 struct VrGameInput {
     state: VrControlState,
     output: VrControlOutput,
+    suppress: bool,
 }
 
 impl VrGameInput {
@@ -1188,7 +1389,12 @@ impl VrGameInput {
         Self {
             state: VrControlState::new(),
             output: VrControlOutput::default(),
+            suppress: false,
         }
+    }
+
+    fn suppress_until_neutral(&mut self) {
+        self.suppress = true;
     }
 
     fn set_key(
@@ -1198,12 +1404,30 @@ impl VrGameInput {
         index: usize,
         down: bool,
     ) {
-        game.vr_synthetic_key_input(
-            event_loop,
-            input_trace::InputOrigin::Agent,
-            KEY_CODES[index],
-            down,
-        );
+        match index {
+            0..=4 => {
+                let key = action_key(HELD_ACTION_KEYS[index]);
+                game.vr_synthetic_action_input(
+                    event_loop,
+                    input_trace::InputOrigin::Agent,
+                    key,
+                    down,
+                );
+            }
+            5 | 6 => {
+                let slot = index - 5;
+                // Sneak's game toggle owns its latch when `toggle_crouch` is on; sprint's
+                // latch lives in VrControlState when `toggle_sprint` is on (so both cases
+                // drive the game's ToggleKeys as plain held state, never double-toggling).
+                let toggle_option = if slot == SNEAK {
+                    game.settings.toggle_crouch
+                } else {
+                    false
+                };
+                game.vr_set_toggle_control(slot, down, toggle_option);
+            }
+            _ => {}
+        }
     }
 
     fn set_mouse(
@@ -1218,26 +1442,18 @@ impl VrGameInput {
         } else {
             MouseButton::Right
         };
-        let state = if down {
-            ElementState::Pressed
-        } else {
-            ElementState::Released
-        };
-        game.handle_window_event(
-            event_loop,
-            WindowId::dummy(),
-            WindowEvent::MouseInput {
-                device_id: DeviceId::dummy(),
-                state,
-                button,
-            },
-            input_trace::InputOrigin::Agent,
-        );
+        game.vr_action_mouse(event_loop, button, down);
     }
 
     fn tap_key(game: &mut Game<'_>, event_loop: &dyn EventLoopCtl, key: KeyCode) {
         game.vr_synthetic_key_input(event_loop, input_trace::InputOrigin::Agent, key, true);
         game.vr_synthetic_key_input(event_loop, input_trace::InputOrigin::Agent, key, false);
+    }
+
+    fn tap_action_key(game: &mut Game<'_>, event_loop: &dyn EventLoopCtl, action: Mapping) {
+        let key = action_key(action);
+        game.vr_synthetic_action_input(event_loop, input_trace::InputOrigin::Agent, key, true);
+        game.vr_synthetic_action_input(event_loop, input_trace::InputOrigin::Agent, key, false);
     }
 
     fn release_all(&mut self, game: &mut Game<'_>, event_loop: &dyn EventLoopCtl) {
@@ -1262,10 +1478,20 @@ impl VrGameInput {
         input: &VrInputState,
         config: &VrConfig,
     ) {
+        if suppressed_frame(&mut self.suppress, input.held() != 0) {
+            // Stay released and consume no edges while any control is still non-neutral
+            // (and on the first neutral frame, so a reset always begins at zero).
+            self.state.reset();
+            return;
+        }
         let playing = game.vr_playing();
-        let out = self
-            .state
-            .next(input, config, game.settings.toggle_crouch, playing);
+        let out = self.state.next_with_toggles(
+            input,
+            config,
+            game.settings.toggle_crouch,
+            game.settings.toggle_sprint,
+            playing,
+        );
         let previous = self.output;
         // Emit held-control transitions first (including releases when not playing), then
         // one-shot taps, so a pause tap sees the released movement state and opens the menu
@@ -1303,10 +1529,10 @@ impl VrGameInput {
             Self::tap_key(game, event_loop, KeyCode::Escape);
         }
         if out.taps & TAP_INVENTORY != 0 {
-            Self::tap_key(game, event_loop, KeyCode::KeyE);
+            Self::tap_action_key(game, event_loop, Mapping::Inventory);
         }
         if out.taps & TAP_DROP != 0 {
-            Self::tap_key(game, event_loop, KeyCode::KeyQ);
+            Self::tap_action_key(game, event_loop, Mapping::Drop);
         }
         self.output = out;
     }
@@ -1323,6 +1549,32 @@ impl Game<'_> {
         key: KeyCode,
         pressed: bool,
     ) {
+        self.vr_synthetic_input(event_loop, origin, key, pressed, false);
+    }
+
+    /// Route one synthetic VR gameplay action through the same screens/hooks as a keyboard
+    /// event, but dispatch its vanilla default key directly (`mapped_key` with the mapping's
+    /// default key) and never insert it into `physical_keys`/modifiers. This is what keeps VR
+    /// movement/jump/inventory/drop working after the player rebinds their keys, and keeps
+    /// synthetic sneak/sprint from looking like physical Shift/Control to mods or screens.
+    pub(super) fn vr_synthetic_action_input(
+        &mut self,
+        event_loop: &dyn EventLoopCtl,
+        origin: input_trace::InputOrigin,
+        key: KeyCode,
+        pressed: bool,
+    ) {
+        self.vr_synthetic_input(event_loop, origin, key, pressed, true);
+    }
+
+    fn vr_synthetic_input(
+        &mut self,
+        event_loop: &dyn EventLoopCtl,
+        origin: input_trace::InputOrigin,
+        key: KeyCode,
+        pressed: bool,
+        action_default: bool,
+    ) {
         // The adapter labels its input Agent (like the control socket), while the clipboard is
         // available to mod key/screen hooks exactly as for a real key event.
         let _ = origin;
@@ -1330,7 +1582,8 @@ impl Game<'_> {
         // before this event (e.g. Shift's own press hook is sent without Shift yet).
         let modifiers = super::key_codes::glfw_modifiers(self.modifiers);
         let result = self.with_user_input(true, |game| {
-            let result = game.vr_synthetic_key_input_inner(event_loop, key, pressed);
+            let result =
+                game.vr_synthetic_key_input_inner(event_loop, key, pressed, action_default);
             // `handle_window_event_as` settles the title after every event, including early
             // returns from the screen arms.
             game.settle_title_mode();
@@ -1355,20 +1608,26 @@ impl Game<'_> {
         event_loop: &dyn EventLoopCtl,
         key: KeyCode,
         pressed: bool,
+        action_default: bool,
     ) -> Result<()> {
         // The physical key state is updated before the inner guards, as
-        // `handle_window_event_as` does before `handle_window_event_inner`.
+        // `handle_window_event_as` does before `handle_window_event_inner`. Action defaults
+        // bypass it: they are game actions, not the player's physical keyboard.
         if pressed {
-            self.physical_keys.insert(key);
+            if !action_default {
+                self.physical_keys.insert(key);
+            }
             self.last_input = Instant::now();
-        } else {
+        } else if !action_default {
             self.physical_keys.remove(&key);
         }
         // Android's winit sends no ModifiersChanged: the held keys make them, as in Game.
         #[cfg(target_os = "android")]
-        self.update_modifiers(horizon_client::input_mode::held_modifiers(
-            &self.physical_keys,
-        ));
+        if !action_default {
+            self.update_modifiers(horizon_client::input_mode::held_modifiers(
+                &self.physical_keys,
+            ));
+        }
         #[cfg(not(target_os = "android"))]
         let _ = event_loop;
         // Loading/pack-reload/save guards mirror `handle_window_event_inner`: Escape cancels
@@ -1397,7 +1656,11 @@ impl Game<'_> {
         if !pressed {
             if self.screen_key_released(key) {
                 self.keys.remove(&key);
-                self.mapped_key_event(key, false, false)?;
+                if action_default {
+                    self.mapped_key(key, false, false, key, Source::Pad)?;
+                } else {
+                    self.mapped_key_event(key, false, false)?;
+                }
                 return Ok(());
             }
             if self.screen == Screen::Options {
@@ -1426,17 +1689,30 @@ impl Game<'_> {
             return Ok(());
         }
         if self.link_prompt.is_some() {
-            if pressed && key == KeyCode::Escape {
-                self.answer_link_prompt(false);
+            if pressed {
+                match key {
+                    KeyCode::Escape => self.answer_link_prompt(false),
+                    KeyCode::Enter | KeyCode::NumpadEnter => self.answer_link_prompt(true),
+                    _ => {}
+                }
             }
             return Ok(());
         }
         if self.code_of_conduct.is_some() {
+            // CodeOfConductScreen.shouldCloseOnEsc is false: Escape must not dismiss it,
+            // while VR confirm (A/RT -> Enter) acknowledges the text.
+            if pressed && matches!(key, KeyCode::Enter | KeyCode::NumpadEnter) {
+                self.answer_code_of_conduct(true)?;
+            }
             return Ok(());
         }
         if self.server_packs.prompt.is_some() {
-            if pressed && key == KeyCode::Escape {
-                self.answer_pack_prompt(false)?;
+            if pressed {
+                match key {
+                    KeyCode::Escape => self.answer_pack_prompt(false)?,
+                    KeyCode::Enter | KeyCode::NumpadEnter => self.answer_pack_prompt(true)?,
+                    _ => {}
+                }
             }
             return Ok(());
         }
@@ -1634,7 +1910,74 @@ impl Game<'_> {
         if self.screen_key_post(key, pressed, false) {
             return Ok(());
         }
-        self.mapped_key_event(key, pressed, false)
+        if action_default {
+            self.mapped_key(key, pressed, false, key, Source::Pad)
+        } else {
+            self.mapped_key_event(key, pressed, false)
+        }
+    }
+
+    /// Drive the game's sneak (`SNEAK`) or sprint (`SPRINT`) toggle mapping from VR without
+    /// inserting a physical Shift/Control key. `toggle_option` is true only for a mapping
+    /// whose latch the game owns (sneak with `toggle_crouch` on): a press flips it and a
+    /// release leaves the user's toggle latched, exactly like `ToggleKeyMapping`. Otherwise
+    /// the VR state already holds the desired state (raw hold or its own toggle latch), so
+    /// the mapping follows `down` coherently. `Source::Pad` marks the logical key as a
+    /// controller hold so `heal_hold_latches` does not clear it when no physical modifier is
+    /// down.
+    pub(super) fn vr_set_toggle_control(&mut self, slot: usize, down: bool, toggle_option: bool) {
+        let key = [KeyCode::ShiftLeft, KeyCode::ControlLeft][slot];
+        if toggle_option {
+            if !down {
+                return;
+            }
+            self.toggles.0[slot].set_down(true, true);
+            self.sync_toggle(slot);
+            if self.keys.raw(&key) {
+                self.keys.press(key, Source::Pad);
+            }
+            return;
+        }
+        if down {
+            self.toggles.0[slot].set_down(true, false);
+            self.sync_toggle(slot);
+            if self.keys.raw(&key) {
+                self.keys.press(key, Source::Pad);
+            }
+        } else {
+            self.toggles.0[slot].set_down(false, false);
+            self.sync_toggle(slot);
+            self.keys.release(&key, Source::Pad);
+        }
+    }
+
+    /// Route VR RT/LT to the vanilla attack/use mouse mappings directly (bypassing mouse
+    /// button rebinding and the pointer-grab click path). Mirrors the controller's
+    /// `Route::Mouse` handling: play-state `extras_mouse` plus `mouse_mapping`, which keeps
+    /// the user's `toggle_attack`/`toggle_use` options and the normal click queues.
+    pub(super) fn vr_action_mouse(
+        &mut self,
+        event_loop: &dyn EventLoopCtl,
+        button: MouseButton,
+        down: bool,
+    ) {
+        let result = self.with_user_input(true, |game| {
+            let playing = game.title.is_none() && game.screen == Screen::Playing;
+            if playing
+                && matches!(button, MouseButton::Left | MouseButton::Right)
+                && (down || !game.mouse_mapping_held_elsewhere(button, Source::Pad))
+            {
+                game.extras_mouse(button, down);
+            }
+            if !down || playing {
+                game.mouse_mapping(button, down, Source::Pad)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            self.error = Some(error);
+            self.exit_on_error(event_loop);
+        }
     }
 
     /// Pause and save the VR world when Android pauses/stops the activity (the windowless
@@ -1665,6 +2008,34 @@ impl Game<'_> {
         }
     }
 
+    /// The XR session became unfocused (`VISIBLE`) or frames are being skipped: freeze the
+    /// world and silence audio without saving (full background saves still come from the
+    /// Android Pause/Stop lifecycle path). `vr_render_frozen` keeps presenting the last frame.
+    pub(super) fn vr_focus_lost(&mut self) {
+        self.audio.suspend_output();
+        if let Some(server) = &self.integrated {
+            server.set_paused(true);
+        }
+    }
+
+    /// The XR session came back to `FOCUSED`: undo `vr_focus_lost` and clear the elapsed time
+    /// so the frozen interval is not fed into the next tick or look update.
+    pub(super) fn vr_focus_gained(&mut self) {
+        self.audio.resume_output();
+        self.saved_for_background = false;
+        self.previous = Instant::now();
+        if let Some(server) = &self.integrated {
+            server.set_paused(self.pause);
+        }
+    }
+
+    /// Draw one frozen XR frame while the session is `VISIBLE` (unfocused): render the world,
+    /// HUD and screens without running `idle`'s world tick, pads, controls or audio update.
+    pub(super) fn vr_render_frozen(&mut self, _event_loop: &dyn EventLoopCtl) -> Result<()> {
+        self.render_and_flip(Duration::ZERO)?;
+        Ok(())
+    }
+
     /// Align the game camera/player look with the XR head orientation. Starling's pitch is
     /// positive looking down; the rig already negates the horizon pitch.
     pub(super) fn set_vr_look(&mut self, yaw: f32, pitch: f32) {
@@ -1681,11 +2052,18 @@ impl Game<'_> {
     }
 
     /// Whether gameplay input may act (in a world and not on a loading/pause/save screen).
+    ///
+    /// A book, sign editor, server pack/link/command prompt, dialog or Code of Conduct drawn
+    /// over `Screen::Playing` is a menu: they keep the screen at `Playing`, so without
+    /// `!screen_over_playing()` VR gameplay controls would act behind them and no confirm/back
+    /// taps reached the prompt. Cursor/spatial UI for inventories, slots and the on-screen
+    /// keyboard remains pending (T3b); this path only bridges keyboard/menu confirm/back.
     pub(super) fn vr_playing(&self) -> bool {
         self.title.is_none()
             && self.screen == Screen::Playing
             && self.pending_entry.is_none()
             && self.integrated_starting.is_none()
             && self.pending_save.is_none()
+            && !self.screen_over_playing()
     }
 }

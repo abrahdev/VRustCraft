@@ -5,6 +5,7 @@
 //! one calls `horizon_client::android`, where the game's Android hooks and its start-up are.
 #![cfg(target_os = "android")]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use winit::platform::android::activity::AndroidApp;
 
 /// NativeActivity's entry point (the manifest's `android.app.func_name`): the game of this
@@ -42,6 +43,12 @@ fn android_main(app: AndroidApp) {
 /// loads native libraries next to an executable the phone does not have; without these the game
 /// stops at its first mod guard ("engine platform socket is not installed").
 fn install_platform() -> Result<(), String> {
+    // Process-wide sockets/seals are set once. A cached VR process that launches a second
+    // activity in the same process must reuse the providers installed by the first start.
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.load(Ordering::Acquire) {
+        return Ok(());
+    }
     horizon_engine_slots::install_seal(mod_points::__private::seal)
         .map_err(|error| format!("engine seal: {error}"))?;
     mod_platform::__private::initialize()
@@ -58,6 +65,7 @@ fn install_platform() -> Result<(), String> {
     })
     .map_err(|error| error.to_string())?;
     mod_render::render::install();
+    INSTALLED.store(true, Ordering::Release);
     Ok(())
 }
 

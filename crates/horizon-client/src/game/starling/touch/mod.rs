@@ -65,6 +65,13 @@ pub(super) struct ControlFace {
     pub(super) shape: Shape,
 }
 
+/// The interface size in physical pixels: the window's when there is one, else the
+/// renderer's target size (windowless VR), else a 1x1 placeholder.
+fn touch_size_from(window: Option<[u32; 2]>, renderer: Option<[u32; 2]>) -> [u32; 2] {
+    let size = window.or(renderer).unwrap_or([1, 1]);
+    [size[0].max(1), size[1].max(1)]
+}
+
 /// Whether the keyboard is wanted after a tap on `context`'s screen: `on` says whether the tap
 /// was on the text box (None where its place is not known), `below_line` that it was below the
 /// chat's line, `was_context` and `was_wanted` the state before it.
@@ -562,10 +569,18 @@ impl Game<'_> {
     }
 
     pub(super) fn touch_size(&self) -> [u32; 2] {
-        self.window.as_ref().map_or([1, 1], |w| {
+        let window = self.window.as_ref().map(|w| {
             let s = w.inner_size();
             [s.width.max(1), s.height.max(1)]
-        })
+        });
+        // Windowless VR has no window: its renderer's target size (from `VrGpuInit`, the
+        // OpenXR eye resolution) is the interface size. Falling back to [1, 1] made
+        // `sync_interface_cursor` rebase the cursor against a 1x1 screen on every event.
+        let renderer = self
+            .renderer
+            .as_ref()
+            .map(|r| [r.config.width.max(1), r.config.height.max(1)]);
+        touch_size_from(window, renderer)
     }
 
     fn touch_layout(&self) -> Layout {
@@ -2250,6 +2265,27 @@ mod keyboard_tap_tests {
             branch.contains("self.keyboard_after_tap("),
             "the slot branch of mobile_touch must call keyboard_after_tap before it returns"
         );
+    }
+}
+
+#[cfg(test)]
+mod touch_size_tests {
+    use super::touch_size_from;
+
+    #[test]
+    fn windowless_vr_uses_the_renderer_eye_size() {
+        assert_eq!(
+            touch_size_from(None, Some([1832, 1920])),
+            [1832, 1920],
+            "no window: renderer/VrGpuInit target size"
+        );
+        // The window wins when both exist.
+        assert_eq!(
+            touch_size_from(Some([1280, 720]), Some([1832, 1920])),
+            [1280, 720]
+        );
+        assert_eq!(touch_size_from(None, None), [1, 1]);
+        assert_eq!(touch_size_from(Some([0, 9]), None), [1, 9]);
     }
 }
 

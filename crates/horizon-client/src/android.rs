@@ -11,33 +11,78 @@
 //! says so before this starts), else the app's own files. The prepared resources, the caches,
 //! the import inbox and the test arguments always stay in the app's own files
 //! (`HORIZON_PRIVATE`).
+//!
+//! On the NativeActivity APK without dex (`android:hasCode="false"`) there is no
+//! `StarlingActivity` class: the platform hooks in this file use framework JNI directly
+//! (`vr::jni_hooks`: clipboard, browser Intent, Android Keystore AES-GCM, screen-on flag,
+//! `ApplicationInfo.nativeLibraryDir`, DNS servers, package version, refresh modes) or safe
+//! defaults where the feature needs Java UI/Activity plumbing (SAF file picker/folder, shared
+//! storage settings, Horizon Android import, Java `TextMirror` IME, restart/update provider,
+//! diagnostics activity, Java services for gyroscope/haptics/mouse capture). Those defaults log
+//! at most once and never leave a pending Java exception or flood logcat per frame; the VR
+//! setup part 2 replaces import from the private folder and the IME with VR equivalents.
 use crate::logging;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use winit::platform::android::activity::{AndroidApp, MainEvent, PollEvent};
+use std::sync::{Mutex, OnceLock};
+use winit::platform::android::activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 
-static APP: OnceLock<AndroidApp> = OnceLock::new();
-static ARGS: OnceLock<Vec<String>> = OnceLock::new();
-/// Shared storage's Starling folder, when the player allowed the app to use it.
-static SHARED_FOLDER: OnceLock<PathBuf> = OnceLock::new();
+/// The current activity's `AndroidApp` handle. Unlike a `OnceLock`, this is replaced on a new
+/// activity start in a cached process after a VR Destroy + relaunch.
+static APP: Mutex<Option<AndroidApp>> = Mutex::new(None);
+/// The current start's command line (from `horizon-args.txt`), replaced per start.
+static ARGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Shared storage's Starling folder, when the player allowed the app to use it. The launcher
+/// callback refreshes it for each activity.
+static SHARED_FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn current_app() -> Option<AndroidApp> {
+    APP.lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+}
+
+fn shared_folder() -> Option<PathBuf> {
+    SHARED_FOLDER
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+}
+
+/// Log a warning at most once per process: unavailable hooks and framework failures must not
+/// flood logcat on every frame.
+pub(crate) fn warn_once(slot: &OnceLock<()>, message: &str) {
+    if slot.set(()).is_ok() {
+        log::warn!("{message}");
+    }
+}
 
 /// `StarlingActivity.onStorage`, called on the UI thread before the game's thread starts.
 pub fn set_shared_folder(folder: PathBuf) {
-    let _ = SHARED_FOLDER.set(folder);
+    *SHARED_FOLDER
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(folder);
 }
 
 /// The native mods this start opened from their own libraries (Compile v2's folder, android_lib.rs),
 /// by id: the Mods page's top says them.
-static NATIVE_LIBS_OPENED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static NATIVE_LIBS_OPENED: Mutex<Option<&'static [&'static str]>> = Mutex::new(None);
 
 /// android_lib.rs's start, once the libraries and their packages are in.
 pub fn set_native_libs_opened(ids: Vec<&'static str>) {
-    let _ = NATIVE_LIBS_OPENED.set(ids);
+    // `native_libs_opened` hands out a `'static` slice; the list is tiny (mod ids only) and is
+    // replaced when a VR activity restarts in a cached process.
+    let ids: &'static [&'static str] = Box::leak(ids.into_boxed_slice());
+    *NATIVE_LIBS_OPENED
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(ids);
 }
 
 /// The native mods this start opened from their own libraries, none before or without them.
 pub fn native_libs_opened() -> &'static [&'static str] {
-    NATIVE_LIBS_OPENED.get().map_or(&[], Vec::as_slice)
+    NATIVE_LIBS_OPENED
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .unwrap_or(&[])
 }
 
 /// NativeActivity's entry point (the manifest's `android.app.func_name`, through the cdylib's
@@ -92,105 +137,74 @@ pub unsafe fn on_create(
 }
 
 /// Run `f` with the activity, on the calling thread (attached to the VM for the call). None
-/// before the game starts, or when the call threw (the exception is logged and cleared).
+/// before the game starts, or when the call threw (the exception is cleared without printing a
+/// stack trace to logcat). A local frame releases every local reference the closure created,
+/// which matters on threads already attached to the JVM (worker threads, the game thread).
 pub(crate) fn with_activity<R>(
     f: impl FnOnce(&mut jni::JNIEnv, &jni::objects::JObject) -> jni::errors::Result<R>,
 ) -> Option<R> {
-    let app = APP.get()?;
+    let app = current_app()?;
+    let vm_ptr = app.vm_as_ptr();
+    let activity_ptr = app.activity_as_ptr();
+    if vm_ptr.is_null() || activity_ptr.is_null() {
+        return None;
+    }
     // SAFETY: the VM and the activity are NativeActivity's, alive as long as the process; the
     // activity is a global reference, which this neither deletes nor keeps.
-    let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) }.ok()?;
+    let vm = unsafe { jni::JavaVM::from_raw(vm_ptr.cast()) }.ok()?;
     let mut env = vm.attach_current_thread().ok()?;
-    let activity = unsafe { jni::objects::JObject::from_raw(app.activity_as_ptr().cast()) };
-    let result = f(&mut env, &activity);
-    if env.exception_check().unwrap_or(false) {
-        let _ = env.exception_describe();
+    // SAFETY: `activity_ptr` is the non-null global JNI reference checked above; from_raw
+    // borrows it for the call and never deletes it.
+    let activity = unsafe { jni::objects::JObject::from_raw(activity_ptr.cast()) };
+    let result = env.with_local_frame(64, |env| f(env, &activity));
+    if matches!(env.exception_check(), Ok(true)) {
         let _ = env.exception_clear();
     }
     result.ok()
 }
 
-pub(crate) fn apply_display_settings(settings: &horizon_client::settings::Settings) {
-    use horizon_client::android_display::DisplayOption as D;
-    let (width, height, _) = D::ASPECTS[D::Aspect.value(settings) as usize];
-    let display = [
-        D::Cutout.value(settings),
-        D::Orientation.value(settings),
-        D::Rotation.value(settings),
-        width,
-        height,
-    ];
-    static LAST: std::sync::Mutex<Option<[i32; 5]>> = std::sync::Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if *last == Some(display) {
-        return;
-    }
-    let ok = with_activity(|env, activity| {
-        let args = display.map(jni::objects::JValue::Int);
-        env.call_method(activity, "setDisplayPreferences", "(IIIII)V", &args)
-            .map(drop)
-    });
-    if ok.is_some() {
-        *last = Some(display);
-    }
+/// Display cutout/orientation/rotation preferences were a StarlingActivity (Java
+/// DisplayPreferences) feature; the no-dex NativeActivity has no such helper and VR display
+/// settings are owned by the OpenXR activity/headset, so this is a safe no-op.
+pub(crate) fn apply_display_settings(_settings: &horizon_client::settings::Settings) {}
+
+/// The platform hooks (horizon_client::platform). The no-dex APK has no StarlingActivity class;
+/// these use framework JNI (`vr::jni_hooks`) or documented safe defaults.
+///
+/// Opening a folder in the system file manager needs a DocumentsUI URI/provider or a Java
+/// Activity helper (GameFolderProvider in the Java APK); unavailable without dex.
+fn open_folder(_dir: &Path) -> bool {
+    false
 }
 
-/// The platform hooks (horizon_client::platform): StarlingActivity's public methods.
-fn open_folder(dir: &Path) -> bool {
-    with_activity(|env, activity| {
-        let path = env.new_string(dir.to_string_lossy())?;
-        env.call_method(
-            activity,
-            "openFolder",
-            "(Ljava/lang/String;)Z",
-            &[jni::objects::JValue::Object(&path)],
-        )?
-        .z()
-    })
-    .unwrap_or(false)
-}
-
+/// The system SAF document picker cannot deliver its result without Java Activity plumbing
+/// (`onActivityResult` -> native); unavailable in the no-dex APK. Part 2 imports from the app's
+/// private folder instead.
 fn pick_file() -> bool {
-    with_activity(|env, activity| env.call_method(activity, "pickFile", "()Z", &[])?.z())
-        .unwrap_or(false)
+    false
 }
 
 fn clipboard_get() -> Option<String> {
-    with_activity(|env, activity| {
-        let text = env
-            .call_method(activity, "clipboardText", "()Ljava/lang/String;", &[])?
-            .l()?;
-        if text.is_null() {
-            return Ok(None);
-        }
-        Ok(Some(String::from(env.get_string(&text.into())?)))
-    })
-    .flatten()
+    with_activity(|env, activity| Ok(crate::vr::jni_hooks::clipboard_get(env, activity))).flatten()
 }
 
-/// The folder Android extracted the APK's libraries to (ApplicationInfo.nativeLibraryDir), where
-/// the Java launchers are.
+/// The folder Android extracted the APK's libraries to (`ApplicationInfo.nativeLibraryDir`),
+/// read through framework JNI; falls back to the directory of the loaded library in
+/// `/proc/self/maps` when the field is empty.
 fn library_dir() -> Option<PathBuf> {
-    with_activity(|env, activity| {
-        let info = env
-            .call_method(
-                activity,
-                "getApplicationInfo",
-                "()Landroid/content/pm/ApplicationInfo;",
-                &[],
-            )?
-            .l()?;
-        let dir = env
-            .get_field(&info, "nativeLibraryDir", "Ljava/lang/String;")?
-            .l()?;
-        Ok(PathBuf::from(String::from(env.get_string(&dir.into())?)))
-    })
+    with_activity(|env, activity| Ok(crate::vr::jni_hooks::library_dir(env, activity))).flatten()
 }
 
-/// A file of the APK's assets/, whole.
+/// A file of the APK's `assets/`, whole. `AndroidApp::asset_manager()` is the framework
+/// `Application.getAssets()` `AssetManager` wrapped through `AAssetManager_fromJava` by
+/// android-activity; it needs no Java class or dex and is valid for the process lifetime, so the
+/// current JNI path works in the NativeActivity APK (including `prepare-kit.zip`).
 fn asset(name: &str) -> Option<Vec<u8>> {
+    if !crate::vr::jni_hooks::asset_name_ok(name) {
+        return None;
+    }
     let name = std::ffi::CString::new(name).ok()?;
-    let mut asset = APP.get()?.asset_manager().open(&name)?;
+    let mut asset = current_app()?.asset_manager().open(&name)?;
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut asset, &mut bytes).ok()?;
     Some(bytes)
@@ -220,11 +234,6 @@ fn cstring_dir(path: &Path) -> Option<std::ffi::CString> {
     std::ffi::CString::new(bytes).ok()
 }
 
-/// What the custom GPU driver loader says: no logger runs yet when it loads (logging
-/// starts in `entry::start`), so `main` replays these once it does, into the file and logcat.
-static GPU_DRIVER_NOTES: std::sync::OnceLock<Vec<(log::Level, String)>> =
-    std::sync::OnceLock::new();
-
 /// Load the chosen custom GPU driver, if any: adrenotools hooks libvulkan so the renderer
 /// opens the driver's Vulkan instead of the system's. Falls back to the system driver when
 /// nothing is chosen, the phone cannot run it, or it was set aside or failed to load.
@@ -237,6 +246,17 @@ fn load_custom_driver() -> Vec<(log::Level, String)> {
     let Some(driver) = crate::gpu_drivers::list().into_iter().find(|d| d.id == id) else {
         return notes;
     };
+    if crate::vr::is_active() {
+        // The VR bridge creates its Vulkan instance through OpenXR (`create_wgpu_instance`),
+        // which opens the system Vulkan loader rather than wgpu's Android hook. Never load
+        // adrenotools or record it as active here: say plainly that the selected driver is not
+        // applied and let the system GPU driver play.
+        warn(format!(
+            "Horizon: custom GPU driver {} is selected, but the OpenXR VR renderer uses the system Vulkan loader in this build; the system GPU driver plays (select the system driver to silence this)",
+            driver.label(),
+        ));
+        return notes;
+    }
     let Some(api) = device_api() else {
         warn("Horizon: cannot ask Android's API level; the system GPU driver plays".into());
         return notes;
@@ -341,187 +361,164 @@ fn load_custom_driver() -> Vec<(log::Level, String)> {
     notes
 }
 
-/// `data` sealed by StarlingActivity.sealSecret (the Android Keystore's key).
+/// `data` sealed with the Android Keystore AES-256-GCM key (`starling-account` alias, same key
+/// the Java helper used) in the versioned envelope from [`crate::vr::jni_hooks`]. Returns
+/// `None` and logs a clear reason once when the Keystore or activity is unavailable; never a
+/// fake success.
 fn seal_secret(data: &[u8]) -> Option<Vec<u8>> {
-    secret_call("sealSecret", data)
-}
-
-/// What [`seal_secret`] sealed, by StarlingActivity.openSecret.
-fn open_secret(sealed: &[u8]) -> Option<Vec<u8>> {
-    secret_call("openSecret", sealed)
-}
-
-fn secret_call(method: &str, data: &[u8]) -> Option<Vec<u8>> {
-    with_activity(|env, activity| {
-        let input = env.byte_array_from_slice(data)?;
-        let out = env
-            .call_method(
-                activity,
-                method,
-                "([B)[B",
-                &[jni::objects::JValue::Object(&input)],
-            )?
-            .l()?;
-        if out.is_null() {
-            return Ok(None);
+    static WARNED: OnceLock<()> = OnceLock::new();
+    match with_activity(|env, _activity| Ok(crate::vr::jni_hooks::seal_secret(env, data))) {
+        Some(Ok(sealed)) => Some(sealed),
+        Some(Err(error)) => {
+            warn_once(&WARNED, &format!("Android Keystore: {error}"));
+            None
         }
-        Ok(Some(
-            env.convert_byte_array(jni::objects::JByteArray::from(out))?,
-        ))
-    })
-    .flatten()
+        None => {
+            warn_once(
+                &WARNED,
+                "Android Keystore: cannot seal a secret without the activity/JVM",
+            );
+            None
+        }
+    }
+}
+
+/// What [`seal_secret`] sealed, including the legacy Java envelope on the same device key.
+fn open_secret(sealed: &[u8]) -> Option<Vec<u8>> {
+    static WARNED: OnceLock<()> = OnceLock::new();
+    match with_activity(|env, _activity| Ok(crate::vr::jni_hooks::open_secret(env, sealed))) {
+        Some(Ok(open)) => Some(open),
+        Some(Err(error)) => {
+            warn_once(&WARNED, &format!("Android Keystore: {error}"));
+            None
+        }
+        None => {
+            warn_once(
+                &WARNED,
+                "Android Keystore: cannot open a sealed secret without the activity/JVM",
+            );
+            None
+        }
+    }
 }
 
 fn clipboard_set(text: &str) -> bool {
-    with_activity(|env, activity| {
-        let text = env.new_string(text)?;
-        env.call_method(
-            activity,
-            "setClipboardText",
-            "(Ljava/lang/String;)Z",
-            &[jni::objects::JValue::Object(&text)],
-        )?
-        .z()
-    })
-    .unwrap_or(false)
+    with_activity(|env, activity| Ok(crate::vr::jni_hooks::clipboard_set(env, activity, text)))
+        .unwrap_or(false)
 }
 
-/// The active network's DNS servers (StarlingActivity.dnsServers), for SRV lookups.
+/// The active network's DNS servers, read with framework `ConnectivityManager` JNI, for SRV
+/// lookups. Empty without the network-state permission or active network.
 fn dns_servers() -> Vec<std::net::SocketAddr> {
-    with_activity(|env, activity| {
-        let list = env
-            .call_method(activity, "dnsServers", "()[Ljava/lang/String;", &[])?
-            .l()?;
-        let list = jni::objects::JObjectArray::from(list);
-        let mut servers = Vec::new();
-        for i in 0..env.get_array_length(&list)? {
-            let ip = env.get_object_array_element(&list, i)?;
-            let ip = String::from(env.get_string(&ip.into())?);
-            // An IPv6 server may carry its interface (`fe80::1%wlan0`).
-            if let Ok(ip) = ip.split('%').next().unwrap_or_default().parse() {
-                servers.push(std::net::SocketAddr::new(ip, 53));
-            }
-        }
-        Ok(servers)
-    })
-    .unwrap_or_default()
+    with_activity(|env, activity| Ok(crate::vr::jni_hooks::dns_servers(env, activity)))
+        .unwrap_or_default()
 }
 
-/// The foreground service for `reason`, by StarlingActivity.keepWorking (WorkService.java).
+/// Keep sign-in/download work in the foreground. The Java APK held a foreground `WorkService`;
+/// without dex there is no service, so this only sets the framework window flag
+/// `FLAG_KEEP_SCREEN_ON` while work is active and leaves it set for the Activity (releasing the
+/// reason does not clear what the Java APK's `onCreate` also kept). Android may still stop a
+/// backgrounded process; nothing here pretends a service is running.
 fn keep_working(reason: &str, line: &str, on: bool) {
-    with_activity(|env, activity| {
-        let reason = env.new_string(reason)?;
-        let line = env.new_string(line)?;
-        env.call_method(
-            activity,
-            "keepWorking",
-            "(Ljava/lang/String;Ljava/lang/String;Z)V",
-            &[
-                jni::objects::JValue::Object(&reason),
-                jni::objects::JValue::Object(&line),
-                jni::objects::JValue::Bool(u8::from(on)),
-            ],
-        )
-        .map(drop)
-    });
+    let _ = (reason, line);
+    if !on {
+        return;
+    }
+    static WARNED: OnceLock<()> = OnceLock::new();
+    match with_activity(|env, activity| Ok(crate::vr::jni_hooks::keep_screen_on(env, activity))) {
+        Some(Ok(())) => {}
+        Some(Err(error)) => warn_once(&WARNED, &format!("Horizon: {error}")),
+        None => warn_once(
+            &WARNED,
+            "Horizon: cannot keep the screen on without the activity/JVM",
+        ),
+    }
 }
 
-/// The system's browser on an https:// page, by StarlingActivity.openLink.
+/// The system's browser on an https:// page via framework `Intent.ACTION_VIEW` +
+/// `Uri.parse`, with `FLAG_ACTIVITY_NEW_TASK`. Returns false on invalid links or browser errors
+/// (the exception is cleared; a warning is logged once per process, not per frame).
 fn open_link(url: &str) -> bool {
-    with_activity(|env, activity| {
-        let url = env.new_string(url)?;
-        env.call_method(
-            activity,
-            "openLink",
-            "(Ljava/lang/String;)Z",
-            &[jni::objects::JValue::Object(&url)],
-        )?
-        .z()
-    })
-    .unwrap_or(false)
+    if let Err(error) = crate::vr::jni_hooks::validate_https_url(url) {
+        log::debug!("Horizon: not opening link: {error}");
+        return false;
+    }
+    static WARNED: OnceLock<()> = OnceLock::new();
+    match with_activity(|env, activity| Ok(crate::vr::jni_hooks::open_link(env, activity, url))) {
+        Some(Ok(())) => true,
+        Some(Err(error)) => {
+            warn_once(&WARNED, &format!("Horizon: could not open link: {error}"));
+            false
+        }
+        None => {
+            warn_once(
+                &WARNED,
+                "Horizon: could not open link: activity unavailable",
+            );
+            false
+        }
+    }
 }
 
-/// Whether the player has allowed the Starling folder in shared storage (now: they may have just
-/// come back from the setting).
+/// Shared storage's Starling folder needs the Java APK's all-files permission flow and
+/// `StarlingActivity.onStorage`; the no-dex VR APK keeps everything in its private folder, so
+/// this is always false (the legacy setup offer is bypassed/replaced in part 2).
 pub fn file_access_allowed() -> bool {
-    with_activity(|env, activity| {
-        env.call_method(activity, "fileAccessAllowed", "()Z", &[])?
-            .z()
-    })
-    .unwrap_or(false)
+    false
 }
 
-/// Whether Horizon Android is on the phone: the setup offers to bring its worlds and packs over.
+/// The legacy Horizon Android import uses a SAF tree picker and Java `HorizonImport`; the
+/// no-dex NativeActivity has no `onActivityResult` plumbing, so onboarding skips it. Part 2
+/// brings imports in from the app's private folder.
 pub fn horizon_android_installed() -> bool {
-    with_activity(|env, activity| {
-        env.call_method(activity, "horizonAndroidInstalled", "()Z", &[])?
-            .z()
-    })
-    .unwrap_or(false)
+    false
 }
 
-/// The system's folder picker on Horizon Android's folder: the worlds and packs picked arrive in
-/// the import inbox (StarlingActivity, HorizonImport.java). False when it could not open.
+/// See [`horizon_android_installed`]: SAF folder picker unavailable without dex.
 pub fn import_horizon_android() -> bool {
-    with_activity(|env, activity| {
-        env.call_method(activity, "importFromHorizonAndroid", "()Z", &[])?
-            .z()
-    })
-    .unwrap_or(false)
+    false
 }
 
-/// Android's setting that allows it, in a task of its own: home and the icon come back to the
-/// game.
+/// Opens Android's all-files access setting; not used by the no-dex APK (no shared folder),
+/// so this stays a safe no-op without touching JNI or logging every frame.
 pub fn open_file_access_settings() {
-    with_activity(|env, activity| {
-        env.call_method(activity, "openFileAccessSettings", "()V", &[])
-            .map(drop)
-    });
+    static WARNED: OnceLock<()> = OnceLock::new();
+    warn_once(
+        &WARNED,
+        "Horizon: shared-storage access is unavailable in this NativeActivity build; files stay in the app's private folder",
+    );
 }
 
-/// The game drew its first frame: the activity lets its window show, and the system's
-/// starting window (the app icon) goes.
+/// The game drew its first frame: the Java activity used this to reveal its startup window
+/// (`StartupRecovery`/`NativeMods`); without dex there is no startup window or Java state to
+/// update, so only the Rust-side play acknowledgement and GPU driver liveness note remain.
 pub fn first_frame_shown() {
-    static SHOWN_GAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     use std::sync::atomic::Ordering;
     if IN_GAME.load(Ordering::Relaxed) && !SHOWN_GAME.swap(true, Ordering::Relaxed) {
         // Use the same directory as `main` did when selecting the startup route,
         // even when a test overrides HORIZON_PRIVATE for its resources and logs.
-        let private = APP
-            .get()
-            .and_then(AndroidApp::internal_data_path)
+        let private = current_app()
+            .and_then(|app| app.internal_data_path())
             .unwrap_or_else(|| PathBuf::from("/data/local/tmp/horizon"));
         crate::ha_launcher::acknowledge_play(&private);
     }
     crate::gpu_drivers::note_first_frame();
-    with_activity(|env, activity| {
-        env.call_method(activity, "firstFrame", "()V", &[])
-            .map(drop)
-    });
 }
 
-/// The dialog that chooses another build server for native mods, with its warning; it writes the
-/// choice itself (StarlingActivity.askBuildServer, game/native_builds.rs reads it).
-pub fn ask_build_server(current: &str) {
-    with_activity(|env, activity| {
-        let current = env.new_string(current)?;
-        env.call_method(
-            activity,
-            "askBuildServer",
-            "(Ljava/lang/String;)V",
-            &[jni::objects::JValue::Object(&current)],
-        )
-        .map(drop)
-    });
+/// Choosing a native-mod build server was a Java dialog (`StarlingActivity.askBuildServer`).
+/// Without dex there is no dialog; the build server stays unchanged and the limitation is
+/// logged once instead of throwing on the UI thread.
+pub fn ask_build_server(_current: &str) {
+    static WARNED: OnceLock<()> = OnceLock::new();
+    warn_once(
+        &WARNED,
+        "Horizon: the native-mod build server dialog needs the Java activity; unchanged",
+    );
 }
 
-/// Put the on-screen keyboard away, however it was shown.
-pub fn hide_keyboard() {
-    with_activity(|env, activity| {
-        env.call_method(activity, "hideKeyboard", "()V", &[])
-            .map(drop)
-    });
-}
+/// Puts the system on-screen keyboard away. The no-dex APK has no `TextMirror`/IME bridge (VR
+/// keyboard comes in part 2), so there is no keyboard to hide; safe no-op.
+pub fn hide_keyboard() {}
 
 /// Start the game again in a new process (the game folder is chosen at start). A restart the game
 /// asks for comes back to the game, not to the launcher (ha_launcher).
@@ -533,86 +530,48 @@ pub fn restart_app() {
 }
 
 /// `restart_app`, with what the restart screen says meanwhile: why the game starts again.
+/// The Java launcher (`StarlingActivity.restart` / `LauncherActivity`) is absent in the no-dex
+/// APK, so [`call_restart`] refuses cleanly and no stale play marker is written.
 pub fn restart_app_saying(message: &str) {
-    if IN_GAME.load(std::sync::atomic::Ordering::Relaxed) {
+    if call_restart(message) && IN_GAME.load(std::sync::atomic::Ordering::Relaxed) {
         crate::ha_launcher::restart_into_game();
     }
-    let _ = call_restart(message);
 }
 
-/// `StarlingActivity.restart(String)`: the restart screen shows `message`.
-pub(crate) fn call_restart(message: &str) -> bool {
-    keep_restart_look();
-    with_activity(|env, activity| {
-        let text = env.new_string(message)?;
-        env.call_method(
-            activity,
-            "restart",
-            "(Ljava/lang/String;)V",
-            &[jni::objects::JValue::Object(&text)],
-        )
-        .map(drop)
-    })
-    .is_some()
-}
-
-/// The launcher's colours for the restart screen, which draws its intro as it ends
-/// (LauncherActivity's `RestartView`): the active theme's background, plate, plate border,
-/// accent, text, muted text and bar track, ARGB, in `restart-look` in the private files.
-fn keep_restart_look() {
-    let theme = horizon_client::android_control_theme::active_theme();
-    // The theme keeps ABGR (`color::hex`); Java's colours are ARGB.
-    let argb = |c: u32| (c & 0xff00_ff00) | (c & 0xff) << 16 | (c >> 16 & 0xff);
-    let look = [
-        theme.bg_solid,
-        theme.surface,
-        theme.border_strong,
-        theme.accent,
-        theme.text_primary,
-        theme.text_muted,
-        theme.surface_bright,
-    ]
-    .map(|c| format!("{:08x}", argb(c)))
-    .join(" ");
-    if let Err(e) = std::fs::write(logging::private_home().join("restart-look"), look) {
-        log::warn!("Starling: the restart screen's colours were not kept: {e}");
-    }
+/// Restarting into `StarlingActivity.restart(message)` needs the Java launcher activity and its
+/// restart screen; the NativeActivity no-dex APK has neither, so this returns false with a
+/// single clear warning instead of calling a missing method. Part 2 can replace this with a
+/// native relaunch flow.
+pub(crate) fn call_restart(_message: &str) -> bool {
+    static WARNED: OnceLock<()> = OnceLock::new();
+    warn_once(
+        &WARNED,
+        "Starling: restarting the app needs the Java launcher, which this NativeActivity APK does not include",
+    );
+    false
 }
 
 /// Whether this process runs the game, not Horizon Android's launcher (ha_launcher).
 static IN_GAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set once per game start by `first_frame_shown` (reset by `process_preamble`).
+static SHOWN_GAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// This APK's version (versionName), and whether it is a release, which only can install the
-/// next release over itself (game/update_offer.rs).
+/// This APK's version (`PackageInfo.versionName`) and whether it is a release (not debuggable),
+/// read from framework `PackageManager`/`ApplicationInfo` via JNI.
 pub fn app_version() -> Option<(String, bool)> {
-    with_activity(|env, activity| {
-        let name = env
-            .call_method(activity, "versionName", "()Ljava/lang/String;", &[])?
-            .l()?;
-        let release = env.call_method(activity, "releaseBuild", "()Z", &[])?.z()?;
-        let name = if name.is_null() {
-            String::new()
-        } else {
-            String::from(env.get_string(&name.into())?)
-        };
-        Ok((name, release))
-    })
-    .filter(|(name, _)| !name.is_empty())
+    with_activity(|env, activity| Ok(crate::vr::jni_hooks::app_version(env, activity))).flatten()
 }
 
-/// Android's installer on `name`, an APK the game downloaded to files/updates/.
-pub fn install_update(name: &str) -> bool {
-    with_activity(|env, activity| {
-        let name = env.new_string(name)?;
-        env.call_method(
-            activity,
-            "installUpdate",
-            "(Ljava/lang/String;)Z",
-            &[jni::objects::JValue::Object(&name)],
-        )?
-        .z()
-    })
-    .unwrap_or(false)
+/// Android's installer for an update APK needs the Java `UpdateProvider` content URI and
+/// `REQUEST_INSTALL_PACKAGES`; the no-dex VR APK has neither, so updates report unavailable
+/// instead of throwing.
+pub fn install_update(_name: &str) -> bool {
+    static WARNED: OnceLock<()> = OnceLock::new();
+    warn_once(
+        &WARNED,
+        "Horizon: installing an update needs the Java update provider, unavailable in this NativeActivity build",
+    );
+    false
 }
 
 /// What the player made, moved with the game folder when it goes to shared storage: options.txt
@@ -688,12 +647,12 @@ fn hide_from_gallery(home: &Path) {
 /// files moved there the first time), else the app's own files. Notes for the log, which
 /// starts after. GameFolder.choose (Java) makes the same choice for the Files app.
 fn game_folder(private: &Path, notes: &mut Vec<String>) -> PathBuf {
-    let Some(shared) = SHARED_FOLDER.get() else {
+    let Some(shared) = shared_folder() else {
         return private.to_path_buf();
     };
     let earlier = shared.with_file_name("Horizon");
     if !shared.exists() && earlier.join("options.txt").exists() {
-        match std::fs::rename(&earlier, shared) {
+        match std::fs::rename(&earlier, &shared) {
             Ok(()) => notes.push(format!(
                 "Horizon: renamed {} to {}",
                 earlier.display(),
@@ -707,13 +666,13 @@ fn game_folder(private: &Path, notes: &mut Vec<String>) -> PathBuf {
         }
     }
     let probe = shared.join(".horizon-probe");
-    if let Err(e) = std::fs::create_dir_all(shared).and_then(|()| std::fs::write(&probe, b"")) {
+    if let Err(e) = std::fs::create_dir_all(&shared).and_then(|()| std::fs::write(&probe, b"")) {
         notes.push(format!("Horizon: cannot use {}: {e}", shared.display()));
         return private.to_path_buf();
     }
     let _ = std::fs::remove_file(&probe);
     if !shared.join("options.txt").exists() && private.join("options.txt").exists() {
-        match move_player_files(private, shared) {
+        match move_player_files(private, &shared) {
             Ok(n) => notes.push(format!(
                 "Horizon: moved {n} files and folders to {} (the old copies are in {})",
                 shared.display(),
@@ -729,8 +688,8 @@ fn game_folder(private: &Path, notes: &mut Vec<String>) -> PathBuf {
             }
         }
     }
-    hide_from_gallery(shared);
-    shared.clone()
+    hide_from_gallery(&shared);
+    shared
 }
 
 /// Copy the player's files to shared storage, then set the private copies aside.
@@ -804,44 +763,22 @@ pub fn safe_insets() -> [u32; 4] {
     std::array::from_fn(|i| ((packed >> (16 * i)) & 0xFFFF) as u32)
 }
 
-/// Start or stop listening to the gyroscope (StarlingActivity.gyroscope); false when the phone
-/// has none.
-pub fn gyroscope(on: bool) -> bool {
-    with_activity(|env, activity| {
-        env.call_method(
-            activity,
-            "gyroscope",
-            "(Z)Z",
-            &[jni::objects::JValue::Bool(u8::from(on))],
-        )?
-        .z()
-    })
-    .unwrap_or(false)
+/// Start or stop listening to the gyroscope. The Java `SensorEventListener` bridge is absent in
+/// the no-dex APK (and asked at most once per setting change), so report unavailable; the touch
+/// controls keep working without gyro aim.
+pub fn gyroscope(_on: bool) -> bool {
+    false
 }
 
-/// What the gyroscope turned since the last call (radians about the device's x and y) and the
-/// display's rotation (StarlingActivity.takeGyro). Asked every frame, so its array goes with a
-/// local frame of its own.
+/// What the gyroscope turned since the last call; none without the Java sensor bridge. Called
+/// every frame, so this must stay a plain no-op (no JNI, no exception, no log).
 pub fn take_gyro() -> Option<[f32; 3]> {
-    with_activity(|env, activity| {
-        env.with_local_frame(4, |env| {
-            let turned = env.call_method(activity, "takeGyro", "()[F", &[])?.l()?;
-            let turned = jni::objects::JFloatArray::from(turned);
-            let mut out = [0.0f32; 3];
-            env.get_float_array_region(&turned, 0, &mut out)?;
-            Ok(out)
-        })
-    })
+    None
 }
 
-/// A short buzz of the phone (StarlingActivity.vibrate): the touch controls' feedback.
-pub fn vibrate(millis: u32) {
-    let millis = jni::objects::JValue::Int(millis.min(1000) as i32);
-    with_activity(|env, activity| {
-        env.call_method(activity, "vibrate", "(I)V", &[millis])
-            .map(drop)
-    });
-}
+/// A short buzz of the phone: needs the Java vibrator bridge (and the VIBRATE permission the
+/// no-dex VR manifest does not request); safe no-op.
+pub fn vibrate(_millis: u32) {}
 
 /// What the keyboard's editor (TextMirror.java) did, for the game thread to apply in order
 /// (game/touch/text_mirror.rs).
@@ -899,52 +836,24 @@ pub fn mirror_key(code: i32) {
     mirror_event(MirrorEvent::Key(code));
 }
 
-/// The text field in the keyboard's editor: shown, focused and the keyboard up
-/// (StarlingActivity.showTextMirror), or told the field's own change (updateTextMirror).
-/// Positions are in characters, -1 to keep the editor's; `max` 0 is no limit.
+/// The text field in the keyboard's editor (`StarlingActivity.showTextMirror`/
+/// `updateTextMirror` with Java `TextMirror`). The no-dex APK has no IME/editor view, so this is
+/// a safe no-op; VR text input (a native VR keyboard) replaces it in setup part 2. Hardware
+/// keyboard keys still reach the game through the normal key path.
 pub fn text_mirror(
-    show: bool,
-    text: &str,
-    cursor: i32,
-    anchor: i32,
-    max: i32,
-    flags: i32,
-    generation: i32,
+    _show: bool,
+    _text: &str,
+    _cursor: i32,
+    _anchor: i32,
+    _max: i32,
+    _flags: i32,
+    _generation: i32,
 ) {
-    use jni::objects::JValue;
-    let method = if show {
-        "showTextMirror"
-    } else {
-        "updateTextMirror"
-    };
-    with_activity(|env, activity| {
-        let text = env.new_string(text)?;
-        let called = env.call_method(
-            activity,
-            method,
-            "(Ljava/lang/String;IIIII)V",
-            &[
-                JValue::Object(&text),
-                JValue::Int(cursor),
-                JValue::Int(anchor),
-                JValue::Int(max),
-                JValue::Int(flags),
-                JValue::Int(generation),
-            ],
-        );
-        // A thread attached before the call stays attached, and keeps its local references.
-        env.delete_local_ref(text)?;
-        called.map(drop)
-    });
 }
 
-/// The keyboard and its editor put away (StarlingActivity.hideTextMirror).
-pub fn hide_text_mirror() {
-    with_activity(|env, activity| {
-        env.call_method(activity, "hideTextMirror", "()V", &[])
-            .map(drop)
-    });
-}
+/// The keyboard and its editor put away (`StarlingActivity.hideTextMirror`): no editor in the
+/// no-dex APK, so safe no-op.
+pub fn hide_text_mirror() {}
 
 /// Controllers, the mouse and the keyboard: what winit's Android backend makes touches of or drops
 /// (a pad's sticks become a finger, its buttons unknown keys; the mouse's hover, wheel and buttons
@@ -1009,6 +918,19 @@ mod input {
     });
     /// A physical keyboard's key went down since the game last asked.
     static KEYBOARD_USED: AtomicBool = AtomicBool::new(false);
+
+    /// Clear queued input between activity starts in a cached process (and the pad state).
+    pub(super) fn reset() {
+        {
+            let mut mouse = MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+            mouse.taken = false;
+            mouse.events.clear();
+            mouse.buttons = 0;
+            mouse.at = None;
+        }
+        *PADS.lock().unwrap_or_else(|e| e.into_inner()) = AndroidPads::new();
+        KEYBOARD_USED.store(false, Ordering::Relaxed);
+    }
 
     /// The hook: the events taken are answered as handled; the others go on to winit.
     pub(super) fn hook(event: &InputEvent<'_>) -> Option<InputStatus> {
@@ -1153,82 +1075,35 @@ pub fn pointer_capture_lost() -> bool {
     POINTER_LOST.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Capture the mouse for the game's mouse look, or let it go (StarlingActivity.capturePointer):
-/// captured, its moves come as relative motion and its pointer hides.
-pub fn capture_pointer(capture: bool) {
-    with_activity(|env, activity| {
-        env.call_method(
-            activity,
-            "capturePointer",
-            "(Z)V",
-            &[jni::objects::JValue::Bool(u8::from(capture))],
-        )
-        .map(drop)
-    });
-}
+/// Capture the mouse for mouse look. The Java `View.requestPointerCapture` needs the UI-thread
+/// Activity helper (`StarlingActivity.capturePointer`); the no-dex APK has no such helper (and
+/// VR uses OpenXR controllers/pointers), so safe no-op.
+pub fn capture_pointer(_capture: bool) {}
 
-/// A controller's maker, its USB vendor id (StarlingActivity.padVendor), for its button pictures.
+/// A controller's USB vendor id (`InputDevice.getDevice(id).getVendorId()`), framework JNI.
 pub fn pad_vendor(device: i32) -> Option<u16> {
-    with_activity(|env, activity| {
-        env.call_method(
-            activity,
-            "padVendor",
-            "(I)I",
-            &[jni::objects::JValue::Int(device)],
-        )?
-        .i()
-    })
-    .and_then(|vendor| u16::try_from(vendor).ok())
-    .filter(|vendor| *vendor != 0)
+    with_activity(|env, _activity| Ok(crate::vr::jni_hooks::pad_vendor(env, device))).flatten()
 }
 
-/// A controller's name (StarlingActivity.padName), for the log; `None` once it is gone.
+/// A controller's name (`InputDevice.getDevice(id).getName()`), framework JNI.
 pub fn pad_name(device: i32) -> Option<String> {
-    with_activity(|env, activity| {
-        let name = env
-            .call_method(
-                activity,
-                "padName",
-                "(I)Ljava/lang/String;",
-                &[jni::objects::JValue::Int(device)],
-            )?
-            .l()?;
-        if name.is_null() {
-            return Ok(None);
-        }
-        Ok(Some(String::from(env.get_string(&name.into())?)))
-    })
-    .flatten()
+    with_activity(|env, _activity| Ok(crate::vr::jni_hooks::pad_name(env, device))).flatten()
 }
 
-/// Vibrate a controller for `millis` ms, its heavy motor at `strong` and its light one at `weak`
-/// (0 to 255): StarlingActivity.vibratePad.
-pub fn vibrate_pad(device: i32, millis: i32, strong: i32, weak: i32) {
-    use jni::objects::JValue;
-    with_activity(|env, activity| {
-        env.call_method(
-            activity,
-            "vibratePad",
-            "(IIII)V",
-            &[
-                JValue::Int(device),
-                JValue::Int(millis),
-                JValue::Int(strong),
-                JValue::Int(weak),
-            ],
-        )
-        .map(drop)
-    });
-}
+/// Vibrate a controller's motors. The Java `InputDevice`/`VibratorManager` bridge is absent in
+/// the no-dex APK; safe no-op.
+pub fn vibrate_pad(_device: i32, _millis: i32, _strong: i32, _weak: i32) {}
 
 /// The activity, for the event loop (`EventLoopBuilderExtAndroid::with_android_app`).
 pub fn android_app() -> AndroidApp {
-    APP.get().expect("android_main sets the app first").clone()
+    current_app().expect("android_main sets the app first")
 }
 
 /// The command line the desktop binary would get, without the program name.
 pub fn args() -> Vec<String> {
-    ARGS.get().cloned().unwrap_or_default()
+    ARGS.lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
 }
 
 /// The game's command line and environment: `--resources` in the game folder, then
@@ -1437,11 +1312,12 @@ unsafe extern "C" {
     fn _exit(status: std::ffi::c_int) -> !;
 }
 
-/// The display's fastest refresh rate, asked of the activity once (0: unknown, no preference).
+/// The display's fastest refresh rate, read once from framework `Display.getSupportedModes()`
+/// through JNI (0: unknown, no preference).
 fn max_refresh_rate() -> f32 {
     static RATE: OnceLock<f32> = OnceLock::new();
     *RATE.get_or_init(|| {
-        with_activity(|env, activity| env.call_method(activity, "maxRefreshRate", "()F", &[])?.f())
+        with_activity(|env, activity| Ok(crate::vr::jni_hooks::max_refresh_rate(env, activity)))
             .unwrap_or(0.0)
     })
 }
@@ -1517,8 +1393,9 @@ pub fn frame_hint(cpu: std::time::Duration, fps_limit: i32) {
     });
 }
 
-/// Whether `android_main` ran in this process already: a second run ends the process
-/// (see [`main`]).
+/// Whether a flat/winit start (`android::main`: launcher or flat game) ran in this process.
+/// winit's event loop can only be created once per process, so another start ends the process.
+/// VR-first starts use no winit loop and may run again in a cached process after Destroy.
 static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Process-wide start-up state shared by the flat game and the VR-first activity.
@@ -1539,14 +1416,39 @@ pub(crate) fn process_preamble(app: AndroidApp, force_game: bool) -> StartContex
     // winit's event loop is made once a process. Android can start a new activity in a process
     // the game is ending (a restart into a world with other mods did: "EventLoop can't be
     // recreated", reported as a crash): end it at once, and the activity's next start is fresh.
-    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    // A VR-first start (`force_game`) creates no winit loop and may restart in a cached process
+    // after Destroy, so only a previous flat/winit start or a second flat start is refused.
+    let ordering = std::sync::atomic::Ordering::SeqCst;
+    if force_game {
+        if STARTED.load(ordering) {
+            logcat(
+                log::Level::Info,
+                "a VR start in a process that already ran a flat winit loop: ending it",
+            );
+            // SAFETY: ends the process at once, as the end of the first run does.
+            unsafe { _exit(0) }
+        }
+    } else if STARTED.swap(true, ordering) {
         logcat(
             log::Level::Info,
-            "a second start in a process the game ran in: ending it",
+            "a second flat start in a process the game ran in: ending it",
         );
         // SAFETY: ends the process at once, as the end of the first run does.
         unsafe { _exit(0) }
     }
+    // A new activity in a cached process starts from clean per-activity state: the previous
+    // activity's Destroy flag, mouse/key queues, app handle and args must not leak into it.
+    *ACTIVITY_LIFECYCLE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = ActivityLifecycle::new();
+    IN_GAME.store(false, std::sync::atomic::Ordering::Relaxed);
+    SHOWN_GAME.store(false, std::sync::atomic::Ordering::Relaxed);
+    input::reset();
+    POINTER_LOST.store(false, std::sync::atomic::Ordering::Relaxed);
+    MIRROR_EVENTS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clear();
     crate::telemetry::mark_start();
     // The app's own files: resources, caches, the import inbox, test arguments.
     let private: PathBuf = app
@@ -1570,11 +1472,7 @@ pub(crate) fn process_preamble(app: AndroidApp, force_game: bool) -> StartContex
     IN_GAME.store(in_game, std::sync::atomic::Ordering::Relaxed);
     // A profile made since `game_folder` looked (the launcher makes its folder): its own folders
     // stay out of the gallery from this start.
-    if home != folder
-        && SHARED_FOLDER
-            .get()
-            .is_some_and(|shared| home.starts_with(shared))
-    {
+    if home != folder && shared_folder().is_some_and(|shared| home.starts_with(&shared)) {
         hide_from_gallery(&home);
     }
     let (args, env) = command_line(&private);
@@ -1621,8 +1519,8 @@ pub(crate) fn process_preamble(app: AndroidApp, force_game: bool) -> StartContex
         keep_working,
     });
     horizon_protocol::set_name_servers(dns_servers);
-    let _ = ARGS.set(args.clone());
-    let _ = APP.set(app);
+    *ARGS.lock().unwrap_or_else(|poison| poison.into_inner()) = args.clone();
+    *APP.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(app);
     StartContext {
         private,
         folder,
@@ -1647,18 +1545,17 @@ pub(crate) fn game_preamble(ctx: &StartContext, platform: fn() -> Result<(), Str
     }
     crate::diagnostics::collect_exits(&ctx.private);
     // A chosen custom GPU driver replaces the system's libvulkan before anything loads Vulkan
-    // (#470). Its report waits for the log: none runs yet.
-    let _ = GPU_DRIVER_NOTES.set(load_custom_driver());
+    // (#470). Its report waits for the log: none runs yet. Captured by this start's after-log
+    // hook so a relaunched VR activity in the same process reports its own load.
+    let driver_notes = load_custom_driver();
     let args = ctx.args.clone();
     let env = ctx.env.clone();
     let notes = ctx.notes.clone();
     let home = ctx.home.clone();
     let private = ctx.private.clone();
     crate::entry::set_after_log(move || {
-        if let Some(driver_notes) = GPU_DRIVER_NOTES.get() {
-            for (level, message) in driver_notes {
-                log::log!(*level, "{message}");
-            }
+        for (level, message) in &driver_notes {
+            log::log!(*level, "{message}");
         }
         log::info!(
             "Horizon: Android, game folder {}, private files {}, arguments {args:?}, environment {env:?}",
@@ -1717,33 +1614,89 @@ use crate::vr::lifecycle::{ActivityEvents, ActivityLifecycle, ActivityState};
 static ACTIVITY_LIFECYCLE: std::sync::Mutex<ActivityLifecycle> =
     std::sync::Mutex::new(ActivityLifecycle::new());
 
-/// Drain every lifecycle event currently queued on the activity's looper. `ALooper_pollOnce`
-/// returns one event per call, so a single zero-timeout poll could leave `Destroy` behind a
-/// `Pause`/`Stop`; poll until the queue reports Timeout (bounded so an endless wake source
-/// cannot spin here). Events are applied in order to both the current state and the pending
-/// transition summary so `Resume` followed by `Pause` is not inverted.
+/// One lifecycle transition collected while polling the activity's looper, applied after the
+/// poll callback returns so the lifecycle mutex is never held across `poll_events` (whose Java
+/// callbacks can block waiting for the native thread).
+#[derive(Clone, Copy)]
+enum LifecycleMainEvent {
+    Destroy,
+    Pause,
+    Stop,
+    Resume,
+}
+
+/// Drain every lifecycle and input event currently queued on the activity's looper.
+/// `ALooper_pollOnce` returns one event per call, so a single zero-timeout poll could leave
+/// `Destroy` behind a `Pause`/`Stop`; poll until the queue reports Timeout (bounded so an
+/// endless wake source cannot spin here).
+///
+/// `MainEvent::InputAvailable` is consumed here because android-activity detaches the
+/// `AInputQueue` from the looper until `input_events_iter()` is called: ignoring it would stop
+/// future input wake-ups and risk an ANR. Events are drained through the same input hook the
+/// winit backend uses, and anything it does not claim is still finished as handled so Android
+/// never waits on an unfinished event. Lifecycle transitions are applied in order after each
+/// poll, and the mutex is released before polling again.
 fn drain_android_activity() {
-    let Some(app) = APP.get() else {
+    let Some(app) = current_app() else {
         return;
     };
-    let mut state = ACTIVITY_LIFECYCLE
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
     for _ in 0..256 {
         let mut timed_out = false;
+        let mut input_available = false;
+        let mut lifecycle = Vec::new();
         app.poll_events(Some(std::time::Duration::ZERO), |event| match event {
             PollEvent::Timeout => timed_out = true,
             PollEvent::Wake => {}
             PollEvent::Main(main) => match main {
-                MainEvent::Destroy => state.destroy(),
-                MainEvent::Pause => state.pause(),
-                MainEvent::Stop => state.stop(),
-                MainEvent::Resume { .. } => state.resume(),
+                MainEvent::Destroy => lifecycle.push(LifecycleMainEvent::Destroy),
+                MainEvent::Pause => lifecycle.push(LifecycleMainEvent::Pause),
+                MainEvent::Stop => lifecycle.push(LifecycleMainEvent::Stop),
+                MainEvent::Resume { .. } => lifecycle.push(LifecycleMainEvent::Resume),
+                MainEvent::InputAvailable => input_available = true,
+                MainEvent::TerminateWindow { .. } => {
+                    // OpenXR owns its own session/swapchain resources; android-activity clears
+                    // the ANativeWindow after this callback and no lifecycle state changes.
+                }
+                MainEvent::SaveState { saver, .. } => {
+                    // Worlds and options save themselves; no Android instance state is kept.
+                    saver.store(&[]);
+                }
                 _ => {}
             },
             _ => {}
         });
+        if !lifecycle.is_empty() {
+            let mut state = ACTIVITY_LIFECYCLE
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            for event in lifecycle {
+                match event {
+                    LifecycleMainEvent::Destroy => state.destroy(),
+                    LifecycleMainEvent::Pause => state.pause(),
+                    LifecycleMainEvent::Stop => state.stop(),
+                    LifecycleMainEvent::Resume => state.resume(),
+                }
+            }
+        }
+        if input_available {
+            drain_android_input(&app);
+        }
         if timed_out {
+            break;
+        }
+    }
+}
+
+/// Drain all queued `AInputEvent`s, re-attaching the InputQueue to the looper for the next
+/// wake-up. The controller/mouse hook sees each event first (feeding the pad/mouse state the
+/// VR loop polls); touches and keys are acknowledged so they cannot stall the input queue.
+fn drain_android_input(app: &AndroidApp) {
+    let Ok(mut events) = app.input_events_iter() else {
+        return;
+    };
+    loop {
+        let read = events.next(|event| input::hook(event).unwrap_or(InputStatus::Handled));
+        if !read {
             break;
         }
     }
@@ -1795,6 +1748,29 @@ pub(crate) fn activity_is_finishing() -> bool {
     .unwrap_or(false)
 }
 
+/// Drop the finished activity's per-activity state before returning from `android_main` so a
+/// cached process can start a fresh VR activity without the previous handles/queues/state.
+pub(crate) fn clear_activity_state() {
+    *APP.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+    ARGS.lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clear();
+    *NATIVE_LIBS_OPENED
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = None;
+    *ACTIVITY_LIFECYCLE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = ActivityLifecycle::new();
+    IN_GAME.store(false, std::sync::atomic::Ordering::Relaxed);
+    SHOWN_GAME.store(false, std::sync::atomic::Ordering::Relaxed);
+    input::reset();
+    POINTER_LOST.store(false, std::sync::atomic::Ordering::Relaxed);
+    MIRROR_EVENTS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clear();
+}
+
 /// Process-level end of the game run (performance recording, diagnostics). Always runs for
 /// the VR activity, including when the activity is being destroyed and `activity.finish()` JNI
 /// must not be called.
@@ -1805,18 +1781,20 @@ pub fn finish_process() {
 
 /// Ends the activity without sleeping or ending the process: used by the VR activity on a
 /// normal exit/error, whose `android_main` returns instead so `android-activity` and
-/// `onDestroy` can run normally. Calls [`finish_process`] first.
+/// `onDestroy` can run normally. Calls [`finish_process`] first, then Activity.finish (or a
+/// launcher restart); if the launcher restart is unavailable in the no-dex APK, finish the
+/// activity anyway so `android_main` does not return with a live activity.
 pub fn finish_activity() {
     finish_process();
     // The Launcher button: the app starts again into the launcher once this process is gone.
     if crate::ha_launcher::launcher_next() {
-        let _ = call_restart(&horizon_client::lang::get_or(
-            "starling.restart.launcher",
-            "Opening the launcher…",
-        ));
-    } else {
-        with_activity(|env, activity| env.call_method(activity, "finish", "()V", &[]).map(drop));
+        let message =
+            horizon_client::lang::get_or("starling.restart.launcher", "Opening the launcher…");
+        if call_restart(&message) {
+            return;
+        }
     }
+    with_activity(|env, activity| env.call_method(activity, "finish", "()V", &[]).map(drop));
 }
 
 /// End the process without calling `finish()` on the activity: used when the flat winit path
@@ -1828,33 +1806,34 @@ pub(crate) fn end_process() -> ! {
     unsafe { _exit(0) }
 }
 
-/// The end of the game's run, normal or not. Quit leaves the activity alive, and Android starts
-/// again an app whose process ends under its top activity, as after a crash: finish it, and its
-/// onDestroy ends the process.
-pub fn finish_and_exit() -> ! {
+/// End a process that ran the flat winit path: finish the activity (if it is not already
+/// destroyed), give Android a moment, then `_exit` because winit cannot make a second
+/// EventLoop in the same process. `_exit`, not `exit`, so the C library's exit handlers do not
+/// tear down mutexes the app's Java threads (hwui) still use.
+pub(crate) fn finish_winit_path() -> ! {
     finish_activity();
     std::thread::sleep(std::time::Duration::from_secs(3));
-    // Else, or once the activity is gone: Android may keep the process and start a new activity
-    // in it, but winit's event loop cannot be made twice in one process, so end it and the next
-    // launch is a fresh one. `_exit`, not `exit`: the C library's exit handlers tear down mutexes
-    // that the app's Java threads (hwui) still use, and the process would abort instead.
     // SAFETY: ends the process at once; the log was flushed before.
     unsafe { _exit(0) }
 }
 
-/// Shares only a finished diagnostic ZIP through the existing read-only provider.
-pub fn share_diagnostic(name: &str) -> bool {
-    with_activity(|env, activity| {
-        let value = env.new_string(name)?;
-        env.call_method(
-            activity,
-            "shareDiagnostic",
-            "(Ljava/lang/String;)V",
-            &[jni::objects::JValue::Object(&value)],
-        )
-        .map(drop)
-    })
-    .is_some()
+/// The end of the game's run, normal or not. Quit leaves the activity alive, and Android starts
+/// again an app whose process ends under its top activity, as after a crash: finish it, and its
+/// onDestroy ends the process.
+pub fn finish_and_exit() -> ! {
+    finish_winit_path()
+}
+
+/// Shares only a finished diagnostic ZIP through the Java `UpdateProvider` content URI; the
+/// no-dex APK has no provider or Java chooser helper, so sharing reports unavailable without
+/// throwing.
+pub fn share_diagnostic(_name: &str) -> bool {
+    static WARNED: OnceLock<()> = OnceLock::new();
+    warn_once(
+        &WARNED,
+        "Horizon: sharing diagnostics needs the Java provider, unavailable in this NativeActivity build",
+    );
+    false
 }
 
 /// Independent recovery process: only filesystem/JNI diagnostics, never a renderer.
@@ -1897,9 +1876,12 @@ pub fn recovery_report(
     }
 }
 
+/// Opens the Java `DiagnosticsActivity`; the no-dex APK has no such activity, so this only
+/// notes the limitation once (the diagnostics files are already collected in private storage).
 pub fn open_recovery() {
-    with_activity(|env, activity| {
-        env.call_method(activity, "openDiagnostics", "()V", &[])
-            .map(drop)
-    });
+    static WARNED: OnceLock<()> = OnceLock::new();
+    warn_once(
+        &WARNED,
+        "Horizon: the diagnostics screen needs the Java activity, unavailable in this NativeActivity build",
+    );
 }

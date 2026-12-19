@@ -131,11 +131,16 @@ impl Game<'_> {
             };
             // A controller's stick click acts as the key without setting the modifier: it is held
             // while the pad holds it (or its release waits for a tick), not when the keyboard says.
-            // Nor does the modifier say anything of a mod's hold (`set_mapping_down`).
+            // Nor does the modifier say anything of a mod's hold (`set_mapping_down`) or a VR
+            // controller's synthetic hold (tagged `Source::Pad`, with no physical modifier key).
             let pad = self.input_holds(mapping)
                 || self.keys.held_by(
                     &[KeyCode::ShiftLeft, KeyCode::ControlLeft][slot],
                     Source::Mod,
+                )
+                || self.keys.held_by(
+                    &[KeyCode::ShiftLeft, KeyCode::ControlLeft][slot],
+                    Source::Pad,
                 );
             if !held && !pad {
                 self.toggles.0[slot].set_down(false, needs_toggle);
