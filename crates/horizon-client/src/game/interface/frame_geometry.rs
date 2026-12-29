@@ -839,9 +839,21 @@ fn vr_item_local_matrix(left: bool, stack: &ItemStack, is_block: bool) -> glam::
             Vec3::new(0.20, 0.20, 0.5),
             Vec3::new(inward * 0.04, -0.015, -0.015),
         )
+    } else if id.ends_with("_axe") {
+        // An axe is held upright with its cutting edge pointing down the aim (-Z): turn the
+        // upright icon around the vertical axis so the blade faces forward instead of sideways.
+        let tilt = if left { 30.0f32 } else { 60.0f32 };
+        let turn = if left { 90.0f32 } else { -90.0f32 };
+        let rot = Mat4::from_rotation_y(turn.to_radians())
+            * Mat4::from_rotation_z(tilt.to_radians());
+        place(
+            rot,
+            0.50,
+            Vec3::new(0.20, 0.20, 0.5),
+            Vec3::new(inward * 0.03, -0.03, -0.02),
+        )
     } else if id.ends_with("_sword")
         || id.ends_with("_pickaxe")
-        || id.ends_with("_axe")
         || id.ends_with("_shovel")
         || id.ends_with("_hoe")
         || id.ends_with("trident")
