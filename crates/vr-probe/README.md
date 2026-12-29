@@ -58,16 +58,9 @@ cargo check -p vr-probe --target aarch64-linux-android
 Host check (`cargo check -p vr-probe`) compiles `app.rs` and its unit tests; only `android_main`
 and the winit dependency are Android-gated.
 
-## Known limitations
+## Scope
 
-- **Not yet run on a physical headset.** Compilation/static checks only so far.
-- **Swapchain `arraySize = 1` fallback is monoscopic.** If the runtime rejects `arraySize = 2`,
-  the probe retries with one layer and both projection views reference layer 0 (no stereo
-  parallax); it logs this. On Quest the `arraySize = 2` multiview path is the intended one.
-- No hand tracking, passthrough, foveation, MSAA (sample count 1), depth submission, or Vulkan
-  validation layers. Oculus Touch input is deliberately limited to move/snap-turn/trigger/A/B; it is
-  not a full game control scheme yet (that lives in `horizon-xr` for F2).
-- The Android activity is a NativeActivity; lifecycle is driven through OpenXR session state, not
-  a winit event loop.
-- `khr_vulkan_swapchain_format_list` is enabled when advertised, but the high-level `openxr` crate
-  does not expose the format-list chain struct, so only the standard format selection is used.
+The probe is the upstream/standalone F1 OpenXR demo and does not render the Minecraft game; the
+game path lives in `horizon-client`'s VR runtime. Its swapchain `arraySize = 1` fallback is
+monoscopic, and it does not implement hand tracking, passthrough, foveation, MSAA, depth
+submission or Vulkan validation layers.
