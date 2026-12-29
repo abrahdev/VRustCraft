@@ -826,17 +826,8 @@ fn vr_item_local_matrix(left: bool, stack: &ItemStack, is_block: bool) -> glam::
             Vec3::new(0.65, 0.35, 0.5),
             Vec3::new(inward * 0.04, -0.015, -0.03),
         )
-    } else if id.ends_with("_sword")
-        || id.ends_with("_pickaxe")
-        || id.ends_with("_axe")
-        || id.ends_with("_shovel")
-        || id.ends_with("_hoe")
-        || id.ends_with("_spear")
-        || id.ends_with("trident")
-    {
-        // Handheld tools and swords: the handle-to-tip diagonal points straight down the
-        // aim (-Z), with the flat sprite rolled 30 degrees up and inward so the player
-        // sees its face from above and behind the hand.
+    } else if id.ends_with("_spear") {
+        // Spears thrust down the aim (-Z), rolled up and inward so the face is visible.
         let forward = Vec3::NEG_Z;
         let roll = 30f32.to_radians();
         let normal = Vec3::new(inward * roll.sin(), roll.cos(), 0.0).normalize();
@@ -847,6 +838,24 @@ fn vr_item_local_matrix(left: bool, stack: &ItemStack, is_block: bool) -> glam::
             0.50,
             Vec3::new(0.20, 0.20, 0.5),
             Vec3::new(inward * 0.04, -0.015, -0.015),
+        )
+    } else if id.ends_with("_sword")
+        || id.ends_with("_pickaxe")
+        || id.ends_with("_axe")
+        || id.ends_with("_shovel")
+        || id.ends_with("_hoe")
+        || id.ends_with("trident")
+    {
+        // Handheld tools and swords are held upright like vanilla's first-person view: the
+        // icon faces the player (+Z) and its handle-to-head diagonal is turned from 45 degrees
+        // to mostly up, tilted 15 degrees inward, with the grip at the palm.
+        let tilt = if left { 30.0f32 } else { 60.0f32 };
+        let rot = Mat4::from_rotation_z(tilt.to_radians());
+        place(
+            rot,
+            0.50,
+            Vec3::new(0.20, 0.20, 0.5),
+            Vec3::new(inward * 0.03, -0.03, -0.02),
         )
     } else if id == "minecraft:torch" || id.ends_with(":torch") || id.ends_with("_torch") {
         // Torch upright in the hand, flame up and sprite facing the player.

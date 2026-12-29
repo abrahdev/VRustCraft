@@ -282,7 +282,7 @@ fn wrist_ui_pose(forearm: &crate::vr::input::HandPose) -> Option<UiPose> {
     if !rotation.is_finite() || rotation.length_squared() <= 1.0e-12 {
         return None;
     }
-    let anchor = forearm.position + forearm.orientation * glam::Vec3::new(0.0, 0.07, 0.11);
+    let anchor = forearm.position + forearm.orientation * glam::Vec3::new(-0.025, 0.07, 0.11);
     if !anchor.is_finite() {
         return None;
     }
