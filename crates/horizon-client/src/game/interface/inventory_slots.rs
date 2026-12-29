@@ -587,6 +587,7 @@ impl Game<'_> {
         self.draw_inventory_slots(batch, ox, oy);
         self.draw_hovered_slot_highlight(batch, true, ox, oy);
         self.draw_sort_buttons(batch, ox, oy);
+        self.draw_vr_quick_actions(batch);
         let book_tip = self.draw_recipe_book(batch);
         let effect_tip = if self.container.is_none() && self.craft_size == 2 && !self.mount_active()
         {
@@ -759,5 +760,146 @@ impl Game<'_> {
             }
         }
         v
+    }
+}
+
+/// One VR inventory quick-action button (shown on container/creative screens in the headset,
+/// below the window, for the slot the laser hovered last).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VrQuickAction {
+    PickBlock,
+    TakeStack,
+    Duplicate,
+}
+
+/// The quick-action bar's buttons, left to right.
+pub(super) const VR_QUICK_ACTIONS: [VrQuickAction; 3] =
+    [VrQuickAction::PickBlock, VrQuickAction::TakeStack, VrQuickAction::Duplicate];
+
+const VR_QUICK_BUTTON_W: f32 = 56.0;
+const VR_QUICK_BUTTON_H: f32 = 16.0;
+const VR_QUICK_BUTTON_GAP: f32 = 4.0;
+
+impl VrQuickAction {
+    pub(super) fn label_key(self) -> &'static str {
+        match self {
+            Self::PickBlock => "horizon.vr.quick.pick",
+            Self::TakeStack => "horizon.vr.quick.stack",
+            Self::Duplicate => "horizon.vr.quick.duplicate",
+        }
+    }
+    /// Whether the action can do something with the hoverned item in the current mode.
+    pub(super) fn enabled(self, creative: bool, has_item: bool) -> bool {
+        match self {
+            Self::PickBlock | Self::TakeStack => has_item,
+            Self::Duplicate => creative && has_item,
+        }
+    }
+}
+
+impl Game<'_> {
+    /// Screen-space rects `(x, y, w, h)` of the VR quick-action buttons under the open
+    /// container/creative window, or `None` outside VR (the buttons are VR-only) or on
+    /// screens that are not item menus.
+    pub(super) fn vr_quick_action_rects(
+        &self,
+        batch: &HudBatch,
+    ) -> Option<[(f32, f32, f32, f32); 3]> {
+        if !self.windowless_vr_active()
+            || !matches!(self.screen, Screen::Inventory | Screen::Creative)
+        {
+            return None;
+        }
+        let (ox, width, y) = if self.screen == Screen::Creative {
+            let (ox, oy) = Self::creative_origin(batch);
+            (ox, Creative::WIDTH, oy + Creative::HEIGHT + 4.0)
+        } else {
+            let (ox, oy) = self.inventory_origin(batch);
+            let bottom = self
+                .slots()
+                .into_iter()
+                .map(|slot| oy + self.slot_position(slot).1 + 18.0)
+                .fold(oy, f32::max);
+            (ox, 176.0, bottom + 4.0)
+        };
+        let total = 3.0 * VR_QUICK_BUTTON_W + 2.0 * VR_QUICK_BUTTON_GAP;
+        let start_x = ox + (width - total) * 0.5;
+        let mut rects = [(0.0, 0.0, 0.0, 0.0); 3];
+        for (i, rect) in rects.iter_mut().enumerate() {
+            *rect = (
+                start_x + i as f32 * (VR_QUICK_BUTTON_W + VR_QUICK_BUTTON_GAP),
+                y,
+                VR_QUICK_BUTTON_W,
+                VR_QUICK_BUTTON_H,
+            );
+        }
+        Some(rects)
+    }
+
+    /// The stack shown by an inventory slot, including creative item-tab display slots
+    /// (`Creative::DISPLAY + cell`), which aren't in `inventory` and would panic in `slot_view`.
+    pub(super) fn vr_slot_stack(&self, slot: usize) -> Option<ItemStack> {
+        if slot >= Creative::DISPLAY {
+            if !self.creative_tab_open() {
+                return None;
+            }
+            let first = self.creative_screen.first_row(&self.pack.names);
+            return self
+                .creative_screen
+                .shown(&self.pack.names, first * 9 + slot - Creative::DISPLAY);
+        }
+        self.slot_view(slot)
+    }
+
+    /// Draw the VR quick-action bar and remember the slot the laser last hovered.
+    pub(super) fn draw_vr_quick_actions(&mut self, batch: &mut HudBatch) {
+        let Some(rects) = self.vr_quick_action_rects(batch) else {
+            return;
+        };
+        let screen = self.screen.id();
+        if self.vr_inv_last.1 != screen {
+            self.vr_inv_last = (None, screen);
+        }
+        if let Some(slot) = self.slot_at(batch, self.cursor.0, self.cursor.1) {
+            self.vr_inv_last.0 = Some(slot);
+        }
+        let target = self
+            .vr_inv_last
+            .0
+            .filter(|&slot| self.vr_slot_stack(slot).is_some());
+        let creative = self.creative;
+        let atlas = &self.gui.atlas;
+        let (cx, cy) = self.cursor;
+        for ((x, y, w, h), action) in rects.into_iter().zip(VR_QUICK_ACTIONS) {
+            let enabled = action.enabled(creative, target.is_some());
+            let hover = enabled && cx >= x && cx < x + w && cy >= y && cy < y + h;
+            let face = match (enabled, hover) {
+                (false, _) => rgba(38, 38, 38, 235),
+                (true, true) => rgba(118, 136, 168, 245),
+                (true, false) => rgba(64, 72, 88, 235),
+            };
+            let border = if enabled {
+                rgba(196, 204, 220, 235)
+            } else {
+                rgba(96, 96, 96, 200)
+            };
+            batch.fill(atlas, x, y, w, h, border);
+            batch.fill(atlas, x + 1.0, y + 1.0, w - 2.0, h - 2.0, face);
+            let label = horizon_client::lang::get(action.label_key());
+            let tw = HudBatch::text_width(atlas, &label);
+            let color = if enabled {
+                0xffff_ffff
+            } else {
+                rgba(150, 150, 150, 255)
+            };
+            batch.text(
+                atlas,
+                &label,
+                x + (w - tw) * 0.5,
+                y + (h - 8.0) * 0.5,
+                color,
+                true,
+            );
+        }
     }
 }

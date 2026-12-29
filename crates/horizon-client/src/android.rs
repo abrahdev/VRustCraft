@@ -140,6 +140,23 @@ fn clipboard_get() -> Option<String> {
     with_activity(|env, activity| Ok(crate::vr::jni_hooks::clipboard_get(env, activity))).flatten()
 }
 
+/// The app's own folder on shared storage (`Context.getExternalFilesDir(null)`,
+/// `Android/data/<package>/files`): readable and writable without a storage permission and
+/// reachable over USB or `adb push`. None without an activity or external storage.
+pub fn external_files_dir() -> Option<PathBuf> {
+    with_activity(|env, activity| Ok(crate::vr::jni_hooks::external_files_dir(env, activity)))
+        .flatten()
+}
+
+/// `<external files>/import`: the folder the running game drains into its game folder
+/// (`shaderpacks/`, `resourcepacks/`, `horizon-mods/`, ...), created on first call. This is
+/// the NativeActivity build's import inbox, since it has no Java document picker.
+pub fn external_import_inbox() -> Option<PathBuf> {
+    let dir = external_files_dir()?.join("import");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
 /// The folder Android extracted the APK's libraries to (`ApplicationInfo.nativeLibraryDir`),
 /// read through framework JNI; falls back to the directory of the loaded library in
 /// `/proc/self/maps` when the field is empty.
@@ -1474,6 +1491,7 @@ pub(crate) fn process_preamble(app: AndroidApp, force_game: bool) -> StartContex
     crate::platform::set(crate::platform::Hooks {
         open_folder,
         pick_file,
+        import_inbox: external_import_inbox,
         clipboard_get,
         clipboard_set,
         open_link,

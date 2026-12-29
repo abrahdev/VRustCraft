@@ -219,8 +219,8 @@ impl Imports {
         }
         self.polled = Some(Instant::now());
         let inbox = self.inbox.get_or_insert_with(|| {
-            Inbox::new(
-                import::inbox_dir(),
+            Inbox::with_dirs(
+                import::inbox_dirs(),
                 Places {
                     game: horizon_client::logging::game_home(),
                     resources: resources.to_path_buf(),

@@ -11,6 +11,9 @@ pub struct Hooks {
     /// Ask the player for a file; it arrives in the import inbox (`import::inbox_dir`). False when
     /// no picker could open.
     pub pick_file: fn() -> bool,
+    /// An extra folder on shared storage the player can copy files into for import, made on
+    /// demand (Android's external files `import` folder); None where there is none.
+    pub import_inbox: fn() -> Option<PathBuf>,
     /// The system clipboard's text (None: empty or unreachable).
     pub clipboard_get: fn() -> Option<String>,
     /// Put text on the system clipboard; false when it could not.
@@ -54,6 +57,12 @@ pub fn open_folder(dir: &Path) -> Option<bool> {
 /// The platform's file picker; false without one.
 pub fn pick_file() -> bool {
     HOOKS.get().is_some_and(|h| (h.pick_file)())
+}
+
+/// An extra platform import inbox folder where files can be copied (Android's external files
+/// `import` folder); None when the platform has none or no hooks were registered.
+pub fn import_inbox() -> Option<PathBuf> {
+    HOOKS.get().and_then(|h| (h.import_inbox)())
 }
 
 /// The platform's clipboard: None without one registered, Some(None) when it holds no text.

@@ -103,30 +103,32 @@ impl VrFrameDriver {
     }
 
     /// Like [`Self::run_frame_multi`], also driving the spatial UI quad layer installed with
-    /// [`Self::set_ui_layer`]: the frame's predicted display time is available to the input
-    /// hook and `draw_ui` renders the UI into the acquired [`UiTarget`].
-    pub fn run_frame_multi_ui<H, F, U>(
+    /// [`Self::set_ui_layer`], and letting `shape_ui` choose its pose/quad for each frame
+    /// (head-locked menu panel or wrist HUD).
+    pub fn run_frame_multi_ui_with_pose<H, F, U, P>(
         &mut self,
         mut before_locate: H,
         draw_views: F,
         draw_ui: U,
+        shape_ui: P,
     ) -> Result<FrameOutcome, XrGpuError>
     where
         H: FnMut(&openxr::Session<openxr::Vulkan>, openxr::Time) -> Result<(), XrGpuError>,
         F: FnMut(&[EyeFrame], &[EyeTarget<'_>]) -> Result<(), String>,
         U: FnMut(&[EyeFrame], &UiTarget<'_>) -> Result<(), String>,
+        P: FnMut(&[EyeFrame]) -> Option<UiQuadLayer>,
     {
         let frame_time = self.frame_time.clone();
-        self.inner.run_frame_multi_ui(
+        self.inner.run_frame_multi_ui_with_pose(
             move |session, predicted_display_time| {
                 frame_time.set(Some(predicted_display_time));
                 let result = before_locate(session, predicted_display_time);
-                // Clear after the hook whether it consumed the time or failed early.
                 frame_time.set(None);
                 result
             },
             draw_views,
             draw_ui,
+            shape_ui,
         )
     }
 
@@ -168,6 +170,11 @@ impl VrFrameDriver {
 
     pub fn space_is_local_fallback(&self) -> bool {
         self.inner.space_is_local_fallback()
+    }
+
+    /// Request the first offered refresh rate in `preferred_hz` (best effort).
+    pub fn request_preferred_refresh_rate(&mut self, preferred_hz: &[f32]) -> Option<f32> {
+        self.inner.request_preferred_refresh_rate(preferred_hz)
     }
 }
 
@@ -281,7 +288,7 @@ impl VrPlatformState {
         // outlives the session (dropped later in this scope, session in `frame_driver` first).
         let session = unsafe { runtime.create_session_with_handles(&handles) }
             .map_err(|error| format!("OpenXR session: {error}"))?;
-        let scale = config.eye_resolution_scale.clamp(0.5, 1.0);
+        let scale = config.eye_resolution_scale.clamp(0.5, 1.5);
         let width = ((session.recommended_width as f32 * scale).round() as u32).max(1);
         let height = ((session.recommended_height as f32 * scale).round() as u32).max(1);
         let array_size = if runtime.view_config == openxr::ViewConfigurationType::PRIMARY_STEREO {
@@ -337,6 +344,9 @@ impl VrPlatformState {
                 return Err(format!("OpenXR frame driver: {error}"));
             }
         };
+        // Request the configured headset refresh rate (90 Hz default; 72 Hz fallback).
+        let preferred = [config.refresh_hz as f32, 90.0, 72.0];
+        frame_driver.request_preferred_refresh_rate(&preferred);
         let actions_local_fallback = actions
             .as_ref()
             .is_some_and(VrActions::reference_space_is_local_fallback);
@@ -391,11 +401,17 @@ impl VrPlatformState {
                 "OpenXR UI swapchain format {ui_format:?} does not match the eye renderer format {format:?}"
             ));
         }
+        // The UI layer lives in the driver's reference space (STAGE, or LOCAL fallback) so
+        // each frame can place it either head-locked (menus/title) or on the left wrist (HUD).
+        let ui_space = if frame_driver.space_is_local_fallback() {
+            UiQuadSpace::Local
+        } else {
+            UiQuadSpace::Stage
+        };
         let ui_log = format!(
-            "VR: UI layer {VR_UI_WIDTH}x{VR_UI_HEIGHT} ({ui_format:?}), {VR_UI_WIDTH_M}x{VR_UI_HEIGHT_M} m head-locked at z={} m (VIEW space)",
-            VR_UI_QUAD_OFFSET[2]
+            "VR: UI layer {VR_UI_WIDTH}x{VR_UI_HEIGHT} ({ui_format:?}), {VR_UI_WIDTH_M}x{VR_UI_HEIGHT_M} m head-locked / wrist ({ui_space:?})"
         );
-        if let Err(error) = frame_driver.set_ui_layer(ui_swapchain, ui_layer, UiQuadSpace::View) {
+        if let Err(error) = frame_driver.set_ui_layer(ui_swapchain, ui_layer, ui_space) {
             drop(actions);
             drop(frame_driver);
             drop(session_handle);

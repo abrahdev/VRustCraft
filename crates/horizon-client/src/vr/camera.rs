@@ -352,6 +352,10 @@ pub struct VrRig {
     pub game_pitch: f32,
     /// Last tracked head pose in stage space.
     head_stage: Pose,
+    /// Stage-space head height recorded by the last explicit anchor/recenter (or by the first
+    /// tracked frame). Free-Y tracking keeps the physical vertical displacement relative to
+    /// this baseline; `None` before the first anchor means no vertical offset yet.
+    head_height_base: Option<f32>,
     /// Stage-space head position at the previous roomscale sample.
     roomscale_last_stage: Vec3,
 }
@@ -370,6 +374,7 @@ impl VrRig {
             game_yaw: 0.0,
             game_pitch: 0.0,
             head_stage: Pose::IDENTITY,
+            head_height_base: None,
             roomscale_last_stage: Vec3::ZERO,
         }
     }
@@ -546,21 +551,124 @@ impl VrRig {
         self.set_effective_origin_unchecked(new_origin);
     }
 
+    fn sanitized_base_height(&self) -> Option<f32> {
+        self.head_height_base.filter(|height| height.is_finite())
+    }
+
     /// Explicitly anchor the persistent origin so `stage_from_head` maps to `camera_world`.
     ///
-    /// This is the old `place_head_at` placement used for boot/loading, Reset Origin or an
-    /// explicit recenter/teleport; it resets the roomscale baseline. Do not call it every frame
-    /// (it pins the HMD to the camera and cancels roomscale/crouch/lean).
+    /// Used for boot/loading, Reset Origin, recenter or an explicit teleport; it resets the
+    /// roomscale baseline and the free-Y height baseline. Do not call it every frame (it
+    /// pins the HMD to the camera and cancels roomscale/crouch/lean).
     pub fn anchor_head_to_camera(&mut self, stage_from_head: Pose, camera_world: DVec3) {
         if !camera_world.is_finite() {
             return;
         }
         let head = Pose::new(stage_from_head.position, stage_from_head.orientation);
         self.head_stage = head;
+        self.head_height_base = Some(if head.position.y.is_finite() {
+            head.position.y
+        } else {
+            0.0
+        });
         let origin = camera_world
             - self.rotation_f64() * (DVec3::from(head.position) * self.sanitized_scale());
         self.set_effective_origin_unchecked(origin);
         self.roomscale_last_stage = head.position;
+    }
+
+    /// Per-frame tracking with a free vertical axis.
+    ///
+    /// Horizontally (X/Z) the tracked head maps to `camera_world` (the game camera / the
+    /// character's eyes), keeping the body, view, aim and XZ roomscale aligned. Vertically
+    /// only the game camera's own motion (jump/fall/controller sneak) moves the baseline,
+    /// while the head keeps its physical displacement from the height captured by the last
+    /// explicit anchor/recenter (`head_height_base`). Physically lowering the headset
+    /// therefore lowers the view naturally instead of making the world rise, and recentering
+    /// resets the baseline.
+    pub fn follow_camera_free_y(&mut self, stage_from_head: Pose, camera_world: DVec3) {
+        if !stage_from_head.position.is_finite()
+            || !stage_from_head.orientation.is_finite()
+            || !camera_world.is_finite()
+        {
+            return;
+        }
+        let head = Pose::new(stage_from_head.position, stage_from_head.orientation);
+        self.head_stage = head;
+        let scale = self.sanitized_scale();
+        let base = match self.sanitized_base_height() {
+            Some(base) => base,
+            None => {
+                // First tracked frame before any anchor (title screen/start): take this
+                // height as the baseline so there is no stale offset from stage zero.
+                let base = if head.position.y.is_finite() {
+                    head.position.y
+                } else {
+                    0.0
+                };
+                self.head_height_base = Some(base);
+                base
+            }
+        };
+        let physical_y = (f64::from(head.position.y) - f64::from(base)) * scale;
+        let desired_head_world =
+            DVec3::new(camera_world.x, camera_world.y + physical_y, camera_world.z);
+        let stage_head = DVec3::from(head.position);
+        let origin = desired_head_world - self.rotation_f64() * (stage_head * scale);
+        self.set_effective_origin_unchecked(origin);
+    }
+
+    /// Vertical `H - C` offset of a tracked head above the game camera under free-Y
+    /// tracking, in camera-relative world axes (`X/Z` zero, `Y` physical head displacement
+    /// scaled by `world_scale`). Hands, items, shoulders and the controller aim origin use
+    /// it so they stay attached to the tracked head while the body/camera stays on the
+    /// game eye height.
+    pub fn head_camera_offset_for(&self, stage_from_head: Pose) -> Vec3 {
+        let Some(base) = self.sanitized_base_height() else {
+            return Vec3::ZERO;
+        };
+        let head_y = if stage_from_head.position.y.is_finite() {
+            f64::from(stage_from_head.position.y)
+        } else {
+            return Vec3::ZERO;
+        };
+        let dy = (head_y - f64::from(base)) * self.sanitized_scale();
+        if dy.is_finite() {
+            Vec3::new(0.0, dy as f32, 0.0)
+        } else {
+            Vec3::ZERO
+        }
+    }
+
+    /// [`Self::head_camera_offset_for`] for the last tracked head pose.
+    pub fn head_camera_offset(&self) -> Vec3 {
+        self.head_camera_offset_for(self.head_stage)
+    }
+
+    /// Recenter the view on the character: rotate the rig so the tracked head's world yaw
+    /// equals `keep_yaw` (the game/player yaw), then anchor the head to `camera_world` (the
+    /// player's eye position), dropping any roomscale offset carried from before (Quest
+    /// recenter, resume, reference-space snaps). Explicit call only.
+    pub fn recenter_to_camera(
+        &mut self,
+        stage_from_head: Pose,
+        camera_world: DVec3,
+        keep_yaw: f32,
+    ) {
+        if !stage_from_head.position.is_finite()
+            || !stage_from_head.orientation.is_finite()
+            || !camera_world.is_finite()
+            || !keep_yaw.is_finite()
+        {
+            return;
+        }
+        let head = Pose::new(stage_from_head.position, stage_from_head.orientation);
+        let world_orientation = self.world_from_stage().orientation(head.orientation);
+        let (head_yaw, _) = look_yaw_pitch(world_orientation.as_quat());
+        if head_yaw.is_finite() {
+            self.rig_yaw = normalize_yaw(self.rig_yaw + (keep_yaw - head_yaw));
+        }
+        self.anchor_head_to_camera(head, camera_world);
     }
 
     /// Anchor the persistent origin so the last tracked head pose maps to `camera_world`.
@@ -572,6 +680,11 @@ impl VrRig {
             return;
         }
         let head = self.head_stage;
+        self.head_height_base = Some(if head.position.y.is_finite() {
+            head.position.y
+        } else {
+            0.0
+        });
         let origin = camera_world
             - self.rotation_f64() * (DVec3::from(head.position) * self.sanitized_scale());
         self.set_effective_origin_unchecked(origin);
@@ -1931,5 +2044,112 @@ mod tests {
         assert_eq!(culling, 112.0);
         assert_eq!(effective_culling_fov_degrees(real, false, None), real);
         assert_eq!(effective_culling_fov_degrees(real, true, Some(112.0)), real);
+    }
+    #[test]
+    fn recenter_puts_the_head_on_the_camera_and_keeps_the_character_yaw() {
+        let config = VrConfig::default();
+        let mut rig = VrRig::from_config(&config);
+        rig.set_rig_yaw(0.3);
+        let head = Pose::new(
+            Vec3::new(0.4, 1.5, -0.2),
+            Quat::from_rotation_y(0.5) * Quat::from_rotation_x(0.15),
+        );
+        let camera = DVec3::new(12.0, 64.0, -3.0);
+        let keep_yaw = 1.0f32;
+        rig.recenter_to_camera(head, camera, keep_yaw);
+        assert!(
+            (rig.head_world_position() - camera).length() < 1e-5,
+            "view recentered"
+        );
+        let (yaw, _) = look_yaw_pitch(rig.head_world_orientation());
+        let diff = (yaw - keep_yaw + PI_F64 as f32).rem_euclid(TAU_F32) - PI_F64 as f32;
+        assert!(diff.abs() < 1e-3, "character yaw kept: {yaw} vs {keep_yaw}");
+    }
+
+    #[test]
+    fn free_y_tracking_keeps_xz_on_camera_and_lowers_the_view_physically() {
+        let mut rig = VrRig::from_config(&VrConfig::default());
+        rig.set_world_scale(1.25f64);
+        rig.set_rig_yaw(0.4);
+        let head = Pose::new(Vec3::new(0.0, 1.6, 0.0), Quat::IDENTITY);
+        let camera = DVec3::new(10.0, 64.0, -5.0);
+        rig.anchor_head_to_camera(head, camera);
+        assert_dvec_close(rig.head_world_position(), camera, "anchored head at camera");
+        assert!(
+            rig.head_camera_offset().length() < 1e-6,
+            "zero offset at anchor"
+        );
+
+        // Physical crouch: lower the tracked head 0.40 m (0.50 world blocks at scale 1.25).
+        let lowered = Pose::new(Vec3::new(0.0, 1.2, 0.0), Quat::IDENTITY);
+        rig.follow_camera_free_y(lowered, camera);
+        assert_vec_close(
+            rig.head_camera_offset_for(lowered),
+            Vec3::new(0.0, -0.5, 0.0),
+            "vertical H-C offset",
+        );
+        assert_dvec_close(
+            rig.head_world_position(),
+            DVec3::new(camera.x, camera.y - 0.5, camera.z),
+            "crouched head world",
+        );
+
+        // Physical horizontal displacement stays anchored to the game camera XZ.
+        let leaned = Pose::new(Vec3::new(0.3, 1.2, -0.2), Quat::IDENTITY);
+        rig.follow_camera_free_y(leaned, camera);
+        assert_dvec_close(
+            rig.head_world_position(),
+            DVec3::new(camera.x, camera.y - 0.5, camera.z),
+            "horizontal head motion anchored to camera XZ",
+        );
+
+        // Game camera vertical motion (jump/fall or controller sneak) moves the view too,
+        // keeping the physical crouch offset on top of it.
+        let jumped_camera = camera + DVec3::new(0.0, 0.8, 0.0);
+        rig.follow_camera_free_y(leaned, jumped_camera);
+        assert_dvec_close(
+            rig.head_world_position(),
+            DVec3::new(camera.x, jumped_camera.y - 0.5, camera.z),
+            "free-Y keeps physical offset while following camera Y",
+        );
+
+        // Explicit recenter resets the baseline: the current head maps to the camera again
+        // and a new physical crouch is measured from the new height.
+        rig.recenter_to_camera(leaned, jumped_camera, 0.0);
+        assert_dvec_close(
+            rig.head_world_position(),
+            jumped_camera,
+            "recenter resets the height baseline",
+        );
+        assert!(rig.head_camera_offset_for(leaned).length() < 1e-6);
+        let crouched_again = Pose::new(Vec3::new(0.3, 0.9, -0.2), Quat::IDENTITY);
+        rig.follow_camera_free_y(crouched_again, jumped_camera);
+        assert_vec_close(
+            rig.head_camera_offset_for(crouched_again),
+            Vec3::new(0.0, -0.375, 0.0),
+            "offset measured from the recentered baseline",
+        );
+    }
+
+    #[test]
+    fn free_y_first_frame_uses_head_height_as_baseline() {
+        let mut rig = VrRig::from_config(&VrConfig::default());
+        rig.set_world_scale(2.0);
+        let head = Pose::new(Vec3::new(0.1, 1.4, -0.2), Quat::IDENTITY);
+        let camera = DVec3::new(3.0, 70.0, 4.0);
+        rig.follow_camera_free_y(head, camera);
+        assert_dvec_close(
+            rig.head_world_position(),
+            camera,
+            "first tracked frame maps the head to the camera without a stale offset",
+        );
+        assert!(rig.head_camera_offset().length() < 1e-6);
+        let lower = Pose::new(Vec3::new(0.1, 1.1, -0.2), Quat::IDENTITY);
+        rig.follow_camera_free_y(lower, camera);
+        assert_vec_close(
+            rig.head_camera_offset_for(lower),
+            Vec3::new(0.0, -0.6, 0.0),
+            "crouch after first frame scales with world_scale",
+        );
     }
 }

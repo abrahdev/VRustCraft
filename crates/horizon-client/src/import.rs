@@ -14,6 +14,22 @@ pub fn inbox_dir() -> PathBuf {
     crate::logging::private_home().join("import-inbox")
 }
 
+/// Every folder scanned for files to import: the app's private inbox, plus on Android the
+/// app's own external files folder `<external files>/import` (`Android/data/<package>/files/
+/// import` on shared storage), where packs, shader packs and mods can be copied over USB or
+/// `adb push` without any storage permission. The app installs files dropped there into its
+/// game folder (`shaderpacks/`, `resourcepacks/`, `horizon-mods/`, ...) as it runs or at the
+/// next start.
+pub fn inbox_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![inbox_dir()];
+    if let Some(dir) = crate::platform::import_inbox()
+        && !dirs.contains(&dir)
+    {
+        dirs.push(dir);
+    }
+    dirs
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     ResourcePack,
@@ -95,6 +111,12 @@ pub fn classify(path: &Path) -> (Kind, String) {
     if let Some(prefix) = found("level.dat") {
         return (Kind::World, prefix);
     }
+    if ext == "hshader" {
+        return (Kind::ShaderPack, String::new());
+    }
+    if let Some(prefix) = found("horizon-shaders.toml") {
+        return (Kind::ShaderPack, prefix);
+    }
     if let Some(prefix) = found("pack.mcmeta") {
         let holds = |top: &str| {
             let at = format!("{prefix}{top}/");
@@ -116,6 +138,22 @@ pub fn classify(path: &Path) -> (Kind, String) {
         return (Kind::ShaderPack, prefix);
     }
     (Kind::Unknown, String::new())
+}
+
+/// Whether `path` is a zip whose root (or single top folder) holds `marker`.
+fn archive_holds(path: &Path, marker: &str) -> bool {
+    File::open(path)
+        .ok()
+        .and_then(|f| zip::ZipArchive::new(f).ok())
+        .is_some_and(|archive| {
+            archive.file_names().filter_map(Result::ok).any(|name| {
+                let name = &*name;
+                name == marker
+                    || name
+                        .split_once('/')
+                        .is_some_and(|(_, rest)| rest == marker)
+            })
+        })
 }
 
 /// The next complete file of the inbox as a custom button's picture, taken out of it: any size,
@@ -191,8 +229,19 @@ pub fn install(path: &Path, name: &str, places: &Places) -> Result<Installed, St
             let dir = places.game.join(folder);
             fs::create_dir_all(&dir).map_err(fail)?;
             if prefix.is_empty() {
-                // Packs are read from their zip.
-                let to = unique(&dir, &title, ".zip");
+                // Packs are read from their zip; Horizon's own shader packs keep the .hshader
+                // extension `horizon-shader-api` and the picker require.
+                let extension = if kind == Kind::ShaderPack
+                    && (path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("hshader"))
+                        || archive_holds(path, "horizon-shaders.toml"))
+                {
+                    ".hshader"
+                } else {
+                    ".zip"
+                };
+                let to = unique(&dir, &title, extension);
                 copy_file(path, &to).map_err(fail)?;
             } else {
                 extract_into(path, &prefix, &unique(&dir, &title, ""), &[]).map_err(fail)?;
@@ -409,15 +458,20 @@ pub enum Event {
 
 /// The inbox, installed from one file at a time on a worker.
 pub struct Inbox {
-    dir: PathBuf,
+    dirs: Vec<PathBuf>,
     places: Places,
     running: Option<(String, JoinHandle<Result<Installed, String>>)>,
 }
 
 impl Inbox {
     pub fn new(dir: PathBuf, places: Places) -> Self {
+        Self::with_dirs(vec![dir], places)
+    }
+
+    /// Scan several inbox folders in order (the private inbox first, then the external one).
+    pub fn with_dirs(dirs: Vec<PathBuf>, places: Places) -> Self {
         Self {
-            dir,
+            dirs,
             places,
             running: None,
         }
@@ -442,32 +496,45 @@ impl Inbox {
             );
         }
         let mut receiving = None;
-        let mut entries: Vec<_> = fs::read_dir(&self.dir).ok()?.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(arriving) = name.strip_suffix(".part") {
-                let bytes = entry.metadata().map_or(0, |m| m.len());
-                receiving = Some(Event::Receiving {
-                    name: arriving.to_owned(),
-                    bytes,
-                });
+        for dir in &self.dirs {
+            let Ok(read) = fs::read_dir(dir) else {
                 continue;
+            };
+            let mut entries: Vec<_> = read.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                if let Some(arriving) = name.strip_suffix(".part") {
+                    if receiving.is_none() {
+                        let bytes = entry.metadata().map_or(0, |m| m.len());
+                        receiving = Some(Event::Receiving {
+                            name: arriving.to_owned(),
+                            bytes,
+                        });
+                    }
+                    continue;
+                }
+                if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                    continue;
+                }
+                let (path, places, shown) = (entry.path(), self.places.clone(), name.clone());
+                let Some(handle) = std::thread::Builder::new()
+                    .name("horizon-import".into())
+                    .spawn(move || {
+                        let result = install(&path, &shown, &places);
+                        let _ = fs::remove_file(&path);
+                        result
+                    })
+                    .ok()
+                else {
+                    continue;
+                };
+                self.running = Some((name.clone(), handle));
+                return Some(Event::Installing { name });
             }
-            if !entry.file_type().is_ok_and(|t| t.is_file()) {
-                continue;
-            }
-            let (path, places, shown) = (entry.path(), self.places.clone(), name.clone());
-            let handle = std::thread::Builder::new()
-                .name("horizon-import".into())
-                .spawn(move || {
-                    let result = install(&path, &shown, &places);
-                    let _ = fs::remove_file(&path);
-                    result
-                })
-                .ok()?;
-            self.running = Some((name.clone(), handle));
-            return Some(Event::Installing { name });
         }
         receiving
     }
@@ -551,6 +618,18 @@ mod tests {
                 &[("BSL/shaders/final.fsh", b"")],
                 Kind::ShaderPack,
                 "BSL/",
+            ),
+            (
+                "native.hshader",
+                &[("horizon-shaders.toml", b"")],
+                Kind::ShaderPack,
+                "",
+            ),
+            (
+                "native-nested.zip",
+                &[("Pack/horizon-shaders.toml", b"")],
+                Kind::ShaderPack,
+                "Pack/",
             ),
             (
                 "res.zip",
@@ -737,6 +816,26 @@ mod tests {
         assert_eq!(done.kind, Kind::Resources);
         assert!(places.resources.join("facts.json").is_file());
         assert!(!places.resources.join("old.txt").exists());
+    }
+
+    #[test]
+    fn native_hshader_pack_keeps_its_extension_when_installed() {
+        let dir = scratch("hshader");
+        let source = dir.join("native.hshader");
+        zip_of(&source, &[("horizon-shaders.toml", b"name = \"Test\"")]);
+        let places = Places {
+            game: dir.join("game"),
+            resources: dir.join("resources"),
+        };
+        let done = install(&source, "native.hshader", &places).unwrap();
+        assert_eq!(done.kind, Kind::ShaderPack);
+        assert!(
+            places
+                .game
+                .join("shaderpacks")
+                .join("native.hshader")
+                .is_file()
+        );
     }
 
     #[test]

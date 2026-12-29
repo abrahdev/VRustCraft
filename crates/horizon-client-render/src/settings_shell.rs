@@ -230,6 +230,9 @@ impl<P: Copy, S: Copy> Lines<P, S> {
 
 /// The world or the menu's background, veiled.
 pub(crate) fn backdrop(batch: &mut HudBatch, atlas: &HudAtlas, in_world: bool) {
+    if ui::vr_no_background() {
+        return;
+    }
     let (w, h) = (batch.width, batch.height);
     ui::menu_background(batch, atlas, 0.0, 0.0, w, h, in_world);
     style::fill(batch, atlas, [0.0, 0.0, w, h], style::veil());

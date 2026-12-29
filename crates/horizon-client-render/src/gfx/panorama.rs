@@ -362,10 +362,22 @@ impl Panorama {
         yaw: f32,
         pitch: f32,
     ) {
+        self.prepare_view(device, queue, projection(width, height, yaw, pitch));
+    }
+
+    /// Ready a stereo VR title frame with the eye's own view-projection matrix (cube
+    /// directions rotated into the game's camera-relative world; the cube's local axes
+    /// match the flat projection's orientation through `Rz(PI)`).
+    pub(super) fn prepare_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view_proj: Mat4,
+    ) {
         queue.write_buffer(
             &self.uniform,
             0,
-            bytemuck::cast_slice(&projection(width, height, yaw, pitch).to_cols_array()),
+            bytemuck::cast_slice(&view_proj.to_cols_array()),
         );
         if self.cube.is_none() {
             self.cube = Some(self.cube(device, queue));

@@ -1454,8 +1454,10 @@ impl PackScreen {
         };
         // Modal and opaque: vanilla's own menu background tiled over the
         // whole screen, then a wash, so none of the pack lists shows through.
-        d::sprite(out, "gui/menu_background", 0, 0, self.width, self.height);
-        d::fill(out, 0, 0, self.width, self.height, PANEL);
+        if !crate::ui::vr_no_background() {
+            d::sprite(out, "gui/menu_background", 0, 0, self.width, self.height);
+            d::fill(out, 0, 0, self.width, self.height, PANEL);
+        }
         // The sidebar of filters, and the bar across the top.
         d::fill(out, 0, 0, SIDEBAR_W, self.height, SIDEBAR_BG);
         d::fill(out, 0, 0, self.width, TOPBAR_H, SIDEBAR_BG);

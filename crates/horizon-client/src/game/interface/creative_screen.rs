@@ -170,6 +170,7 @@ impl Game<'_> {
         if CREATIVE_SHIFT.get() == 0.0 {
             self.render_transparent_background("creative", batch);
             self.draw_creative_window(batch, false);
+            self.draw_vr_quick_actions(batch);
             self.draw_carried(batch);
             self.draw_creative_tooltips(batch);
             return;
@@ -181,6 +182,7 @@ impl Game<'_> {
         self.draw_creative_window(batch, !on_panel);
         self.bedrock_show(on_panel, batch.width);
         self.draw_creative_window(batch, on_panel);
+        self.draw_vr_quick_actions(batch);
         self.draw_carried(batch);
         self.draw_creative_tooltips(batch);
     }
@@ -603,6 +605,10 @@ impl Game<'_> {
         );
     }
     pub(super) fn click_creative(&mut self, right: bool) {
+        if self.vr_quick_action_click(right) {
+            self.inv_clicks.skip_release();
+            return;
+        }
         if self.mod_browser_press(right) {
             return;
         }

@@ -6349,8 +6349,8 @@ impl Renderer {
             let mut out = [0.0f32; 8];
             out[..3].copy_from_slice(&start);
             out[3..6].copy_from_slice(&end);
-            // ARGB: bright warm orange, opaque so it stays visible on light and dark UI.
-            out[6] = f32::from_bits(0xffff_8a_2b);
+            // ARGB: white, slightly translucent so it reads over bright and dark scenes.
+            out[6] = f32::from_bits(0xbfff_ffff);
             out[7] = 4.0;
             out
         });
@@ -7913,11 +7913,11 @@ impl Renderer {
         self.world_post.antialias = antialias && !taa;
         self.world_post.taa = taa;
         self.world_post.upscale = if taa { upscale.clamp(1.0, 4.0) } else { 1.0 };
-        // VR eyes draw straight to the swapchain texture at native scale: no resolution
-        // scale, TAA/FXAA or upscale.
+        // VR eyes render at native scale into the eye target; per-eye TAA history is not
+        // available, so fall back to FXAA there to stop distant edges/textures shimmering.
         if self.vr {
             self.world_post.scale = 1.0;
-            self.world_post.antialias = false;
+            self.world_post.antialias = antialias || taa;
             self.world_post.taa = false;
             self.world_post.upscale = 1.0;
         }
@@ -9634,14 +9634,28 @@ impl Renderer {
         );
         let jittered = jitter * view_proj;
         if frame.title {
-            self.panorama.prepare(
-                &self.device,
-                &self.queue,
-                self.config.width,
-                self.config.height,
-                frame.yaw,
-                frame.pitch,
-            );
+            if self.vr && self.vr_eye.is_some() {
+                // Stereo VR title/loading panorama: use this eye's own rotation and
+                // asymmetric projection (no translation: the panorama is at infinity).
+                // Rz(PI) maps the cube's local axes onto the game's camera-relative world
+                // axes, preserving the flat projection's screen orientation.
+                let mut eye_view = views.primary().view;
+                eye_view.w_axis = glam::Vec4::W;
+                let pano_view_proj = views.primary().projection
+                    * eye_view
+                    * glam::Mat4::from_rotation_z(std::f32::consts::PI);
+                self.panorama
+                    .prepare_view(&self.device, &self.queue, pano_view_proj);
+            } else {
+                self.panorama.prepare(
+                    &self.device,
+                    &self.queue,
+                    self.config.width,
+                    self.config.height,
+                    frame.yaw,
+                    frame.pitch,
+                );
+            }
         } else {
             self.panorama.release();
         }

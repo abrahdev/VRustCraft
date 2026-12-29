@@ -189,19 +189,28 @@ pub fn ui_laser_input(
     modifiers: PointerModifiers,
 ) -> LaserInput {
     let active = active_aim_pose(poses);
-    let hand = active.map_or(VrHand::Right, |(hand, _)| hand);
     let aim = active.map_or_else(invalid_ui_pose, |(_, pose)| pose);
     let analog = |value: f32, pressed: bool| if pressed { value.max(1.0) } else { value };
+    // Vivecraft's Oculus Touch GUI bindings: right trigger = left click, A = right click,
+    // right grip = middle click, left grip = Shift, right stick = scroll.
     let trigger = analog(
-        frame.trigger(hand),
-        frame.is_pressed(hand, VrButton::Trigger),
+        frame.trigger(VrHand::Right),
+        frame.is_pressed(VrHand::Right, VrButton::Trigger),
     );
-    let secondary = analog(frame.grip(hand), frame.is_pressed(hand, VrButton::Grip));
-    let middle = if frame.is_pressed(hand, VrButton::StickClick) {
+    let secondary = if frame.is_pressed(VrHand::Right, VrButton::A) {
         1.0
     } else {
         0.0
     };
+    let middle = analog(
+        frame.grip(VrHand::Right),
+        frame.is_pressed(VrHand::Right, VrButton::Grip),
+    );
+    let shift = frame.is_pressed(VrHand::Left, VrButton::Grip) || frame.grip(VrHand::Left) >= 0.5;
+    let mut modifiers = modifiers;
+    if shift {
+        modifiers.shift = true;
+    }
     let stick_y = if frame.right_stick[1].is_finite() {
         frame.right_stick[1]
     } else {
@@ -433,6 +442,8 @@ pub const TAP_NAV_UP: u16 = 1 << 5;
 pub const TAP_NAV_DOWN: u16 = 1 << 6;
 pub const TAP_NAV_LEFT: u16 = 1 << 7;
 pub const TAP_NAV_RIGHT: u16 = 1 << 8;
+pub const TAP_HOTBAR_NEXT: u16 = 1 << 9;
+pub const TAP_HOTBAR_PREV: u16 = 1 << 10;
 
 /// Desired control state for one rendered frame, before the game adapter emits transitions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -518,11 +529,19 @@ impl VrControlState {
         if !playing {
             self.sneak_latched = false;
             self.sprint_latched = false;
-            if input.just_pressed(GameAction::Jump) || input.just_pressed(GameAction::Attack) {
+            // A (Use) and right trigger (Attack) confirm; B (Radial) and stick click (Sneak)
+            // go back; X (Inventory) toggles the inventory screen.
+            if input.just_pressed(GameAction::Use)
+                || input.just_pressed(GameAction::Attack)
+                || input.just_pressed(GameAction::Jump)
+            {
                 out.taps |= TAP_CONFIRM;
             }
-            if input.just_pressed(GameAction::Sneak) {
+            if input.just_pressed(GameAction::Radial) || input.just_pressed(GameAction::Sneak) {
                 out.taps |= TAP_BACK;
+            }
+            if input.just_pressed(GameAction::Inventory) {
+                out.taps |= TAP_INVENTORY;
             }
             let direction = menu_direction(input, config);
             if direction != self.menu_nav {
@@ -539,6 +558,7 @@ impl VrControlState {
         }
         self.menu_nav = (0, 0);
         let [strafe, forward] = input.move_vector(&config.input);
+        let raw = config.input.raw_movement_axes(input.frame());
         if forward > 0.25 {
             out.keys |= KEY_FORWARD;
         }
@@ -551,14 +571,21 @@ impl VrControlState {
         if strafe < -0.25 {
             out.keys |= KEY_LEFT;
         }
+        // Vivecraft's Move Forward fallback: while teleport is disabled, the teleport
+        // trigger walks forward; auto-sprint engages at the configured raw forward axis.
+        if input.is_held(GameAction::Teleport) && !config.comfort.teleport {
+            out.keys |= KEY_FORWARD;
+        }
+        let auto_sprint =
+            config.locomotion.auto_sprint && raw[1] >= config.locomotion.sprint_threshold;
         let sprint = if game_toggle_sprint {
             if input.just_pressed(GameAction::Sprint) {
                 self.sprint_latched = !self.sprint_latched;
             }
-            self.sprint_latched
+            self.sprint_latched || auto_sprint
         } else {
             self.sprint_latched = false;
-            input.is_held(GameAction::Sprint)
+            input.is_held(GameAction::Sprint) || auto_sprint
         };
         if sprint {
             out.keys |= KEY_SPRINT;
@@ -588,6 +615,12 @@ impl VrControlState {
         }
         if input.just_pressed(GameAction::Drop) {
             out.taps |= TAP_DROP;
+        }
+        if input.just_pressed(GameAction::HotbarNext) {
+            out.taps |= TAP_HOTBAR_NEXT;
+        }
+        if input.just_pressed(GameAction::HotbarPrev) {
+            out.taps |= TAP_HOTBAR_PREV;
         }
         out
     }
@@ -725,60 +758,81 @@ mod tests {
             &config,
             VrInputFrame::default().with_pressed(VrHand::Right, horizon_xr::VrButton::A),
         );
-        assert!(state.just_pressed(GameAction::Jump));
+        assert!(state.just_pressed(GameAction::Use));
         state.reset();
-        assert!(!state.is_held(GameAction::Jump));
+        assert!(!state.is_held(GameAction::Use));
         assert_eq!(state.held(), 0);
     }
 
     #[test]
-    fn control_state_maps_move_buttons_and_taps() {
+    fn control_state_maps_vivecraft_touch_defaults() {
         let config = VrConfig::default();
         let mut state = VrControlState::new();
         let mut input = VrInputState::new();
-        // Left stick full forward, right trigger attack, left trigger use, left grip sprint,
-        // A jump, Y inventory, X drop, Menu pause.
+        // Left stick full forward (auto-sprint), right trigger attack, A use, left stick click
+        // jump, grips hotbar prev/next, X inventory, Y pause.
         let mut frame = VrInputFrame {
             left_stick: [0.0, 1.0],
             right_trigger: 1.0,
-            left_trigger: 1.0,
             left_grip: 1.0,
+            right_grip: 1.0,
             ..Default::default()
         };
         frame.set_pressed(VrHand::Right, VrButton::A, true);
-        frame.set_pressed(VrHand::Left, VrButton::Y, true);
+        frame.set_pressed(VrHand::Left, VrButton::StickClick, true);
         frame.set_pressed(VrHand::Left, VrButton::X, true);
-        frame.set_pressed(VrHand::Left, VrButton::Menu, true);
+        frame.set_pressed(VrHand::Left, VrButton::Y, true);
         input.update(&config.input, frame);
         let out = state.next(&input, &config, false, true);
         assert!(out.keys & KEY_FORWARD != 0, "forward {:#x}", out.keys);
         assert!(out.keys & KEY_BACK == 0);
         assert!(out.keys & KEY_JUMP != 0);
-        assert!(out.keys & KEY_SPRINT != 0);
+        assert!(out.keys & KEY_SPRINT != 0, "auto sprint");
         assert_eq!(out.mouse, MOUSE_ATTACK | MOUSE_USE);
-        assert_eq!(out.taps, TAP_INVENTORY | TAP_DROP | TAP_PAUSE);
+        assert_eq!(
+            out.taps,
+            TAP_INVENTORY | TAP_PAUSE | TAP_HOTBAR_NEXT | TAP_HOTBAR_PREV
+        );
         // Held controls stay held with no taps next frame.
         input.update(
             &config.input,
             VrInputFrame {
                 left_stick: [0.0, 1.0],
                 right_trigger: 1.0,
-                left_trigger: 1.0,
                 left_grip: 1.0,
+                right_grip: 1.0,
                 ..Default::default()
             },
         );
         let out = state.next(&input, &config, false, true);
         assert_eq!(out.taps, 0);
-        assert!(out.mouse == MOUSE_ATTACK | MOUSE_USE);
+        assert_eq!(out.mouse, MOUSE_ATTACK);
         assert!(out.keys & KEY_JUMP == 0);
+        assert!(out.keys & KEY_SPRINT != 0);
+
+        // Left trigger (Teleport) walks forward when teleport is disabled (Vivecraft
+        // fallback), and does not push the player when teleport is enabled.
+        let mut input = VrInputState::new();
+        input.update(
+            &config.input,
+            VrInputFrame {
+                left_trigger: 1.0,
+                ..Default::default()
+            },
+        );
+        let out = state.next(&input, &config, false, true);
+        assert!(out.keys & KEY_FORWARD != 0);
+        let mut teleport = config.clone();
+        teleport.comfort.teleport = true;
+        let out = state.next(&input, &teleport, false, true);
+        assert!(out.keys & KEY_FORWARD == 0);
     }
 
     #[test]
     fn sneak_has_one_owner_and_resets_consistently() {
         let config = VrConfig::default();
         let mut input = VrInputState::new();
-        let b_down = VrInputFrame::default().with_pressed(VrHand::Right, VrButton::B);
+        let b_down = VrInputFrame::default().with_pressed(VrHand::Right, VrButton::StickClick);
         // InputConfig::sneak_toggle is on by default; with the game's toggle_crouch off our
         // latch owns it as a coherent held state (release doesn't cancel it, second press does).
         let mut state = VrControlState::new();
@@ -819,7 +873,8 @@ mod tests {
 
     #[test]
     fn sprint_toggle_latches_and_resets_coherently() {
-        let config = VrConfig::default();
+        let mut config = VrConfig::default();
+        config.input.bindings.left_grip = Some(GameAction::Sprint);
         let mut input = VrInputState::new();
         let mut state = VrControlState::new();
         let hold = VrInputFrame {
@@ -959,12 +1014,15 @@ mod tests {
         input.update(&config.input, VrInputFrame::default());
         let _ = state.next(&input, &config, false, false);
 
-        // A (Jump) and right trigger (Attack) confirm; B (Sneak) goes back.
+        // A (Use) and right trigger (Attack) confirm; B (Radial) goes back; X toggles the
+        // inventory.
         input.update(
             &config.input,
             VrInputFrame::default().with_pressed(VrHand::Right, VrButton::A),
         );
         assert_eq!(state.next(&input, &config, false, false).taps, TAP_CONFIRM);
+        input.update(&config.input, VrInputFrame::default());
+        let _ = state.next(&input, &config, false, false);
         input.update(
             &config.input,
             VrInputFrame {
@@ -973,11 +1031,23 @@ mod tests {
             },
         );
         assert_eq!(state.next(&input, &config, false, false).taps, TAP_CONFIRM);
+        input.update(&config.input, VrInputFrame::default());
+        let _ = state.next(&input, &config, false, false);
         input.update(
             &config.input,
             VrInputFrame::default().with_pressed(VrHand::Right, VrButton::B),
         );
         assert_eq!(state.next(&input, &config, false, false).taps, TAP_BACK);
+        input.update(&config.input, VrInputFrame::default());
+        let _ = state.next(&input, &config, false, false);
+        input.update(
+            &config.input,
+            VrInputFrame::default().with_pressed(VrHand::Left, VrButton::X),
+        );
+        assert_eq!(
+            state.next(&input, &config, false, false).taps,
+            TAP_INVENTORY
+        );
         // In gameplay the same buttons keep their gameplay roles.
         input.update(
             &config.input,
@@ -985,7 +1055,7 @@ mod tests {
         );
         let out = state.next(&input, &config, false, true);
         assert_eq!(out.taps, 0);
-        assert!(out.keys & KEY_JUMP != 0);
+        assert!(out.mouse & MOUSE_USE != 0);
     }
 
     #[test]
@@ -1044,7 +1114,7 @@ mod tests {
     }
 
     #[test]
-    fn ui_laser_input_uses_active_hand_and_controls() {
+    fn ui_laser_input_uses_vivecraft_gui_controls() {
         let left_aim = HandPose::new(Vec3::new(-0.2, 1.0, -0.5), Quat::IDENTITY);
         let right_aim = HandPose::new(Vec3::new(0.2, 1.0, -0.5), Quat::IDENTITY);
         let poses = HandPoses {
@@ -1054,19 +1124,28 @@ mod tests {
         let mut frame = VrInputFrame {
             right_trigger: 0.75,
             right_grip: 0.5,
+            left_grip: 0.8,
             right_stick: [0.0, 1.0],
             ..Default::default()
         }
-        .with_pressed(VrHand::Right, VrButton::StickClick);
+        .with_pressed(VrHand::Right, VrButton::A);
         let input = ui_laser_input(&frame, &poses, PointerModifiers::CTRL);
         assert_eq!(input.aim.position, right_aim.position);
         assert!((input.trigger - 0.75).abs() < 1e-6);
-        assert!((input.secondary - 0.5).abs() < 1e-6);
-        assert_eq!(input.middle, 1.0);
+        assert_eq!(input.secondary, 1.0, "A = right click");
+        assert!(
+            (input.middle - 0.5).abs() < 1e-6,
+            "right grip = middle click"
+        );
         assert!(input.scroll > 0.0 && input.scroll <= 0.1);
-        assert_eq!(input.modifiers, PointerModifiers::CTRL);
+        assert_eq!(
+            input.modifiers,
+            PointerModifiers::new(true, true, false),
+            "left grip = Shift"
+        );
 
-        // A digital button press counts as full analog even with zero analog value.
+        // A digital trigger press counts as full analog even with zero analog value.
+        frame.right_trigger = 0.0;
         frame.set_pressed(VrHand::Right, VrButton::Trigger, true);
         let input = ui_laser_input(&frame, &poses, PointerModifiers::NONE);
         assert_eq!(input.trigger, 1.0);
@@ -1076,11 +1155,8 @@ mod tests {
             aim: [left_aim, HandPose::INVALID],
             grip: [HandPose::INVALID, HandPose::INVALID],
         };
-        frame.right_trigger = 0.9;
-        frame.left_trigger = 0.2;
         let input = ui_laser_input(&frame, &left_only, PointerModifiers::NONE);
         assert_eq!(input.aim.position, left_aim.position);
-        assert!((input.trigger - 0.2).abs() < 1e-6);
         let none = HandPoses::EMPTY;
         let input = ui_laser_input(&VrInputFrame::default(), &none, PointerModifiers::NONE);
         assert!(!input.aim.position.is_finite());
@@ -1211,11 +1287,14 @@ mod tests {
             ..LaserConfig::default()
         })
         .unwrap();
-        // Aim from the head origin along -Z at the head-locked panel 1.5 m ahead.
+        // Aim from the head origin at the lowered head-locked panel's centre (1.5 m ahead,
+        // 0.12 m below eye level).
+        let panels = crate::vr::frame::VR_UI_QUAD_OFFSET;
+        let aim_orientation = Quat::from_rotation_x((panels[1] / -panels[2]).atan());
         let poses = HandPoses {
             aim: [
                 HandPose::INVALID,
-                HandPose::new(Vec3::new(0.0, 1.6, 0.0), Quat::IDENTITY),
+                HandPose::new(Vec3::new(0.0, 1.6, 0.0), aim_orientation),
             ],
             grip: [HandPose::INVALID; 2],
         };

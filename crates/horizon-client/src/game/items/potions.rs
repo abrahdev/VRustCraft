@@ -751,6 +751,9 @@ impl Game<'_> {
                 let Some(eye) = self.eye_position() else {
                     return Ok(true);
                 };
+                let Some((spawn, (shot_yaw, shot_pitch))) = self.projectile_origin_rotation() else {
+                    return Ok(true);
+                };
                 let pitch = 0.4 / (self.world.random.next_float() * 0.4 + 0.8);
                 let (sound, power) = match &*stack.item {
                     "minecraft:splash_potion" => ("minecraft:entity.splash_potion.throw", 0.5),
@@ -768,10 +771,9 @@ impl Game<'_> {
                     count: 1,
                     ..stack.clone()
                 };
-                let mut shot =
-                    thrown_projectile(one, Vec3::new(eye[0], eye[1] - 0.1, eye[2]), true);
+                let mut shot = thrown_projectile(one, Vec3::new(spawn[0], spawn[1], spawn[2]), true);
                 shot.shoot_from_rotation(
-                    self.pitch, self.yaw, -20.0, power, 1.0, velocity, on_ground,
+                    shot_pitch, shot_yaw, -20.0, power, 1.0, velocity, on_ground,
                 );
                 shot.guest = self.lan_acting;
                 self.add_projectile(shot);

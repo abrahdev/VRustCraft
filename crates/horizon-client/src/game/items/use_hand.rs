@@ -851,8 +851,12 @@ impl Game<'_> {
         let Some(eye) = self.eye_position() else {
             return;
         };
-        // BowItem.shootProjectile: shootFromRotation(power * 3, inaccuracy 1).
-        let p = Vec3::new(eye[0], eye[1] - 0.1, eye[2]);
+        // BowItem.shootProjectile: shootFromRotation(power * 3, inaccuracy 1), along the
+        // VR controller aim when present.
+        let Some((origin, (shot_yaw, shot_pitch))) = self.projectile_origin_rotation() else {
+            return;
+        };
+        let p = Vec3::new(origin[0], origin[1], origin[2]);
         let ammo = ammo.stack;
         let (power_bonus, infinity) = self.bow_enchantments(&ammo.item);
         let effect = dispenser::tipped_effect(&ammo).or_else(|| {
@@ -883,8 +887,8 @@ impl Game<'_> {
             (self.known_player_movement(), pl.ground.on_ground)
         });
         arrow.shoot_from_rotation(
-            self.pitch,
-            self.yaw,
+            shot_pitch,
+            shot_yaw,
             0.0,
             power * 3.0,
             1.0,

@@ -132,6 +132,9 @@ impl Game<'_> {
     /// behind an in-game screen (inventory, containers, creative, books, signs, editors),
     /// giving native mods a chance to suppress it (`Flow::Cancel`) or apply menu blur / tiled background.
     pub(super) fn render_transparent_background(&self, screen: &str, batch: &mut HudBatch) {
+        if horizon_client::ui::vr_no_background() {
+            return;
+        }
         let mut canceled = false;
         self.native_screen_transparent_background(screen, batch, &mut canceled);
         if !canceled {

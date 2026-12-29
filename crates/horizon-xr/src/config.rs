@@ -441,14 +441,67 @@ impl ComfortConfig {
     }
 }
 
+/// Where the gameplay HUD (hotbar, health, hunger, XP) is displayed in VR.
+///
+/// Vivecraft's standing default is `Wrist` (the inner left forearm); seated mode uses `Head`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HudLockMode {
+    /// Attached to the off hand / left forearm (Vivecraft's Wrist HUD).
+    #[default]
+    Wrist,
+    /// Fixed in front of the view.
+    Head,
+}
+
+/// How the VR player arm models are anchored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmMode {
+    /// Free forearms attached to and following only the controllers (default).
+    #[default]
+    Forearm,
+    /// Full arms oriented from the player's shoulder to the tracked controller.
+    Shoulder,
+}
+
+/// Where an open menu/inventory interface sits in VR.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiMode {
+    /// Attached to the tracked left forearm/hand (default, like the wrist HUD).
+    #[default]
+    Forearm,
+    /// Floating in front of the player where the screen was opened; stays fixed as the
+    /// head moves.
+    Fixed,
+    /// Floating in front of the player and following the head every frame.
+    Head,
+}
+
 /// The complete persistent VR configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VrConfig {
-    /// Per-eye render target scale, `0.5..=1.0` (default `0.8`).
+    /// Arm rendering mode: free controller forearms (default) or shoulder-anchored arms.
+    pub arm_mode: ArmMode,
+    /// Menu/inventory placement: left forearm (default), fixed floating or head-following.
+    pub ui_mode: UiMode,
+    /// Draw the player's own body model in first-person VR (head and arms are left out).
+    pub show_body: bool,
+    /// Per-eye render target scale relative to the OpenXR runtime's recommended resolution,
+    /// `0.5..=1.5` (default `1.0`, native; above `1.0` supersamples to reduce aliasing).
     pub eye_resolution_scale: f32,
-    /// Headset refresh rate in Hz; supports `72` (default) and `90`.
+    /// Headset refresh rate in Hz; supports `72` and `90` (default `90`).
     pub refresh_hz: u32,
+    /// Whether the player explicitly chose the refresh rate in settings (an older saved
+    /// profile without this flag migrates its old 72 Hz default to 90 Hz once).
+    pub refresh_hz_chosen: bool,
+    /// World size in world blocks per physical stage metre (`VRSettings.worldScale`),
+    /// `0.1..=20.0` (default `1.0`).
+    pub world_scale: f32,
+    /// Gameplay HUD placement: `wrist` (default, standing) or `head`.
+    pub hud_lock: HudLockMode,
     /// Chunk render distance for VR, `2..=32` (default `6`).
     pub render_distance_chunks: u32,
     pub comfort: ComfortConfig,
@@ -465,8 +518,14 @@ pub struct VrConfig {
 impl Default for VrConfig {
     fn default() -> Self {
         Self {
-            eye_resolution_scale: 0.8,
-            refresh_hz: 72,
+            arm_mode: ArmMode::Forearm,
+            ui_mode: UiMode::Forearm,
+            show_body: true,
+            eye_resolution_scale: 1.0,
+            refresh_hz: 90,
+            refresh_hz_chosen: false,
+            world_scale: 1.0,
+            hud_lock: HudLockMode::Wrist,
             render_distance_chunks: 6,
             comfort: ComfortConfig::default(),
             foveation_level: 0,
@@ -480,9 +539,18 @@ impl Default for VrConfig {
 impl VrConfig {
     /// Clamps every numeric field into its supported range and repairs non-finite values.
     pub fn sanitize(&mut self) {
-        self.eye_resolution_scale = sanitize_range(self.eye_resolution_scale, 0.8, 0.5, 1.0);
+        self.eye_resolution_scale = sanitize_range(self.eye_resolution_scale, 1.0, 0.5, 1.5);
         // Only 72 and 90 Hz are offered; snap anything else to the nearest supported mode.
-        self.refresh_hz = if self.refresh_hz >= 81 { 90 } else { 72 };
+        // Old profiles saved the old 72 Hz default before this flag existed: raise that
+        // default to 90 Hz unless the player picked 72 explicitly.
+        self.refresh_hz = if !self.refresh_hz_chosen {
+            90
+        } else if self.refresh_hz >= 81 {
+            90
+        } else {
+            72
+        };
+        self.world_scale = sanitize_range(self.world_scale, 1.0, 0.1, 20.0);
         self.render_distance_chunks = self.render_distance_chunks.clamp(2, 32);
         self.comfort.sanitize();
         self.foveation_level = self.foveation_level.min(3);
@@ -588,8 +656,13 @@ mod tests {
     #[test]
     fn defaults_match_the_vr_profile() {
         let config = VrConfig::default();
-        assert_eq!(config.eye_resolution_scale, 0.8);
-        assert_eq!(config.refresh_hz, 72);
+        assert_eq!(config.arm_mode, ArmMode::Forearm);
+        assert_eq!(config.ui_mode, UiMode::Forearm);
+        assert!(config.show_body);
+        assert_eq!(config.eye_resolution_scale, 1.0);
+        assert_eq!(config.refresh_hz, 90);
+        assert_eq!(config.world_scale, 1.0);
+        assert_eq!(config.hud_lock, HudLockMode::Wrist);
         assert_eq!(config.render_distance_chunks, 6);
         assert_eq!(config.foveation_level, 0);
         assert_eq!(config.display_mode, "vr");
@@ -645,13 +718,21 @@ mod tests {
         assert_eq!(partial.refresh_hz, 90);
         assert!(partial.comfort.smooth_turn);
         assert_eq!(partial.comfort.snap_turn_degrees, 45.0);
-        assert_eq!(partial.eye_resolution_scale, 0.8);
+        assert_eq!(partial.eye_resolution_scale, 1.0);
+        assert_eq!(partial.arm_mode, ArmMode::Forearm);
+        assert_eq!(partial.ui_mode, UiMode::Forearm);
+        assert!(partial.show_body);
+        assert_eq!(partial.world_scale, 1.0);
+        assert_eq!(partial.hud_lock, HudLockMode::Wrist);
         assert_eq!(partial.display_mode, "vr");
 
         let clamped = VrConfig::parse(
             r#"{
                 "eye_resolution_scale": 2.0,
                 "refresh_hz": 60,
+                "refresh_hz_chosen": true,
+                "world_scale": 100.0,
+                "hud_lock": "head",
                 "render_distance_chunks": 0,
                 "foveation_level": 9,
                 "comfort": {
@@ -690,8 +771,10 @@ mod tests {
             }"#,
         )
         .expect("valid clamped config");
-        assert_eq!(clamped.eye_resolution_scale, 1.0);
+        assert_eq!(clamped.eye_resolution_scale, 1.5);
         assert_eq!(clamped.refresh_hz, 72);
+        assert_eq!(clamped.world_scale, 20.0);
+        assert_eq!(clamped.hud_lock, HudLockMode::Head);
         assert_eq!(clamped.render_distance_chunks, 2);
         assert_eq!(clamped.foveation_level, 3);
         assert_eq!(clamped.comfort.snap_turn_degrees, 180.0);
@@ -759,7 +842,7 @@ mod tests {
         );
         assert_eq!(
             config.input.bindings.b,
-            Some(crate::input::GameAction::Sneak)
+            Some(crate::input::GameAction::Radial)
         );
         assert_eq!(
             config.input.action_bits(
@@ -839,8 +922,14 @@ mod tests {
             ..LocomotionConfig::default()
         };
         let config = VrConfig {
+            arm_mode: ArmMode::Shoulder,
+            ui_mode: UiMode::Head,
+            show_body: false,
             eye_resolution_scale: 0.65,
             refresh_hz: 90,
+            refresh_hz_chosen: true,
+            world_scale: 1.25,
+            hud_lock: HudLockMode::Head,
             render_distance_chunks: 10,
             foveation_level: 2,
             comfort,
@@ -1340,7 +1429,7 @@ mod tests {
         );
         assert_eq!(
             config.input.bindings.left_stick_click,
-            Some(crate::input::GameAction::Teleport)
+            Some(crate::input::GameAction::Jump)
         );
         assert_eq!(
             config.input.bindings.both_stick_clicks,

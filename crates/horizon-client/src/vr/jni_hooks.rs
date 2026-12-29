@@ -523,6 +523,40 @@ mod imp {
         }
     }
 
+    /// `Context.getExternalFilesDir(null)`: the app's own folder on shared storage
+    /// (`Android/data/<package>/files`), writable without a storage permission. The import
+    /// inbox lives inside it so packs/mods can be copied over USB or `adb push`.
+    pub(crate) fn external_files_dir(
+        env: &mut JNIEnv<'_>,
+        activity: &JObject<'_>,
+    ) -> Option<PathBuf> {
+        let result = (|| -> Result<Option<String>, Fail> {
+            let file = env
+                .call_method(
+                    activity,
+                    "getExternalFilesDir",
+                    "(Ljava/lang/String;)Ljava/io/File;",
+                    &[JValue::Object(&JObject::null())],
+                )?
+                .l()?;
+            if file.is_null() {
+                return Ok(None);
+            }
+            let path = env
+                .call_method(&file, "getAbsolutePath", "()Ljava/lang/String;", &[])?
+                .l()?;
+            if path.is_null() {
+                return Ok(None);
+            }
+            let path = JString::from(path);
+            Ok(Some(String::from(env.get_string(&path)?)))
+        })();
+        match finish(env, result, "external files dir") {
+            Ok(Some(dir)) if !dir.is_empty() => Some(PathBuf::from(dir)),
+            _ => None,
+        }
+    }
+
     /// Resolve the app's active network DNS servers with framework `ConnectivityManager`/
     /// `LinkProperties`/`InetAddress`. Without `ACCESS_NETWORK_STATE` the call throws and this
     /// returns an empty list (SRV lookups then fall back to the system resolver).
@@ -964,8 +998,8 @@ mod imp {
 
 #[cfg(target_os = "android")]
 pub(crate) use imp::{
-    app_version, clipboard_get, clipboard_set, dns_servers, keep_screen_on, library_dir,
-    max_refresh_rate, open_link, open_secret, pad_name, pad_vendor, seal_secret,
+    app_version, clipboard_get, clipboard_set, dns_servers, external_files_dir, keep_screen_on,
+    library_dir, max_refresh_rate, open_link, open_secret, pad_name, pad_vendor, seal_secret,
 };
 
 #[cfg(test)]

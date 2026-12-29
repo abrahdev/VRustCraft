@@ -213,7 +213,144 @@ impl Game<'_> {
     pub(super) fn open_options(&mut self, from_title: bool) {
         self.open_options_at(from_title, Page::Main);
     }
+    /// Snapshot of the live VR configuration for Horizon Settings' VR section.
+    pub(crate) fn vr_options_view(&self) -> horizon_client::options_ui::VrOptions {
+        let config = &self.vr_config;
+        horizon_client::options_ui::VrOptions {
+            eye_resolution_scale: config.eye_resolution_scale,
+            world_scale: config.world_scale,
+            hud_lock_wrist: config.hud_lock == horizon_xr::HudLockMode::Wrist,
+            seated: config.comfort.mode.is_seated(),
+            standing_eye_height: config.comfort.standing_eye_height,
+            auto_sprint: config.locomotion.auto_sprint,
+            snap_turn_degrees: config.comfort.snap_turn_degrees,
+            smooth_turn: config.comfort.smooth_turn,
+            arm_mode_shoulder: config.arm_mode == horizon_xr::ArmMode::Shoulder,
+            ui_mode: match config.ui_mode {
+                horizon_xr::UiMode::Forearm => 0,
+                horizon_xr::UiMode::Fixed => 1,
+                horizon_xr::UiMode::Head => 2,
+            },
+            show_body: config.show_body,
+            refresh_hz: config.refresh_hz,
+        }
+    }
+
+    /// Cycle VR setting `index` (the row clicked on Horizon Settings), persist `vr.json`, and
+    /// refresh the displayed values. The VR frame loop picks up the new configuration live.
+    pub(crate) fn vr_option_cycle(&mut self, index: u8) {
+        let cycle = |values: &[f32], current: f32| -> f32 {
+            let position = values
+                .iter()
+                .position(|value| (*value - current).abs() < 1.0e-4)
+                .map_or(0, |position| (position + 1) % values.len());
+            values[position]
+        };
+        let config = &mut self.vr_config;
+        match index {
+            0 => {
+                config.eye_resolution_scale =
+                    cycle(&[0.75, 1.0, 1.25, 1.5], config.eye_resolution_scale);
+            }
+            1 => {
+                config.world_scale = cycle(
+                    &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0],
+                    config.world_scale,
+                );
+            }
+            2 => {
+                config.hud_lock = match config.hud_lock {
+                    horizon_xr::HudLockMode::Wrist => horizon_xr::HudLockMode::Head,
+                    horizon_xr::HudLockMode::Head => horizon_xr::HudLockMode::Wrist,
+                };
+            }
+            3 => {
+                config.comfort.mode = if config.comfort.mode.is_seated() {
+                    horizon_xr::ComfortMode::Standing
+                } else {
+                    horizon_xr::ComfortMode::Seated
+                };
+            }
+            4 => {
+                let height = cycle(
+                    &[1.4, 1.5, 1.52, 1.62, 1.7, 1.8, 1.9, 2.0],
+                    config.comfort.standing_eye_height,
+                );
+                config.comfort.standing_eye_height = height;
+                config.comfort.manual_calibration = Some(height);
+            }
+            5 => config.locomotion.auto_sprint = !config.locomotion.auto_sprint,
+            6 => {
+                let steps = [
+                    (10.0, false),
+                    (36.0, false),
+                    (45.0, false),
+                    (90.0, false),
+                    (180.0, false),
+                    (45.0, true),
+                ];
+                let position = steps
+                    .iter()
+                    .position(|(degrees, smooth)| {
+                        (*smooth == config.comfort.smooth_turn)
+                            && (*smooth
+                                || (config.comfort.snap_turn_degrees - degrees).abs() < 0.5)
+                    })
+                    .map_or(0, |position| (position + 1) % steps.len());
+                let (degrees, smooth) = steps[position];
+                config.comfort.snap_turn_degrees = degrees;
+                config.comfort.smooth_turn = smooth;
+            }
+            7 => {
+                config.arm_mode = match config.arm_mode {
+                    horizon_xr::ArmMode::Forearm => horizon_xr::ArmMode::Shoulder,
+                    horizon_xr::ArmMode::Shoulder => horizon_xr::ArmMode::Forearm,
+                };
+            }
+            8 => {
+                config.ui_mode = match config.ui_mode {
+                    horizon_xr::UiMode::Forearm => horizon_xr::UiMode::Fixed,
+                    horizon_xr::UiMode::Fixed => horizon_xr::UiMode::Head,
+                    horizon_xr::UiMode::Head => horizon_xr::UiMode::Forearm,
+                };
+            }
+            9 => config.show_body = !config.show_body,
+            10 => {
+                config.refresh_hz = if config.refresh_hz >= 81 { 72 } else { 90 };
+                config.refresh_hz_chosen = true;
+            }
+            _ => return,
+        }
+        config.sanitize();
+        let path = std::env::current_dir()
+            .unwrap_or_default()
+            .join("vr.json");
+        if let Err(error) = config.save(&path) {
+            log::warn!("VR: could not save {}: {error}", path.display());
+        }
+        self.ui.options.vr = self.vr_options_view();
+        log::info!(
+            "VR settings: resolution {:.2}, world_scale {:.2}, hud {:?}, seated {}, height {:.2}, auto_sprint {}, snap {} / smooth {}",
+            self.vr_config.eye_resolution_scale,
+            self.vr_config.world_scale,
+            self.vr_config.hud_lock,
+            self.vr_config.comfort.mode.is_seated(),
+            self.vr_config.comfort.standing_eye_height,
+            self.vr_config.locomotion.auto_sprint,
+            self.vr_config.comfort.snap_turn_degrees,
+            self.vr_config.comfort.smooth_turn
+        );
+        log::info!(
+            "VR settings: arm mode {:?}, ui mode {:?}, show body {}, refresh {} Hz",
+            self.vr_config.arm_mode,
+            self.vr_config.ui_mode,
+            self.vr_config.show_body,
+            self.vr_config.refresh_hz
+        );
+    }
+
     pub(super) fn open_options_at(&mut self, from_title: bool, page: Page) {
+        self.ui.options.vr = self.vr_options_view();
         #[cfg(target_os = "android")]
         self.mobile_options_open();
         // Gameplay keys must not stay held behind the options screen, where
@@ -484,6 +621,7 @@ impl Game<'_> {
     pub(super) fn handle_option_events(&mut self, events: Vec<Event>) -> Result<()> {
         for e in events {
             match e {
+                Event::VrCycle(index) => self.vr_option_cycle(index),
                 Event::DiagnosticsExport => self.export_diagnostics(),
                 Event::DiagnosticsOpen => self.open_diagnostics(),
                 Event::DiagnosticsRecord => self.toggle_diagnostic_recording(),

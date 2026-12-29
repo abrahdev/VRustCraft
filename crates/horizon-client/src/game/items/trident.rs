@@ -518,7 +518,7 @@ impl Game<'_> {
         let Some(stack) = self.held().cloned() else {
             return;
         };
-        let Some(eye) = self.eye_position() else {
+        let Some((spawn, (shot_yaw, shot_pitch))) = self.projectile_origin_rotation() else {
             return;
         };
         let riptide = stack.enchantment_level("minecraft:riptide");
@@ -618,7 +618,7 @@ impl Game<'_> {
         if !self.creative {
             *self.held_mut() = None;
         }
-        let start = Vec3::new(eye[0], eye[1] - 0.1, eye[2]);
+        let start = Vec3::new(spawn[0], spawn[1], spawn[2]);
         let mut projectile = horizon_client::projectiles::Projectile::new(
             horizon_client::projectiles::ProjectileKind::Snowball,
             start,
@@ -627,7 +627,7 @@ impl Game<'_> {
         let (v, on_ground) = self.player.as_ref().map_or((Vec3::ZERO, true), |p| {
             (self.known_player_movement(), p.ground.on_ground)
         });
-        projectile.shoot_from_rotation(self.pitch, self.yaw, 0.0, 2.5, 1.0, v, on_ground);
+        projectile.shoot_from_rotation(shot_pitch, shot_yaw, 0.0, 2.5, 1.0, v, on_ground);
         let id = self.take_entity_id();
         if let Some(uuid) = projectile.uuid {
             self.persist.uuids.insert(id, uuid);

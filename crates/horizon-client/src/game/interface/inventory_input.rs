@@ -113,6 +113,10 @@ impl Game<'_> {
         use horizon_client::container_screen::Target;
         use horizon_client::menu::Input;
         self.direct_craft_stop();
+        if self.vr_quick_action_click(right) {
+            self.inv_clicks.skip_release();
+            return;
+        }
         if self.mod_browser_press(right) {
             return;
         }
@@ -567,5 +571,120 @@ impl Game<'_> {
         if let Some(key) = self.container {
             self.container_changed(key);
         }
+    }
+    /// A left click on the VR quick-action bar (under the open container/creative window):
+    /// acts on the slot the laser hovered last while it moves to the button. Returns true
+    /// when the cursor is over the bar (even if the action is disabled).
+    pub(super) fn vr_quick_action_click(&mut self, right: bool) -> bool {
+        use super::inventory_slots::{VR_QUICK_ACTIONS, VrQuickAction};
+        if right {
+            return false;
+        }
+        let Some(size) = self
+            .renderer
+            .as_ref()
+            .map(|r| [r.config.width, r.config.height])
+        else {
+            return false;
+        };
+        let batch = self.interface_batch(size);
+        let Some(rects) = self.vr_quick_action_rects(&batch) else {
+            return false;
+        };
+        let (cx, cy) = self.cursor;
+        let Some((index, _)) = rects
+            .iter()
+            .enumerate()
+            .find(|(_, (x, y, w, h))| cx >= *x && cx < *x + *w && cy >= *y && cy < *y + *h)
+        else {
+            return false;
+        };
+        let action = VR_QUICK_ACTIONS[index];
+        let Some(slot) = self.vr_inv_last.0 else {
+            return true;
+        };
+        let Some(stack) = self.vr_slot_stack(slot) else {
+            return true;
+        };
+        if !action.enabled(self.creative, true) {
+            return true;
+        }
+        match action {
+            VrQuickAction::PickBlock => self.vr_quick_pick_block(slot, &stack),
+            VrQuickAction::TakeStack => {
+                // Creative item-tab display slots hold one item per cell: use QuickMove (shift
+                // click) so the cursor receives a full stack instead of a single item.
+                let input = if slot >= Creative::DISPLAY && self.creative_tab_open() {
+                    horizon_client::menu::Input::QuickMove
+                } else {
+                    horizon_client::menu::Input::Pickup
+                };
+                self.click_open_inventory(Some(slot), 0, input);
+            }
+            VrQuickAction::Duplicate => self.vr_quick_duplicate(slot),
+        }
+        if let Some(key) = self.container {
+            self.container_changed(key);
+        }
+        true
+    }
+
+    /// Pick Block on the hovered inventory slot: creative clones a full stack onto the cursor
+    /// (`keyPickItem` in the creative inventory); survival swaps a matching stack into the
+    /// selected hotbar slot (selecting the slot itself when a hotbar slot is hovered).
+    fn vr_quick_pick_block(&mut self, slot: usize, stack: &ItemStack) {
+        use horizon_client::menu::Input;
+        if self.creative {
+            self.click_open_inventory(Some(slot), 0, Input::Clone);
+            return;
+        }
+        if slot < 9 {
+            self.selected = slot;
+            return;
+        }
+        // Inventory.findSlotMatchingItem among the player's 36 slots (not container slots).
+        let found = self.slots().into_iter().find(|&other| {
+            (0..36).contains(&other)
+                && self
+                    .slot_view(other)
+                    .is_some_and(|s| s.count > 0 && s.same_item_same_components(stack))
+        });
+        let Some(found) = found else {
+            return;
+        };
+        if found < 9 {
+            self.selected = found;
+        } else if found != self.selected {
+            // pickSlot: swap the matching stack with the selected hotbar slot.
+            self.click_open_inventory(Some(found), self.selected as i32, Input::Swap);
+        }
+    }
+
+    /// Duplicate in creative: clones the hovered item as a full stack into the first empty
+    /// player inventory slot (hotbar first), or leaves it on the cursor when inventory is full.
+    fn vr_quick_duplicate(&mut self, slot: usize) {
+        use horizon_client::menu::Input;
+        if !self.creative || self.carried.is_some() {
+            return;
+        }
+        let slots = if self.creative_tab_open() { 9 } else { 36 };
+        let target = (0..slots).find(|&candidate| {
+            self.slot_view(candidate).is_none() && self.inventory[candidate].is_none()
+        });
+        self.click_open_inventory(Some(slot), 0, Input::Clone);
+        if let Some(target) = target
+            && self.carried.is_some()
+        {
+            self.try_quick_place(target);
+        }
+    }
+
+    /// Place the carried duplicate on an empty slot with a plain left click; the stack stays
+    /// on the cursor when the click is refused.
+    fn try_quick_place(&mut self, target: usize) {
+        if self.inventory.get(target).is_some_and(Option::is_some) {
+            return;
+        }
+        self.click_open_inventory(Some(target), 0, horizon_client::menu::Input::Pickup);
     }
 }

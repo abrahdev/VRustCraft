@@ -26,9 +26,9 @@ pub use comfort::{
     snap_turn_direction, teleport_arc, vignette_intensity,
 };
 pub use config::{
-    ComfortConfig, ConfigError, SMOOTH_TURN_DEGREES_PER_SECOND, SMOOTH_TURN_DEGREES_PER_TICK,
-    SNAP_TURN_DEGREES_DEFAULT, SNAP_TURN_THRESHOLD_DEFAULT, TELEPORT_MAX_DISTANCE_DEFAULT,
-    TURN_INCREMENT_OPTIONS, VrConfig,
+    ArmMode, ComfortConfig, ConfigError, HudLockMode, SMOOTH_TURN_DEGREES_PER_SECOND,
+    SMOOTH_TURN_DEGREES_PER_TICK, SNAP_TURN_DEGREES_DEFAULT, SNAP_TURN_THRESHOLD_DEFAULT,
+    TELEPORT_MAX_DISTANCE_DEFAULT, TURN_INCREMENT_OPTIONS, UiMode, VrConfig,
 };
 pub use input::{
     ActionBindings, DEFAULT_DEADZONE, DIGITAL_AXIS_THRESHOLD, Edges, GameAction, InputConfig,

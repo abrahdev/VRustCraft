@@ -103,13 +103,17 @@ pub fn load_config(home: &Path) -> VrConfig {
     match VrConfig::load_or_default(&path) {
         Ok(config) => {
             log::info!(
-                "VR config {}: display_mode={}, eye_resolution_scale={}, refresh_hz={}, snap_turn={}deg smooth={}, move/turn bindings present",
+                "VR config {}: display_mode={}, eye_resolution_scale={}, world_scale={}, hud_lock={:?}, refresh_hz={}, snap_turn={}deg smooth={}, standing_eye_height={} seated={}, move/turn bindings present",
                 path.display(),
                 config.display_mode,
                 config.eye_resolution_scale,
+                config.world_scale,
+                config.hud_lock,
                 config.refresh_hz,
                 config.comfort.snap_turn_degrees,
-                config.comfort.smooth_turn
+                config.comfort.smooth_turn,
+                config.comfort.standing_eye_height,
+                config.comfort.mode.is_seated()
             );
             config
         }

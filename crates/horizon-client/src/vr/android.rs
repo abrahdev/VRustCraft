@@ -195,17 +195,21 @@ pub fn android_main(
     }
     if destroyed {
         // Process cleanup always runs; JNI `activity.finish()` is only for a normal exit.
-        // Returning from android_main lets android-activity finish the destroyed activity; the
-        // process may be cached and a later VR activity can start again in it.
-        log::info!(
-            "VRustCraft: activity destroyed; resources released, returning from android_main"
-        );
+        // End the process so a later launch starts with fresh process-wide engine state:
+        // the runtime environment, hooks, thread pools and graphics statics are initialized
+        // once per process and cannot be started a second time in a cached one.
+        log::info!("VRustCraft: activity destroyed; resources released, ending the process");
         crate::android::finish_process();
+        crate::logging::flush();
+        crate::android::end_process();
     } else {
-        // Normal exit or error: finish the activity without the flat path's blocking sleep/_exit.
+        // Normal exit or error: finish the activity, then end the process for the same
+        // single-initialization reason (give the activity finish a moment to reach Android).
         crate::android::finish_activity();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        crate::logging::flush();
+        crate::android::end_process();
     }
-    crate::android::clear_activity_state();
 }
 
 #[cfg(test)]

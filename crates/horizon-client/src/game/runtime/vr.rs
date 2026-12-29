@@ -24,13 +24,17 @@ use super::*;
 use crate::vr::camera::{
     NEAR_PLANE, VrRig, conservative_fov_degrees, merged_head_pose,
 };
-use crate::vr::frame::{VR_UI_HEIGHT, VR_UI_WIDTH, VrUiLayout};
+use crate::vr::frame::{
+    VR_UI_HEIGHT, VR_UI_HEIGHT_M, VR_UI_QUAD_OFFSET, VR_UI_WIDTH, VR_UI_WIDTH_M,
+    VR_UI_WRIST_BAND_HEIGHT_M, VR_UI_WRIST_HEIGHT_M, VR_UI_WRIST_WIDTH_M,
+    VR_WRIST_BAND_PX, VrUiLayout, VrWristLayout,
+};
 use crate::vr::input::{
     HandPoses, KEY_BACK, KEY_FORWARD, KEY_JUMP, KEY_LEFT, KEY_RIGHT, KEY_SNEAK, KEY_SPRINT,
-    MOUSE_ATTACK, MOUSE_USE, RetainedInput, TAP_BACK, TAP_CONFIRM, TAP_DROP, TAP_INVENTORY,
-    TAP_NAV_DOWN, TAP_NAV_LEFT, TAP_NAV_RIGHT, TAP_NAV_UP, TAP_PAUSE, VrControlOutput,
-    VrControlState, VrInputState, pointer_events_to_window_events, suppressed_frame,
-    ui_laser_input,
+    MOUSE_ATTACK, MOUSE_USE, RetainedInput, TAP_BACK, TAP_CONFIRM, TAP_DROP, TAP_HOTBAR_NEXT,
+    TAP_HOTBAR_PREV, TAP_INVENTORY, TAP_NAV_DOWN, TAP_NAV_LEFT, TAP_NAV_RIGHT, TAP_NAV_UP,
+    TAP_PAUSE, VrControlOutput, VrControlState, VrInputState,
+    pointer_events_to_window_events, suppressed_frame, ui_laser_input,
 };
 use crate::vr::runtime::{VrPlatformState, is_swapchain_state};
 use crate::vr::setup::{self, SetupPhase, VrSetup, VrSetupInput};
@@ -38,12 +42,13 @@ use horizon_client::datapack::DataPack;
 use horizon_client::hud::GuiScale;
 use horizon_client::input_mode::InputMode;
 use horizon_vr_ui::{
-    LaserPointer, PointerEvent, PointerModifiers, Pose as UiPose, StarlingScreen, UiPanel,
+    LaserPointer, PanelSpace, PointerButton, PointerEvent, PointerModifiers, Pose as UiPose,
+    StarlingScreen, UiPanel,
 };
-use horizon_xr::VrConfig;
 use horizon_xr::input::VrInputFrame;
 use horizon_xr::math::Pose as XrPose;
-use horizon_xr_gpu::{EyeFrame, EyeTarget, FrameOutcome, UiTarget};
+use horizon_xr::{HudLockMode, VrConfig};
+use horizon_xr_gpu::{EyeFrame, EyeTarget, FrameOutcome, UiQuadLayer, UiTarget};
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
@@ -143,6 +148,10 @@ struct VrFrameSlot {
     rig: VrRig,
     /// Head (`stage_from_head`) pose used to place the rig at the frame's camera.
     head_stage: XrPose,
+    /// Controller aim/grip poses sampled for this frame, used for VR arm rendering.
+    hands: HandPoses,
+    /// Arm rendering mode chosen in VR settings.
+    arm_mode: horizon_xr::ArmMode,
     /// `Frame::camera` of the last fully drawn frame: the rig follows game-player camera
     /// movement by this delta, keeping the roomscale offset untouched. `None` on the first
     /// frame (explicit anchor at the game camera).
@@ -167,6 +176,9 @@ struct UiFrameSnapshot {
     hud: HudBatch,
     ticks: u64,
     layout: VrUiLayout,
+    /// The HUD was cropped into the wrist band of the UI texture (gameplay wrist HUD).
+    wrist: bool,
+    wrist_layout: Option<VrWristLayout>,
 }
 
 fn clone_hud_batch(batch: &HudBatch) -> HudBatch {
@@ -192,12 +204,20 @@ fn clone_hud_batch(batch: &HudBatch) -> HudBatch {
 fn capture_ui_snapshot(frame: &Frame<'_>) {
     let mut hud = clone_hud_batch(frame.hud);
     let layout = VrUiLayout::new([hud.width, hud.height], hud.scale);
-    layout.fit_hud_batch(&mut hud);
+    let wrist = VR_WRIST_HUD.with(|slot| slot.get());
+    let wrist_layout = wrist.then(|| VrWristLayout::new([hud.width, hud.height], hud.scale));
+    if let Some(wrist_layout) = &wrist_layout {
+        wrist_layout.fit_batch(&mut hud);
+    } else {
+        layout.fit_hud_batch(&mut hud);
+    }
     VR_UI_SNAPSHOT.with(|slot| {
         *slot.borrow_mut() = Some(UiFrameSnapshot {
             hud,
             ticks: frame.ticks,
             layout,
+            wrist,
+            wrist_layout,
         });
     });
 }
@@ -222,6 +242,58 @@ thread_local! {
     /// Pointer cursor in source GUI coordinates: `[x, y, pressed]` while the laser hovers
     /// the UI panel, drawn into the UI quad texture by `draw_ui`.
     static VR_UI_CURSOR: Cell<Option<[f32; 3]>> = const { Cell::new(None) };
+    /// Whether the current gameplay frame's HUD is drawn on the left wrist (Vivecraft's
+    /// standing Wrist HUD mode) instead of the head-locked panel.
+    static VR_WRIST_HUD: Cell<bool> = const { Cell::new(false) };
+    /// Wrist hotbar slot under the laser this frame, with whether the trigger is down.
+    static VR_WRIST_HOVER: Cell<Option<(u8, bool)>> = const { Cell::new(None) };
+    /// Stage-space pose of the menu UI quad for the current non-gameplay screen, resolved
+    /// by `VrUiInput::update_pointer` (fixed where opened or following the head).
+    static VR_UI_QUAD_POSE: Cell<Option<UiPose>> = const { Cell::new(None) };
+    /// Stage-space pose of the full menu UI quad attached to the left forearm (UiMode::Forearm).
+    static VR_UI_ARM_QUAD: Cell<Option<UiPose>> = const { Cell::new(None) };
+}
+
+/// The left forearm pose that owns the wrist HUD and forearm menu panel: the tracked aim
+/// pose (the same orientation the floating forearm is rendered with), falling back to the
+/// grip pose when aim is unavailable.
+fn left_forearm_pose(poses: &HandPoses) -> crate::vr::input::HandPose {
+    let aim = poses.aim(horizon_xr::VrHand::Left);
+    if aim.valid {
+        aim
+    } else {
+        poses.grip(horizon_xr::VrHand::Left)
+    }
+}
+
+/// Stage-space pose of the UI panel attached rigidly to the left forearm: anchored just
+/// behind the tracked controller on the forearm and rotated with the forearm pose instead
+/// of billboarding to the head. The strip lies along the forearm with its front normal
+/// (+Z) facing out the top/outer side (controller +Y); its long axis points toward the hand
+/// (`-Z` controller) and across the forearm (`-X` controller), every in-plane axis turned
+/// 180 degrees from the first pose so the strip reads upright and its slots run left to
+/// right. Rolling or turning the wrist turns the whole HUD with it.
+fn wrist_ui_pose(forearm: &crate::vr::input::HandPose) -> Option<UiPose> {
+    if !forearm.valid {
+        return None;
+    }
+    let local = glam::Mat3::from_cols(-glam::Vec3::Z, -glam::Vec3::X, glam::Vec3::Y);
+    let rotation = forearm.orientation * glam::Quat::from_mat3(&local);
+    if !rotation.is_finite() || rotation.length_squared() <= 1.0e-12 {
+        return None;
+    }
+    let anchor = forearm.position + forearm.orientation * glam::Vec3::new(0.0, 0.07, 0.11);
+    if !anchor.is_finite() {
+        return None;
+    }
+    Some(UiPose::new(anchor, rotation.normalize()))
+}
+
+/// Whether the playing frame uses the wrist HUD (standing + HUD lock wrist).
+fn wrist_hud_enabled(game: &Game<'_>, config: &VrConfig) -> bool {
+    game.vr_playing()
+        && config.hud_lock == HudLockMode::Wrist
+        && !config.comfort.mode.is_seated()
 }
 
 /// RAII guard for one XR frame: dropping it (normal return, error or panic) takes the
@@ -297,6 +369,8 @@ fn begin_vr_frame(
     targets: &[EyeTarget<'_>],
     rig: VrRig,
     head_stage: XrPose,
+    hands: HandPoses,
+    arm_mode: horizon_xr::ArmMode,
     last_camera: Option<glam::DVec3>,
     laser: Option<([f64; 3], [f64; 3])>,
 ) -> VrFrameGuard {
@@ -324,6 +398,8 @@ fn begin_vr_frame(
             targets: target_buffer,
             rig,
             head_stage,
+            hands,
+            arm_mode,
             last_camera,
             laser,
             culling_fov_degrees,
@@ -355,6 +431,84 @@ pub(super) fn frame_culling_fov_degrees(_aspect: f32) -> Option<f32> {
     VR_FRAME.with(|cell| cell.borrow().as_ref().map(|slot| slot.culling_fov_degrees))
 }
 
+/// Camera-relative world pose data for one controller's VR arm and held item.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct VrHandRenderPose {
+    /// Grip (hand) position in camera-relative world axes.
+    pub position: glam::Vec3,
+    /// Grip orientation in camera-relative world axes (item/roll frame).
+    pub orientation: glam::Quat,
+    /// Player shoulder on this side relative to the camera/eye.
+    pub shoulder: glam::Vec3,
+    /// World-to-stage scale for model dimensions (usually 1.0).
+    pub scale: f32,
+    /// Controller aim orientation (forearm axis for the free forearm mode).
+    pub forearm_orientation: glam::Quat,
+    /// Arm rendering mode from VR settings.
+    pub arm_mode: horizon_xr::ArmMode,
+}
+
+/// Camera-relative world pose of one controller's grip/aim for this VR eye frame's
+/// arm/item geometry. `None` when the controller is not tracked or no VR frame is active.
+pub(super) fn frame_hand_render_pose(
+    side: horizon_xr::VrHand,
+    view_yaw_degrees: f32,
+) -> Option<VrHandRenderPose> {
+    VR_FRAME.with(|cell| {
+        let guard = cell.borrow();
+        let slot = guard.as_ref()?;
+        let grip = slot.hands.grip(side);
+        let aim = slot.hands.aim(side);
+        // The tracked aim pose owns the hand, item and forearm orientation: the laser ray
+        // uses it too, so a bow/tool held in the hand points exactly along the ray.
+        let pose = if aim.valid { aim } else { grip };
+        if !pose.valid {
+            return None;
+        }
+        let transform = slot.rig.world_from_stage();
+        let orientation = transform.orientation(pose.orientation).as_quat();
+        let forearm_orientation = if aim.valid {
+            transform.orientation(aim.orientation).as_quat()
+        } else {
+            orientation
+        };
+        // Camera-relative controller pose: the tracked head's horizontal (X/Z) position is
+        // the game camera, while its vertical offset `H - C` is the free-Y physical head
+        // displacement from the recenter baseline. Controller offsets from the tracked head
+        // plus that `H - C` offset give the exact offset from the game camera/geometry origin.
+        let head_stage = slot.head_stage.position.as_dvec3();
+        let head_offset = slot
+            .rig
+            .head_camera_offset_for(slot.head_stage)
+            .as_dvec3();
+        let relative = transform.rotation * ((pose.position.as_dvec3() - head_stage) * transform.scale)
+            + head_offset;
+        if !relative.is_finite() {
+            return None;
+        }
+        // Player shoulders relative to the eye in the current view's horizontal body axes:
+        // the character turns with the view, so shoulders follow its current yaw each frame.
+        let yaw = view_yaw_degrees.to_radians();
+        let right = glam::Vec3::new(-yaw.cos(), 0.0, -yaw.sin());
+        let forward = glam::Vec3::new(-yaw.sin(), 0.0, yaw.cos());
+        let lateral = if side == horizon_xr::VrHand::Right {
+            0.26
+        } else {
+            -0.26
+        };
+        let shoulder = right * lateral - glam::Vec3::Y * 0.25 - forward * 0.02
+            + head_offset.as_vec3();
+        Some(VrHandRenderPose {
+            position: relative.as_vec3(),
+            orientation,
+            shoulder,
+            scale: transform.scale as f32,
+            forearm_orientation,
+            arm_mode: slot.arm_mode,
+        })
+    })
+}
+
 /// Consume the current XR frame once from `Game::render_with`: build no frame here, just draw
 /// the real `Frame` into each eye with its OpenXR view (precision-aware camera-relative
 /// `view = eye_from_stage * T(W^-1(frame.camera)) * R_world^-1`).
@@ -366,18 +520,14 @@ pub(super) fn consume_vr_frame(renderer: &mut Renderer, frame: &Frame<'_>) -> Op
             return Some(Ok(true));
         }
         let mut rig = slot.rig;
-        // Persistent roomscale anchor: the first drawn frame places the stage origin so the
-        // tracked head sits at the game camera; later frames follow game-camera movement
-        // (locomotion/teleport/respawn) by moving the origin by the same delta. The HMD's
-        // physical offset in stage space stays untouched, so roomscale/crouch/lean work.
+        // Keep the view anchored on the character horizontally (X/Z maps the tracked head to
+        // the game camera so body, view, aim and held items share one position) while the
+        // vertical axis follows the game camera plus the physical head displacement from the
+        // recenter baseline: physically crouching lowers the view instead of raising the
+        // world. Physical horizontal motion is applied to the player entity by the runtime
+        // loop (`vr_roomscale_move`).
         let next_camera = if frame.camera.is_finite() {
-            match slot.last_camera {
-                Some(last) if (frame.camera - last).is_finite() => {
-                    rig.move_origin(frame.camera - last);
-                }
-                Some(_) => {}
-                None => rig.place_head_at(slot.head_stage, frame.camera),
-            }
+            rig.follow_camera_free_y(slot.head_stage, frame.camera);
             Some(frame.camera)
         } else {
             slot.last_camera
@@ -434,12 +584,21 @@ struct VrUiInput {
     panel: UiPanel,
     screen: StarlingScreen,
     layout: VrUiLayout,
+    wrist_panel: UiPanel,
+    wrist_screen: StarlingScreen,
+    wrist_layout: VrWristLayout,
+    /// Full-screen menu panel carried on the left forearm (UiMode::Forearm).
+    arm_panel: UiPanel,
+    /// Head pose a fixed menu panel was opened at, and the screen it belongs to.
+    ui_anchor: Option<UiPose>,
+    ui_screen: Option<&'static str>,
 }
 
 impl VrUiInput {
     fn new(game: &Game<'_>, eye_size: [u32; 2]) -> Self {
         let batch = HudBatch::new(eye_size, game.settings.gui_scale_inputs());
         let layout = VrUiLayout::new([batch.width, batch.height], batch.scale);
+        let wrist_layout = VrWristLayout::new([batch.width, batch.height], batch.scale);
         let screen = layout.starling_screen(game.interface_origin());
         let panel = layout.panel_for_head(UiPose::IDENTITY).unwrap_or_else(|_| {
             UiPanel::world(
@@ -451,18 +610,67 @@ impl VrUiInput {
             )
             .expect("fallback UI panel")
         });
+        let wrist_panel = UiPanel::world(
+            VR_UI_WRIST_WIDTH_M,
+            VR_UI_WRIST_BAND_HEIGHT_M,
+            VR_UI_WIDTH,
+            VR_WRIST_BAND_PX[3] as u32,
+            UiPose::IDENTITY,
+        )
+        .expect("wrist UI panel");
+        let arm_panel = UiPanel::world(
+            VR_UI_WRIST_WIDTH_M,
+            VR_UI_WRIST_HEIGHT_M,
+            VR_UI_WIDTH,
+            VR_UI_HEIGHT,
+            UiPose::IDENTITY,
+        )
+        .expect("forearm UI panel");
         Self {
             laser: LaserPointer::default(),
             panel,
             screen,
             layout,
+            wrist_panel,
+            wrist_screen: StarlingScreen::from_gui_size(
+                [VR_WRIST_BAND_PX[2], VR_WRIST_BAND_PX[3]],
+                1.0,
+                [0.0, 0.0],
+            ),
+            wrist_layout,
+            arm_panel,
+            ui_anchor: None,
+            ui_screen: None,
         }
     }
 
     /// Update the pointer mapping after a frame has been captured for the UI quad.
-    fn sync_layout(&mut self, layout: VrUiLayout, origin: [f32; 2]) {
+    fn sync_layout(
+        &mut self,
+        layout: VrUiLayout,
+        wrist_layout: Option<VrWristLayout>,
+        origin: [f32; 2],
+    ) {
         self.layout = layout;
+        if let Some(wrist_layout) = wrist_layout {
+            self.wrist_layout = wrist_layout;
+        }
         self.screen = layout.starling_screen(origin);
+    }
+
+    /// Fit the forearm menu panel to the current UI layout at `pose` (the same forearm
+    /// anchor the wrist HUD uses, scaled to the full 16:9 UI quad).
+    fn update_arm_panel(&mut self, pose: UiPose) {
+        let layout = &self.layout;
+        const ARM_UI_SCALE: f32 = VR_UI_WRIST_WIDTH_M / VR_UI_WIDTH_M;
+        self.arm_panel.width_m = layout.panel_size_m[0] * ARM_UI_SCALE;
+        self.arm_panel.height_m = layout.panel_size_m[1] * ARM_UI_SCALE;
+        self.arm_panel.pixel_width = layout.pixel_size[0];
+        self.arm_panel.pixel_height = layout.pixel_size[1];
+        let local = layout.panel_offset_from_head.position - layout.quad_offset_from_head.position;
+        self.arm_panel.set_space(PanelSpace::World(
+            pose.compose(UiPose::from_translation(local * ARM_UI_SCALE)),
+        ));
     }
 
     fn dispatch(
@@ -489,9 +697,11 @@ impl VrUiInput {
         }
     }
 
-    /// Advance the laser pointer for one focused frame and replay its pointer events. While
-    /// in gameplay (`vr_playing`) the UI quad is display-only: a lingering press is cancelled
-    /// instead of clicking through to world attack/use.
+    /// Advance the laser pointer for one focused frame. Menus hit-test and click the
+    /// head-locked UI quad through synthetic window events. In gameplay the ray instead
+    /// selects hotbar slots on the wrist strip: hovering highlights the slot and a primary
+    /// (right-trigger) click chooses it. Returns whether the ray is engaged with a panel so
+    /// the caller can suppress world attack/confirm presses.
     fn update_pointer(
         &mut self,
         game: &mut Game<'_>,
@@ -499,13 +709,93 @@ impl VrUiInput {
         head: XrPose,
         poses: &HandPoses,
         frame: &VrInputFrame,
+        config: &VrConfig,
+        wrist_mode: bool,
     ) -> bool {
+        let head_ui = UiPose::new(head.position, head.orientation);
         if game.vr_playing() {
+            self.ui_anchor = None;
+            self.ui_screen = None;
+            VR_UI_QUAD_POSE.with(|cell| cell.set(None));
+            VR_UI_ARM_QUAD.with(|cell| cell.set(None));
+            if wrist_mode {
+                let forearm = left_forearm_pose(poses);
+                if let Some(pose) = wrist_ui_pose(&forearm) {
+                    self.wrist_panel.space = PanelSpace::World(pose);
+                    let input = ui_laser_input(frame, poses, PointerModifiers::NONE);
+                    let events =
+                        self.laser
+                            .update(&mut self.wrist_panel, head_ui, &self.wrist_screen, &input);
+                    let slot = self
+                        .laser
+                        .hover()
+                        .and_then(|hover| self.wrist_layout.hotbar_slot_at(hover.uv));
+                    let pressed = self.laser.is_trigger_down();
+                    VR_WRIST_HOVER.with(|cell| cell.set(slot.map(|slot| (slot, pressed))));
+                    let hovered = self.laser.hover().is_some();
+                    for event in &events {
+                        match event {
+                            PointerEvent::Down {
+                                button: PointerButton::Primary,
+                            } => {
+                                if let Some(slot) = slot {
+                                    game.vr_select_hotbar(slot as usize);
+                                }
+                            }
+                            // A button or modifier still captured by a menu when gameplay
+                            // began (the click that started/left a screen) must release
+                            // through the real event route. Swallowing its Up leaves the
+                            // game's physical_buttons holding it, so every later RT/LT
+                            // release is ignored and attack/use sticks until a screen opens.
+                            PointerEvent::Up { .. } | PointerEvent::ModifiersChanged(_) => {
+                                self.dispatch(game, event_loop, vec![*event]);
+                            }
+                            PointerEvent::Move { .. }
+                            | PointerEvent::Scroll { .. }
+                            | PointerEvent::Down { .. } => {}
+                        }
+                    }
+                    return hovered || self.laser.is_dragging();
+                }
+            }
             self.cancel_and_dispatch(game, event_loop);
+            VR_WRIST_HOVER.with(|cell| cell.set(None));
             return false;
         }
-        let head_ui = UiPose::new(head.position, head.orientation);
-        self.layout.update_panel(&mut self.panel, head_ui);
+        VR_WRIST_HOVER.with(|cell| cell.set(None));
+        VR_UI_QUAD_POSE.with(|cell| cell.set(None));
+        if config.ui_mode == horizon_xr::UiMode::Forearm {
+            let forearm = left_forearm_pose(poses);
+            if let Some(pose) = wrist_ui_pose(&forearm) {
+                self.update_arm_panel(pose);
+                let input = ui_laser_input(frame, poses, PointerModifiers::NONE);
+                let events = self
+                    .laser
+                    .update(&mut self.arm_panel, head_ui, &self.screen, &input);
+                let engaged = self.laser.hover().is_some() || self.laser.is_dragging();
+                VR_UI_ARM_QUAD.with(|cell| cell.set(Some(pose)));
+                if !events.is_empty() {
+                    self.dispatch(game, event_loop, events);
+                }
+                return engaged;
+            }
+        }
+        VR_UI_ARM_QUAD.with(|cell| cell.set(None));
+        let follow_head = config.ui_mode == horizon_xr::UiMode::Head
+            || config.comfort.mode.is_seated();
+        let panel_head = crate::vr::frame::ui_panel_head_pose(
+            &mut self.ui_anchor,
+            &mut self.ui_screen,
+            game.screen.id(),
+            head_ui,
+            follow_head,
+        );
+        self.layout.update_panel(&mut self.panel, panel_head);
+        let quad_pose = panel_head.compose(UiPose::new(
+            glam::Vec3::from_array(VR_UI_QUAD_OFFSET),
+            glam::Quat::IDENTITY,
+        ));
+        VR_UI_QUAD_POSE.with(|cell| cell.set(Some(quad_pose)));
         let input = ui_laser_input(frame, poses, PointerModifiers::NONE);
         let events = self
             .laser
@@ -536,11 +826,99 @@ enum BootStep {
     Exit,
 }
 
-/// One boot/loading stereo frame: draws the wordmark, logs, progress and any failure message
-/// with `draw_boot` on `HudAtlas::boot` (or the larger setup card when `show_logs` is false),
-/// one `HudBatch` and one `loading_frame` rendered into both eye targets with
-/// `render_eye_to_view`. When controller actions are available, the frame is sampled and
-/// `on_input` receives it after a focused rendered frame (VR setup menu input).
+/// Fill `batch` with the current boot/loading/error screen: wordmark and setup/error card,
+/// or the last console lines plus the status/progress line. Keeps the screen calm (black
+/// static background, a few updating lines) while loading.
+fn fill_boot_batch(
+    atlas: &HudAtlas,
+    batch: &mut HudBatch,
+    logs: &mut Vec<String>,
+    logs_at: &mut Instant,
+    status_lines: &[String],
+    failure: Option<&str>,
+    show_logs: bool,
+) {
+    clear_hud_batch(batch);
+    if show_logs {
+        if logs_at.elapsed() >= Duration::from_millis(500) {
+            *logs_at = Instant::now();
+            *logs = crate::logging::recent_lines();
+        }
+        let tail_start = logs.len().saturating_sub(4);
+        let mut display = Vec::with_capacity(logs.len() - tail_start + status_lines.len() + 8);
+        display.extend(logs[tail_start..].iter().cloned());
+        if failure.is_none() {
+            display.extend(status_lines.iter().cloned());
+        } else if let Some(failure) = failure {
+            display.push("VRustCraft could not start:".to_owned());
+            for line in failure.lines() {
+                display.push(line.to_owned());
+            }
+        }
+        crate::ui_theme::draw_boot(atlas, batch, &display);
+    } else if let Some(failure) = failure {
+        let mut display = vec!["VRustCraft could not start:".to_owned()];
+        display.extend(failure.lines().map(str::to_owned));
+        crate::ui_theme::draw_boot(atlas, batch, &display);
+    } else {
+        draw_setup_boot(atlas, batch, status_lines);
+    }
+}
+
+/// Draw one boot eye frame into every eye target with the same symmetric view and
+/// projection for both eyes (no per-eye asymmetric disparity). The UI path passes a static
+/// black HUD (the boot text lives in the OpenXR UI quad layer); the fallback path passes
+/// the boot HUD itself so the loader still works without a UI layer.
+fn render_boot_eyes(
+    renderer: &mut Renderer,
+    rig: &mut VrRig,
+    eyes: &[EyeFrame],
+    targets: &[EyeTarget<'_>],
+    hud: &HudBatch,
+    camera: glam::DVec3,
+    fov_vertical: f32,
+) -> std::result::Result<(), String> {
+    let Some(first_target) = targets.first() else {
+        return Err("no XR targets".into());
+    };
+    let size = (first_target.texture.width(), first_target.texture.height());
+    let mut frame = super::loading_window::loading_frame(hud);
+    let head = head_pose_from_eyes(eyes);
+    rig.place_head_at(head, camera);
+    rig.update_head(head);
+    frame.camera = camera;
+    frame.eye = camera;
+    frame.yaw = rig.starling_yaw_degrees();
+    frame.pitch = rig.starling_pitch_degrees();
+    frame.eye_rotation = [frame.yaw, frame.pitch];
+    frame.fov_degrees = fov_vertical.to_degrees();
+    let aspect = size.0 as f32 / size.1.max(1) as f32;
+    let fov = horizon_xr::math::Fov::symmetric(fov_vertical, aspect);
+    let eye_view = rig.eye_view(head, fov, NEAR_PLANE, frame.depth_far, camera);
+    let view = crate::gfx::View {
+        view: eye_view.view,
+        projection: eye_view.projection,
+        aspect: eye_view.aspect,
+        tan_half_fov: eye_view.tan_half_fov,
+    };
+    for target in targets {
+        let drawn = renderer
+            .render_eye_to_view(&frame, target.texture, target.view, view)
+            .map_err(|error| format!("render_eye_to_view: {error}"))?;
+        if !drawn {
+            return Err("render_eye_to_view did not draw the eye frame".into());
+        }
+    }
+    Ok(())
+}
+
+/// One boot/loading frame: draws the wordmark, progress and error card in the OpenXR UI
+/// quad layer (1280x720, head-locked 1.5 m ahead and lowered 12 cm like menus) while both
+/// eyes receive a static black frame, so the text has no stereo disparity and never causes
+/// motion sickness. Without a UI layer it falls back to drawing the boot HUD into both eyes
+/// with one identical symmetric projection. When controller actions are available and logs
+/// are hidden, the frame is sampled and `on_input` receives it after a focused rendered
+/// frame (VR setup menu input).
 #[allow(clippy::too_many_arguments)]
 fn boot_frame(
     platform: &mut VrPlatformState,
@@ -557,44 +935,108 @@ fn boot_frame(
 ) -> Result<BootStep> {
     let sampled_frame: RefCell<Option<VrInputFrame>> = RefCell::new(None);
     let focused = Cell::new(false);
+    let ui_size = platform
+        .frame_driver
+        .ui_swapchain()
+        .map(|swapchain| swapchain.resolution())
+        .unwrap_or((VR_UI_WIDTH, VR_UI_HEIGHT));
+    let use_ui_layer =
+        platform.frame_driver.ui_layer_is_usable() && platform.frame_driver.ui_swapchain().is_some();
+    let renderer_cell = RefCell::new(renderer);
+    let batch_cell = RefCell::new(batch_slot);
     let outcome = {
         let VrPlatformState {
             frame_driver,
             actions,
             ..
         } = platform;
-        frame_driver.run_frame_multi(
-            |session: &openxr::Session<openxr::Vulkan>,
-             _time: openxr::Time|
-             -> std::result::Result<(), horizon_xr_gpu::XrGpuError> {
-                if show_logs {
-                    // Boot/loading/error frames do not consume controller input.
-                    return Ok(());
+        let actions_cell = RefCell::new(actions);
+        let mut hook = |session: &openxr::Session<openxr::Vulkan>,
+                        _time: openxr::Time|
+         -> std::result::Result<(), horizon_xr_gpu::XrGpuError> {
+            if show_logs {
+                // Boot/loading/error frames do not consume controller input.
+                return Ok(());
+            }
+            let frame = match actions_cell.borrow_mut().as_mut() {
+                Some(actions) => match actions.sync_and_read(session) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        log::warn!("VR: XR input sync failed while booting: {error}");
+                        VrInputFrame::default()
+                    }
+                },
+                None => VrInputFrame::default(),
+            };
+            *sampled_frame.borrow_mut() = Some(frame);
+            Ok(())
+        };
+        let mut draw_views = |eyes: &[EyeFrame],
+                              targets: &[EyeTarget<'_>]|
+         -> std::result::Result<(), String> {
+            let (Some(first_eye), Some(first_target)) = (eyes.first(), targets.first()) else {
+                return Err("no XR views".into());
+            };
+            focused.set(first_eye.focused);
+            let size = (first_target.texture.width(), first_target.texture.height());
+            if size.0 == 0 || size.1 == 0 {
+                return Err(format!("eye target is empty ({}x{})", size.0, size.1));
+            }
+            let camera = glam::DVec3::new(0.5, 100.0, 0.5);
+            let fov_vertical = first_eye.fov.vertical();
+            if use_ui_layer {
+                {
+                    let mut guard = batch_cell.borrow_mut();
+                    let slot: &mut Option<((u32, u32), HudBatch)> = &mut **guard;
+                    if !matches!(slot, Some((cached, _)) if *cached == ui_size) {
+                        *slot = Some((
+                            ui_size,
+                            HudBatch::new(
+                                [ui_size.0, ui_size.1],
+                                GuiScale {
+                                    requested: 0,
+                                    unicode: false,
+                                },
+                            ),
+                        ));
+                    }
+                    let batch = &mut slot.as_mut().expect("boot UI batch").1;
+                    fill_boot_batch(
+                        atlas,
+                        batch,
+                        logs,
+                        logs_at,
+                        status_lines,
+                        failure,
+                        show_logs,
+                    );
+                    let layout = VrUiLayout::new([batch.width, batch.height], batch.scale);
+                    layout.fit_hud_batch(batch);
                 }
-                let frame = match actions.as_mut() {
-                    Some(actions) => match actions.sync_and_read(session) {
-                        Ok(frame) => frame,
-                        Err(error) => {
-                            log::warn!("VR: XR input sync failed while booting: {error}");
-                            VrInputFrame::default()
-                        }
-                    },
-                    None => VrInputFrame::default(),
-                };
-                *sampled_frame.borrow_mut() = Some(frame);
-                Ok(())
-            },
-            |eyes: &[EyeFrame], targets: &[EyeTarget<'_>]| -> std::result::Result<(), String> {
-                let (Some(first_eye), Some(first_target)) = (eyes.first(), targets.first()) else {
-                    return Err("no XR views".into());
-                };
-                focused.set(first_eye.focused);
-                let size = (first_target.texture.width(), first_target.texture.height());
-                if size.0 == 0 || size.1 == 0 {
-                    return Err(format!("eye target is empty ({}x{})", size.0, size.1));
-                }
-                if !matches!(batch_slot, Some((cached, _)) if *cached == size) {
-                    *batch_slot = Some((
+                let mut black = HudBatch::scratch([size.0, size.1]);
+                black.fill(
+                    atlas,
+                    0.0,
+                    0.0,
+                    black.width,
+                    black.height,
+                    horizon_client::hud::rgba(0, 0, 0, 255),
+                );
+                let mut renderer = renderer_cell.borrow_mut();
+                render_boot_eyes(
+                    &mut renderer,
+                    rig,
+                    eyes,
+                    targets,
+                    &black,
+                    camera,
+                    fov_vertical,
+                )?;
+            } else {
+                let mut guard = batch_cell.borrow_mut();
+                let slot: &mut Option<((u32, u32), HudBatch)> = &mut **guard;
+                if !matches!(slot, Some((cached, _)) if *cached == size) {
+                    *slot = Some((
                         size,
                         HudBatch::new(
                             [size.0, size.1],
@@ -605,65 +1047,79 @@ fn boot_frame(
                         ),
                     ));
                 }
-                let batch = &mut batch_slot.as_mut().expect("batch").1;
-                clear_hud_batch(batch);
-                if show_logs {
-                    if logs_at.elapsed() >= Duration::from_millis(200) {
-                        *logs_at = Instant::now();
-                        *logs = crate::logging::recent_lines();
-                    }
-                    let line_count =
-                        logs.len() + status_lines.len() + failure.map_or(0, |f| f.lines().count() + 1);
-                    let mut display = Vec::with_capacity(line_count);
-                    display.extend(logs.iter().cloned());
-                    if failure.is_none() {
-                        display.extend(status_lines.iter().cloned());
-                    } else if let Some(failure) = failure {
-                        display.push("VRustCraft could not start:".to_owned());
-                        for line in failure.lines() {
-                            display.push(line.to_owned());
-                        }
-                    }
-                    crate::ui_theme::draw_boot(atlas, batch, &display);
-                } else if failure.is_some() {
-                    let mut display = vec!["VRustCraft could not start:".to_owned()];
-                    if let Some(failure) = failure {
-                        display.extend(failure.lines().map(str::to_owned));
-                    }
-                    crate::ui_theme::draw_boot(atlas, batch, &display);
-                } else {
-                    draw_setup_boot(atlas, batch, status_lines);
-                }
-                let mut frame = super::loading_window::loading_frame(batch);
-                let head = head_pose_from_eyes(eyes);
-                let camera = glam::DVec3::new(0.5, 100.0, 0.5);
-                rig.place_head_at(head, camera);
-                rig.update_head(head);
-                frame.camera = camera;
-                frame.eye = camera;
-                frame.yaw = rig.starling_yaw_degrees();
-                frame.pitch = rig.starling_pitch_degrees();
-                frame.eye_rotation = [frame.yaw, frame.pitch];
-                frame.fov_degrees = first_eye.fov.vertical().to_degrees();
-                for (eye, target) in eyes.iter().zip(targets.iter()) {
-                    let eye_view =
-                        rig.eye_view(eye.pose, eye.fov, NEAR_PLANE, frame.depth_far, camera);
-                    let view = crate::gfx::View {
-                        view: eye_view.view,
-                        projection: eye_view.projection,
-                        aspect: eye_view.aspect,
-                        tan_half_fov: eye_view.tan_half_fov,
-                    };
-                    let drawn = renderer
-                        .render_eye_to_view(&frame, target.texture, target.view, view)
-                        .map_err(|error| format!("render_eye_to_view: {error}"))?;
-                    if !drawn {
-                        return Err("render_eye_to_view did not draw the eye frame".into());
-                    }
-                }
-                Ok(())
-            },
-        )
+                let batch = &mut slot.as_mut().expect("boot batch").1;
+                fill_boot_batch(
+                    atlas,
+                    batch,
+                    logs,
+                    logs_at,
+                    status_lines,
+                    failure,
+                    show_logs,
+                );
+                let mut renderer = renderer_cell.borrow_mut();
+                render_boot_eyes(
+                    &mut renderer,
+                    rig,
+                    eyes,
+                    targets,
+                    batch,
+                    camera,
+                    fov_vertical,
+                )?;
+            }
+            Ok(())
+        };
+        let mut draw_ui = |_eyes: &[EyeFrame],
+                           ui: &UiTarget<'_>|
+         -> std::result::Result<(), String> {
+            if !use_ui_layer {
+                return Ok(());
+            }
+            let [width, height] = [ui.size.0, ui.size.1];
+            if (width, height) != ui_size {
+                return Err(format!(
+                    "VR boot UI target is {width}x{height}, expected {}x{}",
+                    ui_size.0, ui_size.1
+                ));
+            }
+            let guard = batch_cell.borrow_mut();
+            let slot: &Option<((u32, u32), HudBatch)> = &**guard;
+            let Some((_, batch)) = slot.as_ref() else {
+                return Err("VR boot UI batch was not prepared".into());
+            };
+            let mut renderer = renderer_cell.borrow_mut();
+            renderer
+                .render_hud_to_view(batch, ui.view, [width, height], 0)
+                .map_err(|error| format!("VR boot UI render: {error}"))
+        };
+        let shape_ui = |eyes: &[EyeFrame]| -> Option<UiQuadLayer> {
+            let head = head_pose_from_eyes(eyes);
+            let position =
+                head.position + head.orientation * glam::Vec3::from_array(VR_UI_QUAD_OFFSET);
+            UiQuadLayer::from_quat_pos(
+                VR_UI_WIDTH_M,
+                VR_UI_HEIGHT_M,
+                [
+                    head.orientation.x,
+                    head.orientation.y,
+                    head.orientation.z,
+                    head.orientation.w,
+                ],
+                position.to_array(),
+            )
+            .ok()
+        };
+        if use_ui_layer {
+            frame_driver.run_frame_multi_ui_with_pose(
+                &mut hook,
+                &mut draw_views,
+                &mut draw_ui,
+                shape_ui,
+            )
+        } else {
+            frame_driver.run_frame_multi(&mut hook, &mut draw_views)
+        }
     };
     if matches!(outcome, Ok(FrameOutcome::Rendered)) && focused.get() {
         if let Some(frame) = sampled_frame.into_inner() {
@@ -972,6 +1428,11 @@ fn run_vr_inner(
         return Ok(VrOutcome::Stopped);
     }
     let mut rig = VrRig::from_config(&config);
+    rig.set_world_scale(f64::from(config.world_scale));
+    rig.set_seated(config.comfort.mode.is_seated());
+    if config.comfort.allow_origin_offset || config.comfort.mode.is_seated() {
+        rig.set_origin_offset(config.comfort.origin_offset.as_dvec3());
+    }
     let mut batch_slot = None;
     let mut logs = Vec::new();
     let mut logs_at = Instant::now() - Duration::from_secs(1);
@@ -985,7 +1446,7 @@ fn run_vr_inner(
         log::info!("VR: prepared resources missing; starting the VR setup flow");
         Some(VrSetup::new(
             vanilla_root.clone(),
-            vec![crate::import::inbox_dir()],
+            crate::import::inbox_dirs(),
         ))
     };
     if let Some(controller) = setup.as_mut() {
@@ -1416,6 +1877,7 @@ fn run_vr_inner(
     game.fullscreen = horizon_client::window::FullscreenState::new(false);
     game.panorama_rotation = Default::default();
     menu.handoff(&mut game);
+    game.ui.options.vr = game.vr_options_view();
     game.input_used(InputMode::KeyboardMouse);
     game.apply_settings();
     game.previous = Instant::now();
@@ -1424,6 +1886,8 @@ fn run_vr_inner(
         horizon_client::options_file::V::Bool(true),
     );
     game.settings.save(&Game::options_path());
+    game.vr_config = config.clone();
+    game.ui.options.vr = game.vr_options_view();
     horizon_client::preparer::drop_downloads(&vanilla_root);
     if lifecycle.pump_destroyed() {
         log::info!("VR: destroyed during the game handoff");
@@ -1449,7 +1913,7 @@ fn is_unconsumed_frame_error(error: &horizon_xr_gpu::XrGpuError) -> bool {
 fn run_game_loop(
     platform: &mut VrPlatformState,
     game: &mut Game<'static>,
-    config: VrConfig,
+    mut config: VrConfig,
     mut lifecycle: VrLifecycle,
 ) -> Result<()> {
     let ctl = VrLoop {
@@ -1457,6 +1921,7 @@ fn run_game_loop(
         flow: Cell::new(ControlFlow::Poll),
     };
     let mut rig = VrRig::from_config(&config);
+    rig.set_world_scale(f64::from(config.world_scale));
     rig.set_seated(config.comfort.mode.is_seated());
     if config.comfort.allow_origin_offset || config.comfort.mode.is_seated() {
         rig.set_origin_offset(config.comfort.origin_offset.as_dvec3());
@@ -1471,6 +1936,7 @@ fn run_game_loop(
         .unwrap_or([VR_UI_WIDTH, VR_UI_HEIGHT]);
     let mut ui_input = VrUiInput::new(game, eye_size);
     let hand_poses = std::rc::Rc::new(Cell::new(HandPoses::EMPTY));
+    let ui_wrist_mode = Cell::new(false);
     // The hook records a freshly sampled frame in `retained`; the draw takes it or falls back
     // to the last valid frame when input sync failed. Every reset/release clears it too, so a
     // failed first sample after resume/focus recovery cannot replay stale buttons into the
@@ -1543,6 +2009,17 @@ fn run_game_loop(
             std::thread::sleep(Duration::from_millis(5));
             continue;
         }
+        // Horizon Settings' VR rows update `game.vr_config` live; mirror snap-turn, scale,
+        // seated mode and calibration into the rig (eye resolution applies next launch).
+        if game.vr_config != config {
+            config = game.vr_config.clone();
+            rig.set_world_scale(f64::from(config.world_scale));
+            rig.set_seated(config.comfort.mode.is_seated());
+            rig.snap_yaw_degrees = config.comfort.snap_turn_degrees;
+            if config.comfort.allow_origin_offset || config.comfort.mode.is_seated() {
+                rig.set_origin_offset(config.comfort.origin_offset.as_dvec3());
+            }
+        }
         let _requested_flow = ctl.flow.get();
         if let Some(error) = game.error.take() {
             game_error = Some(error.to_string());
@@ -1609,41 +2086,110 @@ fn run_game_loop(
                             game.vr_focus_gained();
                             vr_suspended = false;
                         }
+                        // Entering focus/resuming: recenter the view on the character at the
+                        // player's eyes (Quest recenter/system menu, pause/resume, activity).
+                        if let Some(eye) = game.eye_position() {
+                            rig.recenter_to_camera(
+                                head,
+                                glam::DVec3::from_array(eye),
+                                game.yaw.to_radians(),
+                            );
+                        }
                         was_focused = true;
                         last_frame = now;
                         dt = 0.0;
+                    }
+                    // A runtime reference-space recenter snaps the tracked head pose: recenter
+                    // the view on the character instead of carrying the stale roomscale offset.
+                    {
+                        let previous = rig.head_stage();
+                        let moved = (head.position - previous.position).length();
+                        let turned = previous
+                            .orientation
+                            .angle_between(head.orientation);
+                        if (moved > 0.75 || turned > 1.4)
+                            && let Some(eye) = game.eye_position()
+                        {
+                            rig.recenter_to_camera(
+                                head,
+                                glam::DVec3::from_array(eye),
+                                game.yaw.to_radians(),
+                            );
+                        }
                     }
                     // Take this frame's valid sample; on sync failure reuse the last valid frame
                     // instead of the default (which would release held controls and make flanks).
                     let frame_input = retained_input.borrow_mut().take();
                     let playing = game.vr_playing();
-                    // Head pose is the merged pose of both eyes; the rig keeps its persistent
-                    // anchor (consume_vr_frame follows frame.camera movement by the camera delta),
-                    // so roomscale/crouch/lean are physical offsets, not re-anchored away.
+                    // Head pose is the merged pose of both eyes; the rig is anchored to the
+                    // game camera in consume_vr_frame.
+                    let head_before = rig.head_stage();
                     rig.update_head(head);
+                    // Roomscale: move the player's body horizontally by the tracked head's
+                    // world displacement so the character always follows the view (arrows,
+                    // targeting and body line up with where the player stands).
+                    if playing
+                        && game.player.is_some()
+                        && !config.comfort.mode.is_seated()
+                    {
+                        let stage_delta =
+                            head.position.as_dvec3() - head_before.position.as_dvec3();
+                        let world_delta = rig.world_from_stage().displacement(stage_delta);
+                        let dist2 = world_delta.x * world_delta.x
+                            + world_delta.z * world_delta.z;
+                        if world_delta.x.is_finite()
+                            && world_delta.z.is_finite()
+                            && dist2 > 1.0e-10
+                            && dist2 < 0.25
+                        {
+                            game.vr_roomscale_move(world_delta.x, world_delta.z);
+                        }
+                    }
                     rig.apply_input_if(&frame_input, &config, dt, playing);
                     input_state.update(&config.input, frame_input);
                     game.set_vr_look(rig.starling_yaw_degrees(), rig.starling_pitch_degrees());
                     let poses = hand_poses.get();
+                    // Controller interactions use the right hand's aim ray (Vivecraft's
+                    // default main hand), falling back to the left only when the right
+                    // controller has no tracked aim pose. Left grip/trigger shortcuts
+                    // (hotbar, teleport) therefore never steal the aiming hand.
                     let aim = if playing {
-                        crate::vr::aim::aim_from_state(
-                            head,
-                            &poses,
-                            &input_state,
-                            rig.world_from_stage_rotation(),
-                            crate::vr::aim::DEFAULT_DOMINANT_HAND,
-                            config.input.trigger_threshold,
-                        )
+                        [horizon_xr::VrHand::Right, horizon_xr::VrHand::Left]
+                            .into_iter()
+                            .find_map(|hand| {
+                                let pose = poses.aim(hand);
+                                pose.valid.then(|| {
+                                    crate::vr::aim::aim_from_poses(
+                                        head,
+                                        pose,
+                                        rig.world_from_stage_rotation(),
+                                        hand,
+                                    )
+                                })
+                            })
+                            .flatten()
+                            .map(|mut aim| {
+                                // The aim offset is relative to the tracked head; with free-Y
+                                // tracking the game camera/eye sits at `H - (H-C)`, so add the
+                                // vertical `H - C` offset to keep the ray on the controller.
+                                aim.offset += rig
+                                    .head_camera_offset_for(head)
+                                    .as_dvec3();
+                                aim
+                            })
                     } else {
                         None
                     };
                     game.set_vr_aim(aim);
+                    let wrist_mode = wrist_hud_enabled(game, &config);
                     let ui_pointer_engaged = ui_input.update_pointer(
                         game,
                         &ctl,
                         head,
                         &poses,
                         input_state.frame(),
+                        &config,
+                        wrist_mode,
                     );
                     let cursor = if !playing {
                         ui_input.laser.hover().map(|hover| {
@@ -1668,14 +2214,10 @@ fn run_game_loop(
                         .and_then(|pose| {
                             let origin = rig.world_position(pose.position.as_dvec3());
                             let dir = rig.world_direction(pose.forward()).as_dvec3();
-                            let distance = if !playing {
-                                ui_input
-                                    .laser
-                                    .hover()
-                                    .map_or(3.0, |hover| f64::from(hover.distance_m))
-                            } else {
-                                4.5
-                            };
+                            let distance = ui_input.laser.hover().map_or(
+                                if playing { 4.5 } else { 3.0 },
+                                |hover| f64::from(hover.distance_m),
+                            );
                             let end = origin + dir * distance;
                             (origin.is_finite()
                                 && end.is_finite()
@@ -1707,10 +2249,23 @@ fn run_game_loop(
                     rig.reset_turn_latch();
                     ui_input.cancel_and_dispatch(game, &ctl);
                     VR_UI_CURSOR.with(|cursor| cursor.set(None));
+                    VR_WRIST_HOVER.with(|cell| cell.set(None));
                     game.set_vr_aim(None);
                 }
-                let frame_guard =
-                    begin_vr_frame(eyes, targets, rig, head, last_camera, laser_line);
+                let wrist_mode = focused && wrist_hud_enabled(game, &config);
+                ui_wrist_mode.set(wrist_mode);
+                VR_WRIST_HUD.with(|slot| slot.set(wrist_mode));
+                let hands = hand_poses.get();
+                let frame_guard = begin_vr_frame(
+                    eyes,
+                    targets,
+                    rig,
+                    head,
+                    hands,
+                    config.arm_mode,
+                    last_camera,
+                    laser_line,
+                );
                 if focused {
                     game.idle(&ctl);
                 } else {
@@ -1731,10 +2286,12 @@ fn run_game_loop(
                     // waited image with empty layers instead of presenting an unrendered frame.
                     return Err(UNCONSUMED_FRAME_ERROR.to_string());
                 }
-                if let Some(layout) = VR_UI_SNAPSHOT
-                    .with(|slot| slot.borrow().as_ref().map(|snapshot| snapshot.layout))
-                {
-                    ui_input.sync_layout(layout, game.interface_origin());
+                if let Some((layout, wrist_layout)) = VR_UI_SNAPSHOT.with(|slot| {
+                    slot.borrow().as_ref().map(|snapshot| {
+                        (snapshot.layout, snapshot.wrist_layout)
+                    })
+                }) {
+                    ui_input.sync_layout(layout, wrist_layout, game.interface_origin());
                 }
                 frames += 1;
                 fps_frames += 1;
@@ -1768,7 +2325,43 @@ fn run_game_loop(
                     let mut game_guard = game_cell.borrow_mut();
                     let game = &mut **game_guard;
                     let mut hud = snapshot.hud;
-                    if let Some([cx, cy, pressed]) = VR_UI_CURSOR.with(|slot| slot.get()) {
+                    if snapshot.wrist
+                        && let Some(layout) = snapshot.wrist_layout
+                        && let Some((slot, _pressed)) = VR_WRIST_HOVER.with(|cell| cell.get())
+                    {
+                        let scale = hud.scale;
+                        if scale.is_finite() && scale > 0.0 {
+                            let (w, h) = (layout.source_gui[0], layout.source_gui[1]);
+                            let x0 = w * 0.5 - 90.0 + slot as f32 * 20.0;
+                            let y0 = h - 22.0;
+                            let top_left = layout.target_px_from_source_gui(glam::Vec2::new(x0, y0));
+                            let bottom_right =
+                                layout.target_px_from_source_gui(glam::Vec2::new(x0 + 20.0, y0 + 22.0));
+                            let (gx, gy) = (top_left.x / scale, top_left.y / scale);
+                            let (gw, gh) = (
+                                (bottom_right.x - top_left.x) / scale,
+                                (bottom_right.y - top_left.y) / scale,
+                            );
+                            let atlas = &game.gui.atlas;
+                            let border = 2.0 / scale;
+                            hud.fill(
+                                atlas,
+                                gx,
+                                gy,
+                                gw,
+                                gh,
+                                horizon_client::hud::rgba(255, 255, 255, 55),
+                            );
+                            let white = horizon_client::hud::rgba(255, 255, 255, 235);
+                            hud.fill(atlas, gx, gy, gw, border, white);
+                            hud.fill(atlas, gx, gy + gh - border, gw, border, white);
+                            hud.fill(atlas, gx, gy, border, gh, white);
+                            hud.fill(atlas, gx + gw - border, gy, border, gh, white);
+                        }
+                    }
+                    if !snapshot.wrist
+                        && let Some([cx, cy, pressed]) = VR_UI_CURSOR.with(|slot| slot.get())
+                    {
                         let layout = snapshot.layout;
                         let scale = hud.scale;
                         if scale.is_finite()
@@ -1818,7 +2411,66 @@ fn run_game_loop(
                         .render_hud_to_view(&hud, ui.view, [width, height], snapshot.ticks)
                         .map_err(|error| format!("VR UI render: {error}"))
                 };
-            frame_driver.run_frame_multi_ui(hook, draw, draw_ui)
+            let shape_ui = |eyes: &[EyeFrame]| -> Option<UiQuadLayer> {
+                let head = head_pose_from_eyes(eyes);
+                if ui_wrist_mode.get() {
+                    let poses = hand_poses.get();
+                    let forearm = left_forearm_pose(&poses);
+                    if let Some(pose) = wrist_ui_pose(&forearm)
+                        && let Ok(layer) = UiQuadLayer::from_quat_pos(
+                            VR_UI_WRIST_WIDTH_M,
+                            VR_UI_WRIST_HEIGHT_M,
+                            [pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w],
+                            pose.position.to_array(),
+                        )
+                    {
+                        return Some(layer);
+                    }
+                }
+                if let Some(pose) = VR_UI_ARM_QUAD.with(|cell| cell.get()) {
+                    return UiQuadLayer::from_quat_pos(
+                        VR_UI_WRIST_WIDTH_M,
+                        VR_UI_WRIST_HEIGHT_M,
+                        [
+                            pose.orientation.x,
+                            pose.orientation.y,
+                            pose.orientation.z,
+                            pose.orientation.w,
+                        ],
+                        pose.position.to_array(),
+                    )
+                    .ok();
+                }
+                if let Some(pose) = VR_UI_QUAD_POSE.with(|cell| cell.get()) {
+                    return UiQuadLayer::from_quat_pos(
+                        VR_UI_WIDTH_M,
+                        VR_UI_HEIGHT_M,
+                        [
+                            pose.orientation.x,
+                            pose.orientation.y,
+                            pose.orientation.z,
+                            pose.orientation.w,
+                        ],
+                        pose.position.to_array(),
+                    )
+                    .ok();
+                }
+                let head_pos = head.position
+                    + head.orientation * glam::Vec3::from_array(VR_UI_QUAD_OFFSET);
+                UiQuadLayer::from_quat_pos(
+                    VR_UI_WIDTH_M,
+                    VR_UI_HEIGHT_M,
+                    [
+                        head.orientation.x,
+                        head.orientation.y,
+                        head.orientation.z,
+                        head.orientation.w,
+                    ],
+                    head_pos.to_array(),
+                )
+                .ok()
+            };
+            frame_driver.run_frame_multi_ui_with_pose(hook, draw, draw_ui, shape_ui)
         };
         match result {
             Ok(FrameOutcome::Rendered) => {}
@@ -1967,6 +2619,7 @@ fn reset_vr_input_with(
     rig.reset_turn_latch();
     ui_input.cancel_and_dispatch(game, event_loop);
     VR_UI_CURSOR.with(|cursor| cursor.set(None));
+    VR_WRIST_HOVER.with(|cell| cell.set(None));
     game.set_vr_aim(None);
     game_input.release_all(game, event_loop);
     game_input.suppress_until_neutral();
@@ -2060,6 +2713,21 @@ impl VrGameInput {
         game.vr_synthetic_action_input(event_loop, input_trace::InputOrigin::Agent, key, false);
     }
 
+    /// Scroll the hotbar one slot in gameplay through the existing mouse-wheel route
+    /// (Vivecraft's left/right grip hotbar prev/next bindings).
+    fn scroll_hotbar(game: &mut Game<'_>, event_loop: &dyn EventLoopCtl, delta: f32) {
+        game.handle_window_event(
+            event_loop,
+            winit::window::WindowId::dummy(),
+            WindowEvent::MouseWheel {
+                device_id: winit::event::DeviceId::dummy(),
+                delta: winit::event::MouseScrollDelta::LineDelta(0.0, delta),
+                phase: winit::event::TouchPhase::Moved,
+            },
+            input_trace::InputOrigin::Agent,
+        );
+    }
+
     fn release_all(&mut self, game: &mut Game<'_>, event_loop: &dyn EventLoopCtl) {
         let previous = std::mem::take(&mut self.output);
         self.state.reset();
@@ -2090,13 +2758,18 @@ impl VrGameInput {
             return;
         }
         let playing = game.vr_playing();
-        let out = self.state.next_with_toggles(
+        let mut out = self.state.next_with_toggles(
             input,
             config,
             game.settings.toggle_crouch,
             game.settings.toggle_sprint,
             playing,
         );
+        // The gameplay laser on the wrist selects hotbar slots with the right trigger;
+        // don't let that press also attack the world.
+        if ui_pointer_engaged {
+            out.mouse &= !MOUSE_ATTACK;
+        }
         let previous = self.output;
         // Emit held-control transitions first (including releases when not playing), then
         // one-shot taps, so a pause tap sees the released movement state and opens the menu
@@ -2128,11 +2801,12 @@ impl VrGameInput {
             Self::tap_key(game, event_loop, KeyCode::ArrowRight);
         }
         if out.taps & TAP_CONFIRM != 0 {
-            let from_a = input.just_pressed(horizon_xr::GameAction::Jump);
+            let from_a = input.just_pressed(horizon_xr::GameAction::Use)
+                || input.just_pressed(horizon_xr::GameAction::Jump);
             let from_trigger = input.just_pressed(horizon_xr::GameAction::Attack);
-            // While the laser hovers the UI panel, the trigger clicks the panel instead of
-            // firing the keyboard confirm tap (A still confirms).
-            if !(ui_pointer_engaged && from_trigger && !from_a) {
+            // While the laser points at the UI panel, right trigger and A click the panel
+            // instead of firing the keyboard confirm tap.
+            if !(ui_pointer_engaged && (from_trigger || from_a)) {
                 Self::tap_key(game, event_loop, KeyCode::Enter);
             }
         }
@@ -2145,11 +2819,85 @@ impl VrGameInput {
         if out.taps & TAP_DROP != 0 {
             Self::tap_action_key(game, event_loop, Mapping::Drop);
         }
+        if out.taps & TAP_HOTBAR_NEXT != 0 {
+            Self::scroll_hotbar(game, event_loop, -1.0);
+        }
+        if out.taps & TAP_HOTBAR_PREV != 0 {
+            Self::scroll_hotbar(game, event_loop, 1.0);
+        }
         self.output = out;
     }
 }
 
 impl Game<'_> {
+    /// Move the local player horizontally by roomscale head displacement, collision-resolved
+    /// through the same move gate as the simulated movement (blocks stop the body; the view
+    /// stays anchored to the character in `consume_vr_frame`).
+    pub(super) fn vr_roomscale_move(&mut self, dx: f64, dz: f64) {
+        use horizon_client::collisions::SceneCollisions;
+        let movement = Vec3::new(dx, 0.0, dz);
+        if !movement.x.is_finite() || !movement.z.is_finite() {
+            return;
+        }
+        if self.sleeping.is_some() || self.riding.is_some() {
+            return;
+        }
+        let Some(player) = self.player.as_ref() else {
+            return;
+        };
+        let bounds = player.bounds();
+        let on_ground = player.ground.on_ground;
+        let entity = player.entity_id as u32;
+        let mut scene = SceneCollisions {
+            world: &self.world,
+            binding: self.collision,
+            subject: None,
+        };
+        let mut gate = horizon_client::move_gate::armed(
+            &self.loop_context,
+            entity,
+            "minecraft:player",
+            horizon_world::entity_move::MoverType::SelfMovement,
+            movement,
+        );
+        let moved = horizon_client::move_gate::scene_resolve(
+            &mut gate,
+            &mut scene,
+            bounds,
+            movement,
+            0.6,
+            on_ground,
+        )
+        .unwrap_or(Vec3::ZERO);
+        if !moved.x.is_finite() || !moved.z.is_finite() {
+            return;
+        }
+        if moved.x == 0.0 && moved.z == 0.0 {
+            return;
+        }
+        if let Some(p) = self.player.as_mut() {
+            p.position.x += moved.x;
+            p.position.z += moved.z;
+        }
+        self.previous_position.x += moved.x;
+        self.previous_position.z += moved.z;
+        if let Some(m) = self.player_model.as_mut() {
+            m.position.x += moved.x;
+            m.position.z += moved.z;
+            m.previous.x += moved.x;
+            m.previous.z += moved.z;
+        }
+    }
+
+    /// Select a hotbar slot from the wrist UI laser (0..8). Queued through the same
+    /// `handleKeybinds` hotbar press queue as the number keys, so vanilla selection and
+    /// server sync stay authoritative.
+    pub(super) fn vr_select_hotbar(&mut self, slot: usize) {
+        if slot < 9 && !self.spectator() {
+            self.hotbar_presses.push(slot);
+        }
+    }
+
     /// Route one synthetic VR key through the same filters, screen/modal arms, hooks and
     /// post-event title settling as a real keyboard event (minus the winit `KeyEvent` fields VR
     /// never carries: no text/repeat).
@@ -2659,6 +3407,18 @@ impl Game<'_> {
         if let Some(player) = self.player.as_mut() {
             player.yaw = self.yaw;
             player.pitch = self.pitch;
+        }
+        // VR: the character turns with the view immediately (body, shoulders and the third
+        // person model must not lag a 45 degree turn behind the head).
+        if let Some(m) = self.player_model.as_mut() {
+            m.yaw = self.yaw;
+            m.previous_yaw = self.yaw;
+            m.body_yaw = self.yaw;
+            m.previous_body_yaw = self.yaw;
+            m.head_yaw = self.yaw;
+            m.previous_head_yaw = self.yaw;
+            m.head_pitch = self.pitch;
+            m.previous_head_pitch = self.pitch;
         }
     }
 

@@ -18,8 +18,20 @@ pub const VR_UI_WIDTH_M: f32 = 1.6;
 pub const VR_UI_HEIGHT_M: f32 = 0.9;
 /// Distance from the head to the UI quad along head-local `-Z`, in metres.
 pub const VR_UI_DISTANCE_M: f32 = 1.5;
-/// Quad centre pose in the head-locked `VIEW` space (`UiQuadSpace::View`).
-pub const VR_UI_QUAD_OFFSET: [f32; 3] = [0.0, 0.0, -VR_UI_DISTANCE_M];
+/// Physical size of the wrist HUD quad (16:9, same swapchain texture); the cropped HUD band
+/// occupies the centred 4:1 strip of that texture, so the visible wrist panel is about
+/// 0.36 m x 0.09 m on the left forearm.
+pub const VR_UI_WRIST_WIDTH_M: f32 = 0.36;
+pub const VR_UI_WRIST_HEIGHT_M: f32 = 0.2025;
+/// Destination pixel band inside the 1280x720 UI texture where the wrist HUD is drawn.
+pub const VR_WRIST_BAND_PX: [f32; 4] = [0.0, 200.0, 1280.0, 320.0];
+/// Physical height of the visible wrist HUD strip, in metres.
+pub const VR_UI_WRIST_BAND_HEIGHT_M: f32 = 0.09;
+/// Downward offset of the head-locked UI from eye level, in metres.
+pub const VR_UI_DOWN_OFFSET_M: f32 = 0.12;
+/// Quad centre pose relative to the head: lowered a little so menus sit comfortably
+/// below the horizon without looking up.
+pub const VR_UI_QUAD_OFFSET: [f32; 3] = [0.0, -VR_UI_DOWN_OFFSET_M, -VR_UI_DISTANCE_M];
 /// Quad orientation in `VIEW` space (identity: facing the viewer).
 pub const VR_UI_QUAD_ORIENTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
@@ -185,6 +197,140 @@ impl VrUiLayout {
             }
         }
     }
+
+    /// Crop and scale a gameplay HUD batch to the wrist band of the UI texture (see
+    /// [`VrWristLayout::fit_batch`]).
+    pub fn fit_wrist_batch(batch: &mut HudBatch) {
+        let layout = VrWristLayout::new([batch.width, batch.height], batch.scale);
+        layout.fit_batch(batch);
+    }
+}
+
+/// Mapping between the source HUD GUI and the wrist strip drawn into the UI texture.
+///
+/// The wrist quad uses the same 1280x720 UI swapchain but only draws the bottom HUD band into
+/// [`VR_WRIST_BAND_PX`]. This layout performs that crop/scale and maps ray hits back to the
+/// source GUI coordinates so wrist hotbar slots can be selected with the laser.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VrWristLayout {
+    pub source_gui: [f32; 2],
+    pub source_scale: f32,
+    /// Top-left and size of the cropped HUD band in source GUI pixels.
+    pub band_origin_gui: [f32; 2],
+    pub band_size_gui: [f32; 2],
+    pub zoom: f32,
+    /// Destination placement inside the local 1280x320 band strip.
+    pub dest_origin_px: [f32; 2],
+    pub content_size_px: [f32; 2],
+}
+
+impl VrWristLayout {
+    pub fn new(source_gui: [f32; 2], source_scale: f32) -> Self {
+        let source_scale = if source_scale.is_finite() && source_scale > 0.0 {
+            source_scale
+        } else {
+            1.0
+        };
+        let width = if source_gui[0].is_finite() && source_gui[0] > 0.0 {
+            source_gui[0]
+        } else {
+            1.0
+        };
+        let height = if source_gui[1].is_finite() && source_gui[1] > 0.0 {
+            source_gui[1]
+        } else {
+            1.0
+        };
+        let band_h = (height * 0.18).clamp(48.0, 72.0);
+        let band_w = (band_h * 4.0).min(width);
+        let band_origin_gui = [(width - band_w) * 0.5, height - band_h];
+        let band_px = [band_w * source_scale, band_h * source_scale];
+        let dest = [VR_WRIST_BAND_PX[2], VR_WRIST_BAND_PX[3]];
+        let zoom = (dest[0] / band_px[0]).min(dest[1] / band_px[1]);
+        let content_size_px = [band_px[0] * zoom, band_px[1] * zoom];
+        let dest_origin_px = [
+            (dest[0] - content_size_px[0]) * 0.5,
+            (dest[1] - content_size_px[1]) * 0.5,
+        ];
+        Self {
+            source_gui: [width, height],
+            source_scale,
+            band_origin_gui,
+            band_size_gui: [band_w, band_h],
+            zoom,
+            dest_origin_px,
+            content_size_px,
+        }
+    }
+
+    pub fn fit_batch(&self, batch: &mut HudBatch) {
+        let scale = self.source_scale;
+        let global = [VR_WRIST_BAND_PX[0], VR_WRIST_BAND_PX[1]];
+        let offset_gui = [
+            (self.dest_origin_px[0] + global[0]) / scale - self.band_origin_gui[0] * self.zoom,
+            (self.dest_origin_px[1] + global[1]) / scale - self.band_origin_gui[1] * self.zoom,
+        ];
+        let band_px_origin = [
+            self.band_origin_gui[0] * scale,
+            self.band_origin_gui[1] * scale,
+        ];
+        for vertex in &mut batch.vertices {
+            vertex.pos[0] = vertex.pos[0] * self.zoom + offset_gui[0];
+            vertex.pos[1] = vertex.pos[1] * self.zoom + offset_gui[1];
+        }
+        for (_, blend) in &mut batch.blends {
+            if let Blend::Depth(rect) | Blend::DepthGlint(rect) = blend {
+                rect[0] = ((rect[0] as f32 - band_px_origin[0]) * self.zoom
+                    + self.dest_origin_px[0]
+                    + global[0])
+                    .round()
+                    .max(0.0) as u32;
+                rect[1] = ((rect[1] as f32 - band_px_origin[1]) * self.zoom
+                    + self.dest_origin_px[1]
+                    + global[1])
+                    .round()
+                    .max(0.0) as u32;
+                rect[2] = (rect[2] as f32 * self.zoom).round().max(0.0) as u32;
+                rect[3] = (rect[3] as f32 * self.zoom).round().max(0.0) as u32;
+            }
+        }
+    }
+
+    /// Source HUD GUI point under a UV hit on the visible wrist strip.
+    pub fn source_gui_from_uv(&self, uv: glam::Vec2) -> glam::Vec2 {
+        let local_px = glam::Vec2::new(uv.x * VR_WRIST_BAND_PX[2], uv.y * VR_WRIST_BAND_PX[3]);
+        let band_origin_px = glam::Vec2::from_array(self.band_origin_gui) * self.source_scale;
+        let source_px =
+            band_origin_px + (local_px - glam::Vec2::from_array(self.dest_origin_px)) / self.zoom;
+        source_px / self.source_scale
+    }
+
+    /// UI target pixel for a source HUD GUI point.
+    pub fn target_px_from_source_gui(&self, gui: glam::Vec2) -> glam::Vec2 {
+        let local = (gui - glam::Vec2::from_array(self.band_origin_gui))
+            * (self.source_scale * self.zoom)
+            + glam::Vec2::from_array(self.dest_origin_px);
+        local + glam::Vec2::new(VR_WRIST_BAND_PX[0], VR_WRIST_BAND_PX[1])
+    }
+
+    /// Hotbar slot 0..8 under a UV hit on the wrist strip, if any.
+    pub fn hotbar_slot_at(&self, uv: glam::Vec2) -> Option<u8> {
+        if !uv.is_finite() {
+            return None;
+        }
+        let gui = self.source_gui_from_uv(uv);
+        let center = self.source_gui[0] * 0.5;
+        let bottom = self.source_gui[1];
+        if gui.y < bottom - 22.0 || gui.y > bottom + 0.5 {
+            return None;
+        }
+        let relative = gui.x - (center - 90.0);
+        if !(0.0..180.0).contains(&relative) {
+            return None;
+        }
+        let slot = (relative / 20.0).floor() as u8;
+        (slot < 9).then_some(slot)
+    }
 }
 
 /// The boot/title frame: black clear, title panorama and the HUD batch, nothing in the world.
@@ -273,6 +419,31 @@ pub fn boot_frame(hud: &HudBatch) -> Frame<'_> {
     }
 }
 
+/// Choose the head pose a menu panel is placed against for this frame.
+///
+/// With `follow_head` the panel tracks the current head every frame (Vivecraft's
+/// `menuAlwaysFollowFace`, and forced in seated mode). Otherwise the panel stays anchored
+/// where the screen was opened: a new `screen` re-anchors in front of the current head,
+/// while the same screen keeps its stored opening pose.
+pub fn ui_panel_head_pose(
+    anchor: &mut Option<UiPose>,
+    anchored_screen: &mut Option<&'static str>,
+    screen: &'static str,
+    head: UiPose,
+    follow_head: bool,
+) -> UiPose {
+    if follow_head {
+        *anchor = Some(head);
+        *anchored_screen = Some(screen);
+        return head;
+    }
+    if *anchored_screen != Some(screen) || anchor.is_none() {
+        *anchor = Some(head);
+        *anchored_screen = Some(screen);
+    }
+    anchor.unwrap_or(head)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,7 +471,10 @@ mod tests {
         assert_close(layout.panel_size_m[0], 1.2);
         assert_close(layout.panel_size_m[1], VR_UI_HEIGHT_M);
         assert_close(layout.panel_offset_from_head.position.x, 0.0);
-        assert_close(layout.panel_offset_from_head.position.y, 0.0);
+        assert_close(
+            layout.panel_offset_from_head.position.y,
+            -VR_UI_DOWN_OFFSET_M,
+        );
         assert_close(layout.panel_offset_from_head.position.z, -1.5);
 
         // A 16:9 source fills the whole quad.
@@ -328,42 +502,113 @@ mod tests {
         let head = UiPose::new(Vec3::new(0.0, 1.6, 0.0), Quat::IDENTITY);
         let mut panel = layout.panel_for_head(head).unwrap();
         let pose = panel.resolved_pose(head);
-        assert!((pose.position - Vec3::new(0.0, 1.6, -1.5)).length() < 1e-5);
+        assert!((pose.position - Vec3::new(0.0, 1.6 - VR_UI_DOWN_OFFSET_M, -1.5)).length() < 1e-5);
 
+        let head_forward = Vec3::NEG_Z;
+        let center_dir = (pose.position - head.position).normalize();
         let hit = panel
-            .hit_test(
-                head,
-                Vec3::new(0.0, 1.6, 0.0),
-                Vec3::NEG_Z,
-                HitTestParams::default(),
-            )
+            .hit_test(head, head.position, center_dir, HitTestParams::default())
             .unwrap();
-        assert_close(hit.distance_m, 1.5);
+        assert_close(hit.distance_m, (pose.position - head.position).length());
         assert!((hit.uv - glam::Vec2::splat(0.5)).length() < 1e-5);
         let gui = layout.starling_screen([0.0, 0.0]).uv_to_gui(hit.uv);
         assert!((gui - glam::Vec2::new(200.0, 150.0)).length() < 1e-4);
         assert!(!hit.clipped);
+        // The forward gaze now meets the panel above its centre (the panel sits lower).
+        let forward_hit = panel
+            .hit_test(head, head.position, head_forward, HitTestParams::default())
+            .expect("forward gaze still intersects the lowered panel");
+        assert_close(forward_hit.uv.x, 0.5);
+        assert!(
+            forward_hit.uv.y < 0.5,
+            "lowered panel centre is below the gaze ray (v {})",
+            forward_hit.uv.y
+        );
 
-        // A yawed head moves the head-locked panel with it: the head's own forward ray
-        // still hits the centre.
+        // A yawed head moves the lowered head-locked panel with it.
         let yawed = UiPose::new(
             Vec3::new(1.0, 1.6, 2.0),
             Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
         );
         layout.update_panel(&mut panel, yawed);
         let pose = panel.resolved_pose(yawed);
-        let expected = yawed.compose(UiPose::from_translation(Vec3::new(0.0, 0.0, -1.5)));
+        let expected = yawed.compose(UiPose::from_translation(Vec3::new(
+            VR_UI_QUAD_OFFSET[0],
+            VR_UI_QUAD_OFFSET[1],
+            VR_UI_QUAD_OFFSET[2],
+        )));
         assert!((pose.position - expected.position).length() < 1e-5);
+        let center_dir = (pose.position - yawed.position).normalize();
         let hit = panel
-            .hit_test(
-                yawed,
-                yawed.position,
-                yawed.transform_vector(Vec3::NEG_Z),
-                HitTestParams::default(),
-            )
+            .hit_test(yawed, yawed.position, center_dir, HitTestParams::default())
             .unwrap();
         assert!((hit.uv - glam::Vec2::splat(0.5)).length() < 1e-5);
-        assert_close(hit.distance_m, 1.5);
+        assert_close(hit.distance_m, (pose.position - yawed.position).length());
+    }
+
+    #[test]
+    fn wrist_batch_maps_the_bottom_hud_band_into_the_wrist_strip() {
+        let mut batch = HudBatch::scratch([1280, 720]);
+        let (scale, width, height) = (batch.scale, batch.width, batch.height);
+        let band_h = (height * 0.18).clamp(48.0, 72.0);
+        let band_w = (band_h * 4.0).min(width);
+        let left = (width - band_w) * 0.5;
+        let top = height - band_h;
+        batch.quad(
+            [
+                [left, top],
+                [left + band_w, top],
+                [left + band_w, height],
+                [left, height],
+            ],
+            [[0.0, 0.0]; 4],
+            0xffff_ffff,
+        );
+        batch.quad(
+            [[0.0, 0.0], [width, 0.0], [width, 10.0], [0.0, 10.0]],
+            [[0.0, 0.0]; 4],
+            0xffff_ffff,
+        );
+        VrUiLayout::fit_wrist_batch(&mut batch);
+        assert_eq!(batch.vertices.len(), 12);
+        for vertex in &batch.vertices[..6] {
+            let px = vertex.pos[0] * scale;
+            let py = vertex.pos[1] * scale;
+            let [bx, by, bw, bh] = VR_WRIST_BAND_PX;
+            assert!(
+                px >= bx - 1.0 && px <= bx + bw + 1.0,
+                "bottom-band x {px} outside wrist strip"
+            );
+            assert!(
+                py >= by - 1.0 && py <= by + bh + 1.0,
+                "bottom-band y {py} outside wrist strip"
+            );
+        }
+        // Content above the source band maps above the wrist strip and is clipped away.
+        let top_y = batch.vertices[6].pos[1] * scale;
+        assert!(top_y < VR_WRIST_BAND_PX[1], "top y {top_y}");
+    }
+
+    #[test]
+    fn wrist_layout_maps_panel_uv_to_hotbar_slots() {
+        let layout = VrWristLayout::new([640.0, 360.0], 2.0);
+        let uv_at = |gui: glam::Vec2| {
+            let px = layout.target_px_from_source_gui(gui);
+            glam::Vec2::new(
+                (px.x - VR_WRIST_BAND_PX[0]) / VR_WRIST_BAND_PX[2],
+                (px.y - VR_WRIST_BAND_PX[1]) / VR_WRIST_BAND_PX[3],
+            )
+        };
+        let (w, h) = (layout.source_gui[0], layout.source_gui[1]);
+        for slot in 0..9u8 {
+            let x = w * 0.5 - 80.0 + slot as f32 * 20.0;
+            let uv = uv_at(glam::Vec2::new(x, h - 11.0));
+            assert!(uv.x >= 0.0 && uv.x <= 1.0, "slot {slot} u {}", uv.x);
+            assert!(uv.y >= 0.0 && uv.y <= 1.0, "slot {slot} v {}", uv.y);
+            assert_eq!(layout.hotbar_slot_at(uv), Some(slot));
+        }
+        assert_eq!(layout.hotbar_slot_at(glam::Vec2::new(0.5, 0.1)), None);
+        assert_eq!(layout.hotbar_slot_at(glam::Vec2::new(f32::NAN, 0.5)), None);
     }
 
     #[test]
@@ -397,5 +642,28 @@ mod tests {
         // The source GUI layout metadata is kept for pointer mapping.
         assert_eq!([batch.width, batch.height], [400.0, 300.0]);
         assert_eq!(batch.scale, 2.0);
+    }
+    #[test]
+    fn menus_stay_fixed_when_opened_and_track_the_head_only_when_chosen() {
+        let open = UiPose::new(Vec3::new(0.0, 1.6, 0.0), Quat::IDENTITY);
+        let turned = UiPose::new(Vec3::new(0.5, 1.6, 1.0), Quat::from_rotation_y(1.2));
+        let mut anchor = None;
+        let mut screen = None;
+        let first = ui_panel_head_pose(&mut anchor, &mut screen, "inventory", open, false);
+        assert_eq!(first, open);
+        // Same screen: stays at the opening pose even as the head turns/moves.
+        let again = ui_panel_head_pose(&mut anchor, &mut screen, "inventory", turned, false);
+        assert_eq!(again, open);
+        // A new screen re-anchors at the current head.
+        let options = ui_panel_head_pose(&mut anchor, &mut screen, "options", turned, false);
+        assert_eq!(options, turned);
+        // Follow-head mode tracks the current head every frame.
+        let follow1 = ui_panel_head_pose(&mut anchor, &mut screen, "inventory", open, true);
+        assert_eq!(follow1, open);
+        let follow2 = ui_panel_head_pose(&mut anchor, &mut screen, "inventory", turned, true);
+        assert_eq!(follow2, turned);
+        // Switching back to fixed starts fixed at the latest anchor pose.
+        let fixed_again = ui_panel_head_pose(&mut anchor, &mut screen, "inventory", open, false);
+        assert_eq!(fixed_again, turned);
     }
 }

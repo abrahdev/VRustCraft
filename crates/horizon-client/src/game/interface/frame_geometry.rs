@@ -181,6 +181,125 @@ impl Game<'_> {
         };
         horizon_client::mobs::render_model(arm, m, &pose, [r.u0, r.v0, r.u1, r.v1], light, 0, out);
     }
+    /// VR arms and held items rendered as world geometry at the tracked controller grip
+    /// poses: the player's skin arm (from shoulder behind the controller to the hand at the
+    /// grip) plus the held item of each hand. The vertices are camera-relative world geometry
+    /// appended to the frame's entity list, so they take the per-eye projection, depth,
+    /// lighting and world occlusion instead of the flat first-person hand pass.
+    #[cfg(target_os = "android")]
+    pub(super) fn vr_hand_geometry(&mut self, alpha: f64, out: &mut Vec<Vertex>) {
+        use horizon_client::first_person::{ItemPose, equip_displacement};
+        use horizon_xr::VrHand;
+        let start = out.len();
+        let shown = self.hands_shown();
+        let items = self.visible_hand_items();
+        let heights = self.heights.interpolated(alpha as f32);
+        let swing = self.swing.animation(alpha as f32);
+        let eye = self.eye_position().unwrap_or_default();
+        let light = self.world.light(
+            eye[0].floor() as i32,
+            eye[1].floor() as i32,
+            eye[2].floor() as i32,
+        );
+        let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
+        let used_hand = self.used_hand();
+        let a = alpha as f32;
+        for (index, (hand, item)) in Hand::BOTH.into_iter().zip(items).enumerate() {
+            if !shown[index] {
+                continue;
+            }
+            let left = self.settings.main_hand_left != (hand == Hand::Off);
+            let side = if left { VrHand::Left } else { VrHand::Right };
+            let Some(pose) = super::vr::frame_hand_render_pose(side, self.yaw) else {
+                continue;
+            };
+            // Controller grip world frame (camera-relative), unit scale: item dimensions
+            // come from the per-item controller-local transform below.
+            let hand_world = glam::Mat4::from_translation(pose.position)
+                * glam::Mat4::from_quat(pose.orientation)
+                * glam::Mat4::from_scale(glam::Vec3::splat(pose.scale));
+            let attack = if self.swing.attack_hand() == hand {
+                swing
+            } else {
+                0.0
+            };
+            if !self.own_invisible() {
+                let slim = self.player_model.as_ref().is_some_and(|m| m.slim);
+                if let Some(arm) = self.res.player_arm(slim, left).as_ref() {
+                    let base = vr_arm_matrix(arm, left, &pose);
+                    self.first_person_arm(left, base, packed, a, out);
+                }
+            }
+            let Some(stack) = item else {
+                continue;
+            };
+            let item_scale = self
+                .pack
+                .item_renderer
+                .models
+                .swap_animation_scale(&horizon_client::item_render::stack_view(&stack));
+            let inverse_height = equip_displacement(heights[index], item_scale);
+            let mut owner = self.player_owner(Some(&stack));
+            owner.using_this_item &= used_hand == Some(hand);
+            if hand == Hand::Off {
+                owner.is_selected = false;
+                owner.is_carried = false;
+            }
+            owner.fishing_cast_with_this_item =
+                self.main_hand_rod() && self.cast_rod() == Some(&stack);
+            let (context, seed) = if left {
+                (
+                    horizon_assets::item_model::DisplayContext::FirstPersonLeftHand,
+                    3,
+                )
+            } else {
+                (
+                    horizon_assets::item_model::DisplayContext::FirstPersonRightHand,
+                    4,
+                )
+            };
+            let cit_hand = if hand == Hand::Off {
+                horizon_client::cit::Hand::Off
+            } else {
+                horizon_client::cit::Hand::Main
+            };
+            let state = self.resolve_item_in_hand(&stack, context, Some(&owner), seed, cit_hand);
+            // Remove the flat first-person hand placement from item_pose: the remaining
+            // swing/eat/bow motion is in controller-local hand space, placed by hand_world.
+            let rest = horizon_client::first_person::item_pose(
+                left,
+                inverse_height,
+                0.0,
+                ItemPose::Using,
+            );
+            let animated = horizon_client::first_person::item_pose(
+                left,
+                inverse_height,
+                attack,
+                ItemPose::Swing,
+            );
+            // Controller-local placement/orientation for this kind of held item, then the
+            // model's FirstPerson display transform (already in `state`), plus the swing.
+            let held = vr_item_local_matrix(
+                left,
+                &stack,
+                self.items()
+                    .get(&stack.item)
+                    .is_some_and(|info| info.block.is_some()),
+            );
+            let item_matrix = hand_world * (rest.inverse() * animated) * held;
+            self.submit_item_world(
+                &state,
+                item_matrix,
+                block_entity_render::vertex_light(light),
+                out,
+            );
+        }
+        for vertex in &mut out[start..] {
+            vertex.layer &= !horizon_client::gfx::OIT_ENTITY;
+        }
+    }
+
     /// FirstPersonHandsAndItemsRenderer: the right arm or the held items of
     /// both hands in view space, converted to camera-relative world space,
     /// and where the arm and each item start, with the `currentRenderedItemId`
@@ -645,4 +764,142 @@ mod crumbling_sprite_tests {
             [0.5, 0.0, 16.0 / 1024.0, 16.0 / 1024.0]
         );
     }
+}
+/// Controller-local placement of a held item in VR (Vivecraft's per-kind transforms, before
+/// the item model's `firstperson_righthand`/`lefthand` display transform): a bow is held
+/// upright with its limbs in the vertical plane (pointing forward, not up), tools angle
+/// forward from the grip, and flat items/blocks sit at the palm instead of floating ahead
+/// of the hand. Translations stay outermost so they move the already-rotated model in
+/// controller space; sizes are unchanged.
+#[cfg(target_os = "android")]
+fn vr_item_local_matrix(left: bool, stack: &ItemStack, is_block: bool) -> glam::Mat4 {
+    use glam::{Mat4, Vec3};
+    let id: &str = &stack.item;
+    let sign = if left { -1.0 } else { 1.0 };
+    let t = |x: f32, y: f32, z: f32| Mat4::from_translation(Vec3::new(sign * x, y, z));
+    let rx = |deg: f32| Mat4::from_rotation_x(deg.to_radians());
+    let ry = |deg: f32| Mat4::from_rotation_y(deg.to_radians());
+    let rz = |deg: f32| Mat4::from_rotation_z(deg.to_radians());
+    if id == "minecraft:bow" || id.ends_with(":bow") {
+        // Vivecraft Bow_Roomscale: upright bow, arrow axis along the controller forward.
+        // Flipped 180 around the controller X axis from the previous pose (same centre).
+        t(-0.0725, -0.249, -0.399) * rx(70.0)
+    } else if id == "minecraft:crossbow" || id.ends_with(":crossbow") {
+        t(-0.04, -0.015, -0.02) * ry(10.0) * Mat4::from_scale(Vec3::splat(0.5))
+    } else if id.ends_with("_sword")
+        || id.ends_with("_pickaxe")
+        || id.ends_with("_axe")
+        || id.ends_with("_shovel")
+        || id.ends_with("_hoe")
+        || id.ends_with("_spear")
+        || id.ends_with("trident")
+    {
+        // Vivecraft's default held orientation for swords/tools: blade forward from hand.
+        // Flipped 180 around the controller X axis from the previous upside-down pose.
+        t(-0.05, 0.002, -0.297) * rx(70.0) * Mat4::from_scale(Vec3::splat(0.7))
+    } else if id == "minecraft:torch" || id.ends_with(":torch") || id.ends_with("_torch") {
+        t(-0.05, -0.10, -0.10) * rx(-45.0) * Mat4::from_scale(Vec3::splat(0.7))
+    } else if is_block {
+        // Blocks (Vivecraft Block_Item): centred on the palm at the controller, slightly
+        // inward and ahead of the aim origin; turned 180 around up so the top faces the player.
+        t(-0.02, 0.0, -0.03) * ry(180.0) * rz(180.0) * rx(-135.0) * Mat4::from_scale(Vec3::splat(0.4))
+    } else {
+        // Flat/generated items (Vivecraft Item): generated models carry a +Y/+Z display
+        // translation; cancel it in controller space so the sprite sits at the palm, turned
+        // 180 around up so its front face faces the player.
+        t(-0.058, -0.037, -0.107) * ry(180.0) * rz(180.0) * rx(-135.0) * Mat4::from_scale(Vec3::splat(0.4))
+    }
+}
+
+/// Place a player arm model (raw model units) at the tracked controller either as a free
+/// forearm following only the controller (default) or anchored from the player's shoulder
+/// to the hand. Both modes use the slimmer VR arm proportions.
+#[cfg(target_os = "android")]
+fn vr_arm_matrix(
+    arm: &horizon_client::mobs::Part,
+    _left: bool,
+    pose: &super::vr::VrHandRenderPose,
+) -> glam::Mat4 {
+    use glam::{Mat3, Mat4, Quat, Vec3};
+    let hand_pos = pose.position;
+    let hand_rot = pose.orientation;
+    let world_scale = pose.scale;
+    let scale_factor = if world_scale.is_finite() && world_scale > 0.0 {
+        world_scale
+    } else {
+        1.0
+    };
+    let z_rot = if _left { -0.1 } else { 0.1 };
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for poly in &arm.polygons {
+        for v in poly.vertices {
+            let p = Vec3::new(v[0], v[1], v[2]);
+            min = min.min(p);
+            max = max.max(p);
+        }
+    }
+    let hand_raw_m = if min.is_finite() && max.is_finite() {
+        Vec3::new((min.x + max.x) * 0.5, max.y, (min.z + max.z) * 0.5) / 16.0
+    } else {
+        Vec3::new(0.0, 10.0 / 16.0, 0.0)
+    };
+    let raw_length = if min.is_finite() && max.is_finite() {
+        ((max.y - min.y) / 16.0).max(0.05)
+    } else {
+        0.75
+    };
+    let pose_data = arm.pose;
+    let part_t = Mat4::from_translation(Vec3::new(pose_data[0], pose_data[1], pose_data[2]) / 16.0);
+    let part_r = Mat4::from_rotation_z(z_rot);
+    let part_s = Mat4::from_scale(Vec3::new(pose_data[6], pose_data[7], pose_data[8]));
+    let part = part_t * part_r * part_s;
+    let thickness = 0.50 * scale_factor;
+
+    if pose.arm_mode == horizon_xr::ArmMode::Forearm {
+        // Free forearm: extends backwards from the tracked hand along the controller's aim
+        // axis, completely independent of the player's shoulder position.
+        let desired = Quat::from_mat3(&Mat3::from_cols(Vec3::X, Vec3::NEG_Z, Vec3::Y));
+        let length_scale = 0.46 * scale_factor;
+        return Mat4::from_translation(hand_pos)
+            * Mat4::from_quat(pose.forearm_orientation)
+            * Mat4::from_quat(desired)
+            * Mat4::from_scale(Vec3::new(thickness, length_scale, thickness))
+            * Mat4::from_translation(-hand_raw_m)
+            * part.inverse();
+    }
+
+    let shoulder = pose.shoulder;
+    let offset = hand_pos - shoulder;
+    let distance = offset.length();
+    let arm_dir = if distance.is_finite() && distance > 1.0e-4 {
+        offset / distance
+    } else {
+        hand_rot * Vec3::NEG_Z
+    };
+    // Controller roll reference projected perpendicular to the shoulder-hand line.
+    let mut x = hand_rot * Vec3::X;
+    x -= arm_dir * x.dot(arm_dir);
+    if x.length_squared() < 1.0e-4 {
+        let mut y_hint = hand_rot * Vec3::Y;
+        y_hint -= arm_dir * y_hint.dot(arm_dir);
+        x = y_hint;
+    }
+    if x.length_squared() < 1.0e-4 {
+        let alt = if arm_dir.y.abs() < 0.9 { Vec3::Y } else { Vec3::Z };
+        x = alt - arm_dir * alt.dot(arm_dir);
+    }
+    let x = x.normalize();
+    let z = x.cross(arm_dir).normalize();
+    let rotation = Quat::from_mat3(&Mat3::from_cols(x, arm_dir, z));
+    let length_scale = if distance.is_finite() && distance > 1.0e-4 {
+        (distance / raw_length).clamp(0.30, 1.45)
+    } else {
+        1.0
+    };
+    Mat4::from_translation(hand_pos)
+        * Mat4::from_quat(rotation)
+        * Mat4::from_scale(Vec3::new(thickness, length_scale, thickness))
+        * Mat4::from_translation(-hand_raw_m)
+        * part.inverse()
 }

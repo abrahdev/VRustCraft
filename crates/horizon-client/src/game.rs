@@ -1243,6 +1243,11 @@ struct Game<'a> {
     touch: touch::Touch,
     /// VR controller aim ray relative to the eyes (`vr/aim.rs`); `None` uses the view.
     vr_aim: Option<crate::vr::aim::VrAim>,
+    /// Live VR configuration (`vr.json`), editable from Horizon Settings' VR section and
+    /// synced into the VR frame loop each frame.
+    pub(crate) vr_config: horizon_xr::VrConfig,
+    /// VR inventory quick actions: the last hovered slot and the screen it was on.
+    vr_inv_last: (Option<usize>, &'static str),
     #[cfg(target_os = "android")]
     mobile: mobile_controls::MobileControls,
     /// What the player plays with: the touch controls show while it is the touch screen
@@ -2478,6 +2483,18 @@ impl Game<'_> {
             .touch_aim_dir()
             .unwrap_or_else(|| pick_view_vector(self.yaw, self.pitch));
         Some((self.eye_position()?, dir))
+    }
+    /// Origin and `(yaw, pitch)` of a shot/thrown projectile: the tracked VR controller's
+    /// aim ray (so arrows fly where the bow/arm points, not where the head looks), or the
+    /// player's eye 0.1 below and view rotation outside VR.
+    pub(crate) fn projectile_origin_rotation(&self) -> Option<([f64; 3], (f32, f32))> {
+        let eye = self.eye_position()?;
+        if let Some(aim) = self.vr_aim {
+            let origin = aim.origin(eye);
+            let (yaw, pitch) = rotation_of_dir(aim.direction(), self.yaw);
+            return Some((origin, (yaw, pitch)));
+        }
+        Some(([eye[0], eye[1] - 0.1, eye[2]], (self.yaw, self.pitch)))
     }
     /// The look a use acts with (BlockPlaceContext's rotation) and the server
     /// is told: the view's, the finger's with tap to interact, or the VR controller's aim.
@@ -8790,7 +8807,11 @@ impl Game<'_> {
         let _projection_frame = (!title).then(|| self.activate_projection_frame());
         pr.lap("pr_projection");
         // GUI hooks project against this frame's camera, including its bob/spin and FOV.
+        // The VR UI quad layer keeps menus floating over the world/title with no gray
+        // full-screen backdrop.
+        horizon_client::ui::set_vr_no_background(vr_active);
         let mut hud = horizon_client::spans::time("hud", || self.hud(size));
+        horizon_client::ui::set_vr_no_background(false);
         self.flush_ime(&mut hud);
         self.native_gui_render_post(&mut hud, self.ui.hide_gui, self.focused);
         self.resolve_inline_profiles(&hud.inline_profiles);
@@ -8873,6 +8894,10 @@ impl Game<'_> {
             // be drawn over the title (#8192). Its models stay stored.
             self.skin_frame.get_mut().clear_draws();
         }
+        #[cfg(target_os = "android")]
+        if vr_active && !title && self.vr_playing() {
+            self.vr_hand_geometry(alpha, &mut entities);
+        }
         pr.lap("pr_entities");
         let bolts = if title {
             Vec::new()
@@ -8906,14 +8931,14 @@ impl Game<'_> {
         };
         self.custom_sky_frame([camera.x, camera.y, camera.z], &sky, (rain, thunder), title);
         pr.lap("pr_celestial");
-        let (mut hand, hand_items) = if title || self.scoping() {
+        let (mut hand, hand_items) = if title || self.scoping() || vr_active {
             Default::default()
         } else {
             self.hand_geometry(camera_alpha)
         };
         // GameRenderer.render3dHud: the screen effects after the hand, in
         // its pass (the hand pass draws with `bob * view`).
-        if !title {
+        if !title && !vr_active {
             let view = bob * horizon_client::camera::view_matrix(yaw, pitch);
             let aspect = size[0] as f32 / size[1].max(1) as f32;
             self.item_activation_geometry(camera_alpha as f32, view, aspect, &mut hand);
@@ -11078,6 +11103,8 @@ impl<'a> Game<'a> {
             pad: Default::default(),
             touch: Default::default(),
             vr_aim: None,
+            vr_config: horizon_xr::VrConfig::default(),
+            vr_inv_last: (None, ""),
             #[cfg(target_os = "android")]
             mobile: Default::default(),
             input_mode: horizon_client::input_mode::InputMode::first(cfg!(target_os = "android")),

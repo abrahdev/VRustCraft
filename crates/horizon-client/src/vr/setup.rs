@@ -828,7 +828,7 @@ impl<B: SetupBackend> VrSetup<B> {
                     .extension()
                     .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
                     .unwrap_or_default();
-                if ext != "zip" {
+                if !matches!(ext.as_str(), "zip" | "hshader" | "hmod") {
                     continue;
                 }
                 let path = entry.path();

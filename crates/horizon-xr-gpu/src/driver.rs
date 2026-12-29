@@ -860,6 +860,7 @@ impl XrFrameDriver {
             },
             |_: &[EyeFrame], _: &UiTarget<'_>| Ok(()),
             false,
+            |_: &[EyeFrame]| None,
         )
     }
 
@@ -889,6 +890,7 @@ impl XrFrameDriver {
             draw_views,
             |_: &[EyeFrame], _: &UiTarget<'_>| Ok(()),
             false,
+            |_: &[EyeFrame]| None,
         )
     }
 
@@ -960,7 +962,32 @@ impl XrFrameDriver {
         F: FnMut(&[EyeFrame], &[EyeTarget<'_>]) -> Result<(), String>,
         U: FnMut(&[EyeFrame], &UiTarget<'_>) -> Result<(), String>,
     {
-        self.run_frame_inner(before_locate, draw_views, draw_ui, true)
+        self.run_frame_inner(
+            before_locate,
+            draw_views,
+            draw_ui,
+            true,
+            |_: &[EyeFrame]| None,
+        )
+    }
+
+    /// Like [`Self::run_frame_multi_ui`], with `shape_ui` called after the draw callbacks
+    /// with the located eye frames to choose this frame's UI quad pose/size (for example a
+    /// head-locked menu panel or a wrist HUD). Returning `None` keeps the installed layer.
+    pub fn run_frame_multi_ui_with_pose<H, F, U, P>(
+        &mut self,
+        before_locate: H,
+        draw_views: F,
+        draw_ui: U,
+        shape_ui: P,
+    ) -> Result<FrameOutcome, XrGpuError>
+    where
+        H: FnMut(&openxr::Session<openxr::Vulkan>, openxr::Time) -> Result<(), XrGpuError>,
+        F: FnMut(&[EyeFrame], &[EyeTarget<'_>]) -> Result<(), String>,
+        U: FnMut(&[EyeFrame], &UiTarget<'_>) -> Result<(), String>,
+        P: FnMut(&[EyeFrame]) -> Option<UiQuadLayer>,
+    {
+        self.run_frame_inner(before_locate, draw_views, draw_ui, true, shape_ui)
     }
 
     /// Pump pending OpenXR instance/session events without waiting for a frame.
@@ -1029,17 +1056,19 @@ impl XrFrameDriver {
     /// event-pump/frame-acquire/locate path handing all views (and, when
     /// `use_ui_layer` and a UI layer is installed, the UI target) to the
     /// callbacks.
-    fn run_frame_inner<H, F, U>(
+    fn run_frame_inner<H, F, U, P>(
         &mut self,
         mut before_locate: H,
         mut draw_views: F,
         mut draw_ui: U,
         use_ui_layer: bool,
+        mut shape_ui: P,
     ) -> Result<FrameOutcome, XrGpuError>
     where
         H: FnMut(&openxr::Session<openxr::Vulkan>, openxr::Time) -> Result<(), XrGpuError>,
         F: FnMut(&[EyeFrame], &[EyeTarget<'_>]) -> Result<(), String>,
         U: FnMut(&[EyeFrame], &UiTarget<'_>) -> Result<(), String>,
+        P: FnMut(&[EyeFrame]) -> Option<UiQuadLayer>,
     {
         if let Some(outcome) = self.poll_events_inner()? {
             return Ok(outcome);
@@ -1292,6 +1321,16 @@ impl XrFrameDriver {
                 return Err(release_error);
             }
             return Err(XrGpuError::EyeDraw(message));
+        }
+
+        if ui_requested && let Some(layer) = shape_ui(&self.eyes) {
+            if let Some(ui) = self.ui_layer.as_mut()
+                && layer
+                    .validate_for_swapchain(ui.swapchain.width(), ui.swapchain.height())
+                    .is_ok()
+            {
+                ui.layer = layer;
+            }
         }
 
         // The draw callbacks must have finished all GPU work into the waited

@@ -102,41 +102,128 @@ fn label_text(label: added::Label) -> Text {
 impl OptionsUi {
     /// Horizon Settings: its pages, then the pages crates registered for it.
     pub(super) fn horizon_rows(&self, s: &Settings) -> Vec<Row> {
-        // Two to a row, as vanilla's OptionsList.addSmall lays out
-        // buttons; each opens one of Horizon's settings pages. Each page has
-        // one way in: graphics and shader packs are Video Settings' (the graphics
-        // screen), the controller is Controls', mods are the Options screen's. The
-        // registry's mod browser is Horizon's own and opens from here, not from the
-        // two-button Mods footer.
         let open = |key: &str, page: Page| button(0.0, 0.0, 150.0, tr(key), Act::Push(page));
-        let mut rows: Vec<Row> = vec![
-            Row::Buttons(
-                open("horizon.pages.open.extras", Page::Extras),
-                Some(open("horizon.pages.open.pvp", Page::Pvp)),
-            ),
-            Row::Buttons(
-                open(
-                    "horizon.pages.open.split_setup",
-                    if self.split_guest {
-                        Page::SplitProfiles
-                    } else {
-                        Page::SplitSetup
-                    },
-                ),
-                Some(open("horizon.pages.open.studio", Page::Studio)),
-            ),
-            // No AI hides the AI Agent page and everything AI.
-            if s.extras.no_ai {
-                Row::Buttons(self.extra_button(s, crate::extras::Item::NoAi), None)
+        // VR settings (Vivecraft-style options the headset user can edit in place), first
+        // so they are visible as soon as Horizon Settings opens.
+        let vr = &self.vr;
+        let cell = |label: &str, value: String, index: u8| {
+            button(
+                0.0,
+                0.0,
+                150.0,
+                Text::option_name_value(tr(label), Text::literal(value)),
+                Act::VrCycle(index),
+            )
+        };
+        let on_off = |value: bool| {
+            lang::get(if value {
+                "horizon.vr.on"
             } else {
-                Row::Buttons(
-                    open("horizon.pages.open.agent", Page::Agent),
-                    Some(self.extra_button(s, crate::extras::Item::NoAi)),
-                )
-            },
-            Row::Buttons(open("horizon.mods.browse", Page::ModBrowser), None),
-        ];
+                "horizon.vr.off"
+            })
+        };
+        let hud = lang::get(if vr.hud_lock_wrist {
+            "horizon.vr.wrist"
+        } else {
+            "horizon.vr.head"
+        });
+        let mode = lang::get(if vr.seated {
+            "horizon.vr.seated"
+        } else {
+            "horizon.vr.standing"
+        });
+        let turn = if vr.smooth_turn {
+            lang::get("horizon.vr.smooth")
+        } else {
+            format!("{:.0}°", vr.snap_turn_degrees)
+        };
+        let arms = lang::get(if vr.arm_mode_shoulder {
+            "horizon.vr.arm_shoulder"
+        } else {
+            "horizon.vr.arm_forearm"
+        });
+        let ui_mode = lang::get(match vr.ui_mode {
+            0 => "horizon.vr.ui_forearm",
+            1 => "horizon.vr.ui_fixed",
+            _ => "horizon.vr.ui_head",
+        });
+        let body = lang::get(if vr.show_body {
+            "horizon.vr.body_shown"
+        } else {
+            "horizon.vr.body_hidden"
+        });
+        let mut rows: Vec<Row> = Vec::new();
+        rows.push(Row::Header("horizon.vr.header"));
+        rows.push(Row::Buttons(
+            cell(
+                "horizon.vr.resolution",
+                format!("{:.2}x", vr.eye_resolution_scale),
+                0,
+            ),
+            Some(cell(
+                "horizon.vr.world_scale",
+                format!("{:.2}", vr.world_scale),
+                1,
+            )),
+        ));
+        rows.push(Row::Buttons(
+            cell("horizon.vr.hud_lock", hud, 2),
+            Some(cell("horizon.vr.mode", mode, 3)),
+        ));
+        rows.push(Row::Buttons(
+            cell(
+                "horizon.vr.player_height",
+                format!("{:.2} m", vr.standing_eye_height),
+                4,
+            ),
+            Some(cell("horizon.vr.auto_sprint", on_off(vr.auto_sprint), 5)),
+        ));
+        rows.push(Row::Buttons(
+            cell("horizon.vr.turn", turn, 6),
+            Some(cell("horizon.vr.arm_mode", arms, 7)),
+        ));
+        rows.push(Row::Buttons(
+            cell("horizon.vr.ui_mode", ui_mode, 8),
+            Some(cell("horizon.vr.body", body, 9)),
+        ));
+        rows.push(Row::Buttons(
+            cell(
+                "horizon.vr.refresh_rate",
+                format!("{} Hz", vr.refresh_hz),
+                10,
+            ),
+            None,
+        ));
+        rows.push(Row::Buttons(
+            open("horizon.pages.open.extras", Page::Extras),
+            Some(open("horizon.pages.open.pvp", Page::Pvp)),
+        ));
+        rows.push(Row::Buttons(
+            open(
+                "horizon.pages.open.split_setup",
+                if self.split_guest {
+                    Page::SplitProfiles
+                } else {
+                    Page::SplitSetup
+                },
+            ),
+            Some(open("horizon.pages.open.studio", Page::Studio)),
+        ));
+        // No AI hides the AI Agent page and everything AI.
+        rows.push(if s.extras.no_ai {
+            Row::Buttons(self.extra_button(s, crate::extras::Item::NoAi), None)
+        } else {
+            Row::Buttons(
+                open("horizon.pages.open.agent", Page::Agent),
+                Some(self.extra_button(s, crate::extras::Item::NoAi)),
+            )
+        });
+        rows.push(Row::Buttons(
+            open("horizon.mods.browse", Page::ModBrowser),
+            None,
+        ));
         self.added_entries(&mut rows);
+        rows.push(Row::Note(lang::get("horizon.vr.note")));
         rows
     }
 
@@ -333,7 +420,8 @@ mod tests {
 
     /// Clicks the active button that does `act`, with Shift held or not.
     fn press(ui: &mut OptionsUi, s: &mut Settings, act: Act, shift: bool) -> Vec<Event> {
-        let size = (480.0, 240.0);
+        // Tall enough that Horizon Settings' VR rows don't scroll its page buttons out of view.
+        let size = (480.0, 360.0);
         let (widgets, ..) = ui.layout(s, size.0, size.1);
         let (x, y) = widgets
             .iter()
@@ -348,7 +436,7 @@ mod tests {
             .unwrap_or_else(|| panic!("no button does {act:?}"));
         ui.shift = shift;
         let atlas = super::super::tests::atlas();
-        ui.click(s, &atlas, x, y, size, [480, 240], false, false)
+        ui.click(s, &atlas, x, y, size, [480, 360], false, false)
     }
 
     #[test]

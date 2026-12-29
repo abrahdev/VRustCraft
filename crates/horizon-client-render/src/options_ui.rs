@@ -2173,6 +2173,8 @@ pub(crate) enum Act {
     DeleteGpuDriver(String),
     ImportGpuDriver,
     RestartGame,
+    /// Cycle the VR setting at this index (`VrOptions`).
+    VrCycle(u8),
 }
 #[derive(Clone, Debug, PartialEq)]
 enum WKind {
@@ -2296,6 +2298,53 @@ pub enum SkinAction {
     /// Ely.by's page where the playing Ely.by account changes its skin.
     ElySite,
 }
+/// Snapshot of the VR settings shown on Horizon Settings' VR section. The game fills it from
+/// `vr.json` and handles [`Event::VrCycle`] to change the indexed setting and persist it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VrOptions {
+    /// Per-eye resolution scale.
+    pub eye_resolution_scale: f32,
+    /// World size in blocks per stage metre.
+    pub world_scale: f32,
+    /// Standing HUD placement on the left wrist (`true`) or head-locked (`false`).
+    pub hud_lock_wrist: bool,
+    /// Seated mode.
+    pub seated: bool,
+    /// Calibrated standing eye height in metres.
+    pub standing_eye_height: f32,
+    /// Automatic sprint at full forward.
+    pub auto_sprint: bool,
+    /// Snap turn step in degrees.
+    pub snap_turn_degrees: f32,
+    /// Smooth turn instead of snap turn.
+    pub smooth_turn: bool,
+    /// Shoulder-anchored arms instead of free controller forearms.
+    pub arm_mode_shoulder: bool,
+    /// Interface placement: 0 left forearm, 1 fixed floating, 2 follows head.
+    pub ui_mode: u8,
+    /// Draw the player's own body model in first-person VR.
+    pub show_body: bool,
+    /// Requested headset refresh rate in Hz (`72` or `90`).
+    pub refresh_hz: u32,
+}
+impl Default for VrOptions {
+    fn default() -> Self {
+        Self {
+            eye_resolution_scale: 1.0,
+            world_scale: 1.0,
+            hud_lock_wrist: true,
+            seated: false,
+            standing_eye_height: 1.62,
+            auto_sprint: true,
+            snap_turn_degrees: 45.0,
+            smooth_turn: false,
+            arm_mode_shoulder: false,
+            ui_mode: 0,
+            show_body: true,
+            refresh_hz: 90,
+        }
+    }
+}
 /// What the game must do after an interaction.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -2417,6 +2466,8 @@ pub enum Event {
     OpenStudioFolder,
     /// Start playback from the selected Studio recording.
     OpenStudioReplay(std::path::PathBuf),
+    /// A VR setting row on Horizon Settings was clicked: cycle setting `u8`.
+    VrCycle(u8),
 }
 /// A row of the Music page: the track, and the pool it is played from.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -2550,6 +2601,8 @@ pub struct OptionsUi {
     pub agent_recording: bool,
     /// The Music page's groups (set by the game when it opens the page).
     pub music_groups: Vec<MusicGroup>,
+    /// The VR settings the Horizon Settings page shows (set by the game from `vr.json`).
+    pub vr: VrOptions,
     /// Keyboard focus: the interactive target currently focused.
     focus: Option<FocusId>,
     /// The focus came from keyboard or pad navigation, so the mouse wheel steps it
@@ -2726,6 +2779,7 @@ impl Default for OptionsUi {
             calibrate: Vec::new(),
             agent_recording: false,
             music_groups: Vec::new(),
+            vr: VrOptions::default(),
             focus: None,
             focus_from_keyboard: false,
             can_change_value: false,
@@ -4511,9 +4565,7 @@ impl OptionsUi {
                 let page = &self.skin;
                 let mut rows = if let Some(name) = &self.profile_name {
                     let mut rows = vec![Row::Note(
-                        tr("horizon.account.active")
-                            .plain()
-                            .replacen("%s", name, 1),
+                        tr("horizon.account.active").plain().replacen("%s", name, 1),
                     )];
                     if !self.wardrobe_enabled {
                         rows.push(Row::Note(tr("horizon.account.name_in_accounts").plain()));
@@ -5627,6 +5679,7 @@ impl OptionsUi {
                         Act::PlayMusicTrack(event, track) => {
                             events.push(Event::PlayMusicTrack(event.clone(), track.clone()));
                         }
+                        Act::VrCycle(index) => events.push(Event::VrCycle(*index)),
                         Act::MusicTrackOn(track, was_on) => {
                             s.extras
                                 .music_off
@@ -7023,6 +7076,7 @@ impl OptionsUi {
                         Act::PlayMusicTrack(event, track) => {
                             events.push(Event::PlayMusicTrack(event, track.clone()));
                         }
+                        Act::VrCycle(index) => events.push(Event::VrCycle(index)),
                         Act::MusicTrackOn(track, was_on) => {
                             s.extras
                                 .music_off

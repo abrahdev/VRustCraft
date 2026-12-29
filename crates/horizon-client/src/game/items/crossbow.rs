@@ -292,6 +292,9 @@ impl Game<'_> {
         let Some(eye) = self.eye_position() else {
             return;
         };
+        let Some((spawn, (shot_yaw, shot_pitch))) = self.projectile_origin_rotation() else {
+            return;
+        };
         let Some(bow) = self.held_mut().as_mut() else {
             return;
         };
@@ -320,8 +323,8 @@ impl Game<'_> {
         };
         // ProjectileWeaponItem.shoot: angles fanned 10 degrees apart.
         let spread = if count > 1 { 10.0 } else { 0.0 };
-        let view = glam::DVec3::from_array(view_vector(self.yaw, self.pitch));
-        let up = glam::DVec3::from_array(view_vector(self.yaw, self.pitch - 90.0));
+        let view = glam::DVec3::from_array(view_vector(shot_yaw, shot_pitch));
+        let up = glam::DVec3::from_array(view_vector(shot_yaw, shot_pitch - 90.0));
         for (index, ammo) in charged.iter().enumerate() {
             let angle = if count > 1 {
                 -spread + 2.0 * spread * index as f64 / (count - 1) as f64
@@ -339,7 +342,7 @@ impl Game<'_> {
             // eyes, spread by its own random; three durability.
             let rocket = &*ammo.item == FIREWORK_ROCKET;
             if rocket {
-                let at = Vec3::new(eye[0], eye[1] - f64::from(0.15f32), eye[2]);
+                let at = Vec3::new(spawn[0], spawn[1] - f64::from(0.05f32), spawn[2]);
                 // Its first tick posts the shot (Projectile.tick).
                 self.launch_angled_rocket(at, ammo, Some(Who::Player), |own| {
                     let mut shot = Projectile::new(ProjectileKind::Snowball, at, None);
@@ -359,7 +362,7 @@ impl Game<'_> {
                 };
                 let mut arrow = Projectile::new(
                     kind,
-                    Vec3::new(eye[0], eye[1] - 0.1, eye[2]),
+                    Vec3::new(spawn[0], spawn[1], spawn[2]),
                     Some(Who::Player),
                 );
                 if let Some(a) = arrow.arrow.as_mut() {

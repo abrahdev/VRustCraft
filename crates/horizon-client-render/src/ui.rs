@@ -1,6 +1,24 @@
 //! Shared GUI widgets drawn as HUD quads: nine-slice sprites (gui.scaling
 //! metadata), buttons, sliders, tiled menu backgrounds, separators and the
 //! EditBox text field with vanilla cursor, selection and scrolling.
+use std::cell::Cell;
+
+thread_local! {
+    /// VR UI batches skip full-screen menu backdrops (the world/title stays visible behind
+    /// floating menus and the gray backdrop does not paint a full-screen quad in the headset).
+    static VR_NO_BACKGROUND: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether UI drawing should omit full-screen menu backdrops (VR UI quad layer).
+pub fn vr_no_background() -> bool {
+    VR_NO_BACKGROUND.with(|flag| flag.get())
+}
+
+/// Enable/disable skipping full-screen menu backdrops for subsequent HUD drawing on this thread.
+pub fn set_vr_no_background(skip: bool) {
+    VR_NO_BACKGROUND.with(|flag| flag.set(skip));
+}
+
 use crate::{
     hud::{HudAtlas, HudBatch, Rect, rgba},
     text::Text,
@@ -896,6 +914,9 @@ pub fn menu_background(
     h: f32,
     in_world: bool,
 ) {
+    if vr_no_background() {
+        return;
+    }
     let sprite = if in_world {
         "gui/inworld_menu_background"
     } else {
@@ -955,6 +976,9 @@ pub fn list_background(
     bottom: f32,
     in_world: bool,
 ) {
+    if vr_no_background() {
+        return;
+    }
     let sprite = if in_world {
         "gui/inworld_menu_list_background"
     } else {

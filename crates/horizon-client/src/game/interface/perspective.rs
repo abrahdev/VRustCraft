@@ -560,6 +560,7 @@ impl Game<'_> {
         let bed = self.sleeping.map_or(0, |head| self.bed_facing(head));
         let spectator = self.spectator();
         let ridden = self.ridden_body();
+        let vr_turn = self.windowless_vr_active();
         let Some(m) = self.player_model.as_mut() else {
             return;
         };
@@ -590,7 +591,11 @@ impl Game<'_> {
                 m.body_yaw +=
                     wrap(horizon_client::mobs::riders::solve_body_rot(yaw, body) - m.body_yaw);
             }
-            // A minecart's, a cushion's: the body turns as on foot.
+            // A minecart's, a cushion's: the body turns as on foot. In VR the character
+            // faces the view directly so its first-person body and shoulders turn with it.
+            None if vr_turn => {
+                m.body_yaw = yaw;
+            }
             None => {
                 let mut target = m.body_yaw;
                 if dx * dx + dz * dz > 0.002_500_000_2 {
@@ -750,10 +755,22 @@ impl Game<'_> {
             m.head_pitch = pitch;
         }
     }
+    /// Whether the player's own body is drawn in first-person VR (`[vr].showBody`):
+    /// first person, not on the title, in a world, with a player model to draw.
+    fn vr_body_first_person(&self) -> bool {
+        self.windowless_vr_active()
+            && self.title.is_none()
+            && self.vr_config.show_body
+            && self.camera_type.is_first_person()
+            && self.player.is_some()
+    }
     /// `LevelExtractor`'s skip of the camera entity: the player's own body
     /// is drawn unless the camera is in first person, or while it sleeps.
     pub(super) fn own_body_in_view(&self) -> bool {
-        !self.camera_type.is_first_person() || self.sleeping.is_some() || self.studio.flying()
+        !self.camera_type.is_first_person()
+            || self.sleeping.is_some()
+            || self.studio.flying()
+            || self.vr_body_first_person()
     }
     /// Whether the player's own model shows in the world view (its body or,
     /// while invisible, only its armour and held items).
@@ -821,11 +838,24 @@ impl Game<'_> {
         };
         let listened = self.mob_render_listened();
         let pre = self.mod_render_pre(m, Some(who), listened, alpha as f32, camera, packed, out);
-        let Some(hidden) = pre else {
+        let Some(mut hidden) = pre else {
             return;
         };
+        let vr_body_fp = self.vr_body_first_person();
+        if vr_body_fp {
+            // The tracked head/controllers own the first-person head and arms; show the
+            // torso/legs so the body is visible without duplicate limbs inside the eyes.
+            hidden.hide(mod_api::HumanoidPart::Head);
+            hidden.hide(mod_api::HumanoidPart::RightArm);
+            hidden.hide(mod_api::HumanoidPart::LeftArm);
+        }
         // The mods' layers' posed parts, kept from the draw below while they want them.
         let (mut parts, layers) = (None, self.mod_layers(m));
+        let armor_layers = if vr_body_fp {
+            Vec::new()
+        } else {
+            self.player_armor_layers()
+        };
         // A spectator still draws its own model in third person: the poses'
         // visibility (set by player_model_visibility) hides body parts, and
         // translucent_body marks the body OIT for the ghostly look. Only first
@@ -838,7 +868,7 @@ impl Game<'_> {
                 &lookup,
                 packed,
                 self.res.mob_data(),
-                &self.player_armor_layers(),
+                &armor_layers,
                 hidden,
                 (listened || layers.is_some()).then_some(&mut parts),
                 out,
@@ -851,7 +881,7 @@ impl Game<'_> {
                 &lookup,
                 packed,
                 self.res.mob_data(),
-                &self.player_armor_layers(),
+                &armor_layers,
                 (listened || layers.is_some()).then_some(&mut parts),
                 out,
             );
@@ -884,9 +914,11 @@ impl Game<'_> {
             self.spin_attack_geometry(m, camera, alpha as f32, packed, out);
             self.shoulder_parrots_geometry(m, camera, alpha as f32, packed, out);
             self.stuck_in_body_geometry(m, self.own_entity_id(), camera, alpha as f32, packed, out);
-            self.held_item_geometry(m, camera, alpha, packed, true, None, out);
-            // CustomHeadLayer: a pumpkin, skull or other head item.
-            self.head_item_geometry(m, camera, alpha, packed, true, out);
+            if !vr_body_fp {
+                self.held_item_geometry(m, camera, alpha, packed, true, None, out);
+                // CustomHeadLayer: a pumpkin, skull or other head item.
+                self.head_item_geometry(m, camera, alpha, packed, true, out);
+            }
             // Mods' layers (`register_entity_layers`), over vanilla's.
             self.mod_layer_geometry(
                 m,
