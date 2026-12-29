@@ -263,7 +263,11 @@ impl Game<'_> {
             } else {
                 horizon_client::cit::Hand::Main
             };
-            let state = self.resolve_item_in_hand(&stack, context, Some(&owner), seed, cit_hand);
+            // Resolve the model in the first-person context (for pulling/charged variants)
+            // but without baking vanilla's flat-screen first-person display pose into it:
+            // vr_item_local_matrix places the centered model in controller space directly.
+            let state =
+                self.resolve_item_in_hand_neutral(&stack, context, Some(&owner), seed, cit_hand);
             // Remove the flat first-person hand placement from item_pose: the remaining
             // swing/eat/bow motion is in controller-local hand space, placed by hand_world.
             let rest = horizon_client::first_person::item_pose(
@@ -278,8 +282,6 @@ impl Game<'_> {
                 attack,
                 ItemPose::Swing,
             );
-            // Controller-local placement/orientation for this kind of held item, then the
-            // model's FirstPerson display transform (already in `state`), plus the swing.
             let held = vr_item_local_matrix(
                 left,
                 &stack,
@@ -297,6 +299,11 @@ impl Game<'_> {
         }
         for vertex in &mut out[start..] {
             vertex.layer &= !horizon_client::gfx::OIT_ENTITY;
+        }
+        if out.len() > start {
+            // A shader pack draws the VR arms and held items through its entity program, like
+            // other world geometry, instead of Horizon's flat first-person hand pass.
+            self.mark_entity(start, "");
         }
     }
 
@@ -765,27 +772,60 @@ mod crumbling_sprite_tests {
         );
     }
 }
-/// Controller-local placement of a held item in VR (Vivecraft's per-kind transforms, before
-/// the item model's `firstperson_righthand`/`lefthand` display transform): a bow is held
-/// upright with its limbs in the vertical plane (pointing forward, not up), tools angle
-/// forward from the grip, and flat items/blocks sit at the palm instead of floating ahead
-/// of the hand. Translations stay outermost so they move the already-rotated model in
-/// controller space; sizes are unchanged.
+/// Controller-local placement of a held item in VR. The item's model is resolved with
+/// neutral centered geometry (`[-0.5, 0.5]`, `+X` sprite right, `+Y` up, `+Z` front) and
+/// this matrix applies rotation, scale and translation directly in the controller frame
+/// (`+X` right, `+Y` up, `-Z` aim/forward). `anchor` is the model's raw pixel-space point
+/// (0..1) that should sit at `target`.
 #[cfg(target_os = "android")]
 fn vr_item_local_matrix(left: bool, stack: &ItemStack, is_block: bool) -> glam::Mat4 {
-    use glam::{Mat4, Vec3};
+    use glam::{Mat4, Vec3, Vec4};
+    use std::f32::consts::FRAC_1_SQRT_2;
+
     let id: &str = &stack.item;
-    let sign = if left { -1.0 } else { 1.0 };
-    let t = |x: f32, y: f32, z: f32| Mat4::from_translation(Vec3::new(sign * x, y, z));
-    let rx = |deg: f32| Mat4::from_rotation_x(deg.to_radians());
-    let ry = |deg: f32| Mat4::from_rotation_y(deg.to_radians());
-    let rz = |deg: f32| Mat4::from_rotation_z(deg.to_radians());
+    // Direction of the player's centre line in this controller's local frame: +X for the
+    // left hand, -X for the right hand.
+    let inward = if left { 1.0 } else { -1.0 };
+    let basis = |x: Vec3, y: Vec3, z: Vec3| {
+        Mat4::from_cols(x.extend(0.0), y.extend(0.0), z.extend(0.0), Vec4::W)
+    };
+    let place = |rotation: Mat4, scale: f32, anchor: Vec3, target: Vec3| {
+        let model = rotation * Mat4::from_scale(Vec3::splat(scale));
+        let anchored = model.transform_point3(anchor - Vec3::splat(0.5));
+        Mat4::from_translation(target - anchored) * model
+    };
+    let rotation = |d: Vec3, e: Vec3| {
+        // The textures for weapons and bows lie along the diagonal d = (X + Y) / sqrt(2);
+        // e = (-X + Y) / sqrt(2) is their perpendicular in the sprite plane and n = d x e
+        // the face normal. X, Y and Z are recovered from d, e and n.
+        let normal = d.cross(e);
+        basis(
+            (d - e) * FRAC_1_SQRT_2,
+            (d + e) * FRAC_1_SQRT_2,
+            normal,
+        )
+    };
     if id == "minecraft:bow" || id.ends_with(":bow") {
-        // Vivecraft Bow_Roomscale: upright bow, arrow axis along the controller forward.
-        // Flipped 180 around the controller X axis from the previous pose (same centre).
-        t(-0.0725, -0.249, -0.399) * rx(70.0)
+        // Upright bow: the limb diagonal runs vertically, the wooden arc bulges forward
+        // (-Z) and the string faces the player. The hand grips the middle of the arc, a
+        // brace height ahead of the string plane.
+        let rot = rotation(Vec3::Y, Vec3::NEG_Z);
+        place(
+            rot,
+            0.50,
+            Vec3::new(0.25, 0.75, 0.5),
+            Vec3::new(inward * 0.035, -0.01, -0.06),
+        )
     } else if id == "minecraft:crossbow" || id.ends_with(":crossbow") {
-        t(-0.04, -0.015, -0.02) * ry(10.0) * Mat4::from_scale(Vec3::splat(0.5))
+        // Horizontal crossbow: the limb axis is sideways, the stock points down the aim
+        // (-Z), and the top face (+Z in the sprite) faces up toward the player's eyes.
+        let rot = rotation(Vec3::X, Vec3::NEG_Z);
+        place(
+            rot,
+            0.42,
+            Vec3::new(0.65, 0.35, 0.5),
+            Vec3::new(inward * 0.04, -0.015, -0.03),
+        )
     } else if id.ends_with("_sword")
         || id.ends_with("_pickaxe")
         || id.ends_with("_axe")
@@ -794,20 +834,46 @@ fn vr_item_local_matrix(left: bool, stack: &ItemStack, is_block: bool) -> glam::
         || id.ends_with("_spear")
         || id.ends_with("trident")
     {
-        // Vivecraft's default held orientation for swords/tools: blade forward from hand.
-        // Flipped 180 around the controller X axis from the previous upside-down pose.
-        t(-0.05, 0.002, -0.297) * rx(70.0) * Mat4::from_scale(Vec3::splat(0.7))
+        // Handheld tools and swords: the handle-to-tip diagonal points straight down the
+        // aim (-Z), with the flat sprite rolled 30 degrees up and inward so the player
+        // sees its face from above and behind the hand.
+        let forward = Vec3::NEG_Z;
+        let roll = 30f32.to_radians();
+        let normal = Vec3::new(inward * roll.sin(), roll.cos(), 0.0).normalize();
+        let across = normal.cross(forward).normalize();
+        let rot = rotation(forward, across);
+        place(
+            rot,
+            0.50,
+            Vec3::new(0.20, 0.20, 0.5),
+            Vec3::new(inward * 0.04, -0.015, -0.015),
+        )
     } else if id == "minecraft:torch" || id.ends_with(":torch") || id.ends_with("_torch") {
-        t(-0.05, -0.10, -0.10) * rx(-45.0) * Mat4::from_scale(Vec3::splat(0.7))
+        // Torch upright in the hand, flame up and sprite facing the player.
+        place(
+            Mat4::IDENTITY,
+            0.42,
+            Vec3::new(0.5, 0.03, 0.5),
+            Vec3::new(inward * 0.05, -0.06, -0.04),
+        )
     } else if is_block {
-        // Blocks (Vivecraft Block_Item): centred on the palm at the controller, slightly
-        // inward and ahead of the aim origin; turned 180 around up so the top faces the player.
-        t(-0.02, 0.0, -0.03) * ry(180.0) * rz(180.0) * rx(-135.0) * Mat4::from_scale(Vec3::splat(0.4))
+        // Blocks sit just ahead of the palm, turned so a vertical corner faces the player
+        // and the top is visible from above.
+        let rot = Mat4::from_rotation_y(45f32.to_radians());
+        place(
+            rot,
+            0.36,
+            Vec3::new(0.5, 0.5, 0.5),
+            Vec3::new(inward * 0.045, 0.01, -0.08),
+        )
     } else {
-        // Flat/generated items (Vivecraft Item): generated models carry a +Y/+Z display
-        // translation; cancel it in controller space so the sprite sits at the palm, turned
-        // 180 around up so its front face faces the player.
-        t(-0.058, -0.037, -0.107) * ry(180.0) * rz(180.0) * rx(-135.0) * Mat4::from_scale(Vec3::splat(0.4))
+        // Flat generated items sit upright facing the player, as the inventory icon.
+        place(
+            Mat4::IDENTITY,
+            0.38,
+            Vec3::new(0.5, 0.5, 0.5),
+            Vec3::new(inward * 0.04, 0.01, -0.08),
+        )
     }
 }
 

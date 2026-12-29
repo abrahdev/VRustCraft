@@ -31,14 +31,22 @@ Prerequisites on the build machine:
 ```sh
 export ANDROID_HOME="$HOME/Android/Sdk"
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+export CARGO_TARGET_DIR="$PWD/target/t3b-runtime"   # keep one warm cache
 python3 packaging/vr/build_vr_apk.py --variant starling --profile quick
+# Fast local edit-build-test loop (incremental, opt-level 1):
+python3 packaging/vr/build_vr_apk.py --variant starling --profile iterate
 # Package an already built library:
 python3 packaging/vr/build_vr_apk.py --variant starling --profile quick --no-build
 # Probe variant:
 python3 packaging/vr/build_vr_apk.py
 # Automatic adb install after building:
-python3 packaging/vr/build_vr_apk.py --variant starling --profile quick --install
+python3 packaging/vr/build_vr_apk.py --variant starling --profile iterate --install
 ```
+
+Use `--profile iterate` while changing code: it enables incremental compilation and builds the
+whole graph at `opt-level = 1`. Use `--profile quick` for performance tests and release candidates
+(it keeps the renderer at full optimization and builds deterministically), and `--no-build` when
+only packaging files changed.
 
 `--label` and `--application-id` overrides are validated and XML-escaped in a single substitution
 pass. When compiling the library (without `--no-build`), `build_library` exports
@@ -145,8 +153,8 @@ adb push my-mod.hmod /sdcard/Android/data/dev.vrustcraft/files/import/
 
 The app installs queued files while running (or on the next launch) into `resourcepacks/`,
 `shaderpacks/`, `horizon-mods/`, `saves/` or `resources/`, removing the queued file after install.
-Shader pack files can be installed and listed; world shader-pack rendering in stereo VR is still in
-progress. Resource packs, data/content mods and worlds use the normal game paths.
+Iris/OptiFine shader packs run per eye in stereo VR (Horizon `.hshader` packages remain disabled).
+Resource packs, data/content mods and worlds use the normal game paths.
 
 ## What the probe does
 
@@ -166,8 +174,8 @@ progress. Resource packs, data/content mods and worlds use the normal game paths
 
 - Current APKs are debug-signed development builds (~149 MB for the game APK), not store/release
   distribution builds.
-- VRustCraft is an active VR fork: some Vivecraft-style locomotion/UI/convenience features and stereo
-  shader-pack rendering remain in progress. See [docs/vr/CONTROLS.md](../../docs/vr/CONTROLS.md),
+- VRustCraft is an active VR fork: some Vivecraft-style locomotion/UI/convenience features and
+  native `.hshader` packs remain in progress. See [docs/vr/CONTROLS.md](../../docs/vr/CONTROLS.md),
   [docs/vr/ARCHITECTURE.md](../../docs/vr/ARCHITECTURE.md) and
   [docs/vr/INTEGRATION.md](../../docs/vr/INTEGRATION.md).
 - The probe does not render the game; it is the standalone OpenXR/Vulkan multiview demo. Foveation,

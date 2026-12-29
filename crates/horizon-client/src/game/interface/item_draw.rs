@@ -531,6 +531,30 @@ impl Game<'_> {
         seed: i32,
         hand: CitHand,
     ) -> ItemRenderState {
+        self.resolve_item_in_hand_inner(stack, display, owner, seed, hand, false)
+    }
+    /// [`Self::resolve_item_in_hand`] without the vanilla first-person display pose:
+    /// VR places held items directly from the tracked controller pose.
+    #[cfg(target_os = "android")]
+    pub(super) fn resolve_item_in_hand_neutral(
+        &self,
+        stack: &ItemStack,
+        display: DisplayContext,
+        owner: Option<&OwnerState>,
+        seed: i32,
+        hand: CitHand,
+    ) -> ItemRenderState {
+        self.resolve_item_in_hand_inner(stack, display, owner, seed, hand, true)
+    }
+    fn resolve_item_in_hand_inner(
+        &self,
+        stack: &ItemStack,
+        display: DisplayContext,
+        owner: Option<&OwnerState>,
+        seed: i32,
+        hand: CitHand,
+        neutral_display: bool,
+    ) -> ItemRenderState {
         let level = self.item_level();
         let renderer = &self.pack.item_renderer;
         let (rule, glint) = renderer.cit.as_ref().map_or((None, None), |cit| {
@@ -546,15 +570,29 @@ impl Game<'_> {
                     .glint(stack, hand, max_damage, self.has_foil(stack)),
             )
         });
-        let mut state = renderer.resolve_with_rule(
-            &item_render::stack_view(stack),
-            display,
-            owner,
-            Some(&level),
-            seed,
-            &self.item_env(),
-            rule,
-        );
+        let view = item_render::stack_view(stack);
+        let env = self.item_env();
+        let mut state = if neutral_display {
+            renderer.resolve_with_rule_neutral_display(
+                &view,
+                display,
+                owner,
+                Some(&level),
+                seed,
+                &env,
+                rule,
+            )
+        } else {
+            renderer.resolve_with_rule(
+                &view,
+                display,
+                owner,
+                Some(&level),
+                seed,
+                &env,
+                rule,
+            )
+        };
         if let Some(glint) = glint {
             // The pack's enchantment rules replace vanilla's glint unless one keeps it, so far
             // only in the GUI, where their own layers draw: held, dropped and framed items keep

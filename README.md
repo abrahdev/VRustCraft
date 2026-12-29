@@ -64,8 +64,9 @@ Android window.
 VRustCraft is in active VR development. Builds have been run and profiled on a physical Meta Quest 3.
 Some areas are still in progress:
 
-- World shader packs (`shaders/` format) can be installed and listed, but the VR renderer does not yet
-  run them in stereo; resource packs and data/content mods use the normal game paths.
+- Iris/OptiFine world shader packs (`shaders/` format) run per eye in stereo VR; Horizon's own
+  `.hshader` packages are not enabled in VR yet. Resource packs and data/content mods use the normal
+  game paths.
 - Full teleport locomotion wiring, radial-menu polish, physical sneak/jump trackers and player-height
   calibration are still being completed; the default bindings and settings are documented in
   [docs/vr/CONTROLS.md](docs/vr/CONTROLS.md).

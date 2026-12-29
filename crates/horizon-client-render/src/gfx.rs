@@ -3223,8 +3223,9 @@ impl Renderer {
         let vr_size = vr
             .as_ref()
             .map(|vr| winit::dpi::PhysicalSize::new(vr.width, vr.height));
-        // VR draws an SDR eye target with no shader pack: force the request's SDR/no-pack
-        // flags and the flat-draw pack state whatever the picked pack asked for.
+        // VR draws into 8-bit UNORM eye targets: force the request's SDR flags whatever the
+        // picked pack asked for. Iris shader packs run per eye; the mesh layout still follows
+        // `shader_pack` below.
         let request = if vr_mode {
             output::FrameRequest {
                 linear_pack: false,
@@ -3234,7 +3235,6 @@ impl Renderer {
         } else {
             request
         };
-        let shader_pack = shader_pack && !vr_mode;
         // VR brings its own device and eye textures; there is no window surface to wait for
         // and neither the boot renderer nor a previous renderer takes part.
         let boot = if vr_mode { None } else { boot };
@@ -7933,17 +7933,6 @@ impl Renderer {
         pack: Option<horizon_shaders::Post>,
         block_ids: &[i32],
     ) -> std::result::Result<Option<(Vec<String>, Vec<String>)>, pack_post::Refused> {
-        // No `shaders/` packs in VR: the eye path draws Horizon's own terrain pass alone.
-        // Remember the dimension as handled without a pack, so a caller's dimension check does
-        // not retry every frame.
-        if self.vr {
-            self.pack_loading = None;
-            self.native = None;
-            self.pack_atlas = None;
-            self.pack_material_atlases = None;
-            self.pack_post = Some((dimension, None));
-            return Ok(None);
-        }
         if pack.is_none() {
             self.pack_atlas = None;
             self.pack_material_atlases = None;
@@ -8020,12 +8009,6 @@ impl Renderer {
         dimension: i32,
         post: std::result::Result<Option<pack_post::PackPost>, pack_post::Refused>,
     ) -> std::result::Result<Option<(Vec<String>, Vec<String>)>, pack_post::Refused> {
-        if self.vr {
-            self.pack_post = Some((dimension, None));
-            self.pack_atlas = None;
-            self.pack_material_atlases = None;
-            return Ok(None);
-        }
         let mut post = match post {
             Ok(post) => post,
             Err(e) => {
@@ -8111,16 +8094,6 @@ impl Renderer {
         label: String,
         started: std::time::Instant,
     ) {
-        // No `shaders/` packs in VR: do not run the pack closure or spawn a compile thread.
-        // Mark the dimension handled with no pack so callers do not retry every frame.
-        if self.vr {
-            self.pack_loading = None;
-            self.native = None;
-            self.pack_atlas = None;
-            self.pack_material_atlases = None;
-            self.pack_post = Some((dimension, None));
-            return;
-        }
         let device = self.device.clone();
         let queue = self.queue.clone();
         let adapter = self.adapter.clone();
@@ -9906,7 +9879,7 @@ impl Renderer {
             .as_mut()
             .and_then(|p| p.1.as_mut())
             .filter(|_| !frame.title)
-            .and_then(|p| p.shadow_view(frame))
+            .and_then(|p| p.shadow_view_for_eye(frame, views.primary().eye))
             .or_else(|| {
                 // One of Horizon's own packs with `[shadow]` uses the same lists.
                 let native = self.native.as_ref().filter(|_| !frame.title)?;
@@ -13242,24 +13215,45 @@ impl Renderer {
             // Below the screen's size `final` works at the world's size too (a program reading
             // the buffers by pixel lines up), and the picture goes up sharper than a stretch.
             let upscale = self.world_post.upscales_pack();
-            post.run(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                color,
-                depth,
-                if upscale { color } else { &view_target },
-                frame,
-                &frame.pack,
-                size,
-                if upscale {
-                    size
-                } else {
-                    [self.config.width, self.config.height]
-                },
-                pages,
-                &mut terrain,
-            );
+            let primary = *views.primary();
+            let eye = primary.eye.map(|slot| (&primary, slot));
+            let window = if upscale {
+                size
+            } else {
+                [self.config.width, self.config.height]
+            };
+            if let Some(eye) = eye {
+                post.run_eye(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    color,
+                    depth,
+                    if upscale { color } else { &view_target },
+                    frame,
+                    eye,
+                    &frame.pack,
+                    size,
+                    window,
+                    pages,
+                    &mut terrain,
+                );
+            } else {
+                post.run(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    color,
+                    depth,
+                    if upscale { color } else { &view_target },
+                    frame,
+                    &frame.pack,
+                    size,
+                    window,
+                    pages,
+                    &mut terrain,
+                );
+            }
             // Keep the capacity, not the buffers: a page the arena frees must not stay alive
             // here until the next shader-pack frame (or forever once the pack is off).
             self.pack_pages.clear();
@@ -17185,39 +17179,14 @@ mod vr_eye_tests {
         assert!(renderer.vr_mode());
         assert_eq!(renderer.eye_size(), Some([width, height]));
 
-        // Shader packs are off in VR: setting/loading one marks the dimension without a pack
-        // and never starts a build thread or calls the pack closure.
+        // Shader packs can be selected in VR too (per eye); a fresh renderer has none loaded.
         assert_eq!(renderer.shader_pack_dimension(), None);
         assert!(matches!(renderer.set_shader_pack(0, None, &[]), Ok(None)));
         assert_eq!(renderer.shader_pack_dimension(), Some(0));
         assert_eq!(renderer.shader_pack_kind(), None);
         assert!(!renderer.pack_post_active());
-        let built = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let built_flag = built.clone();
-        renderer.load_shader_pack(
-            1,
-            move || {
-                built_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                panic!("VR must not build a shader pack");
-            },
-            Vec::new(),
-            "vr-test".into(),
-            std::time::Instant::now(),
-        );
-        assert!(!built.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(!renderer.shader_pack_loading());
-        assert_eq!(renderer.shader_pack_dimension(), Some(1));
-        assert!(matches!(
-            renderer.install_shader_pack(
-                2,
-                Err(pack_post::Refused {
-                    reason: "not used".into(),
-                    notes: Vec::new(),
-                })
-            ),
-            Ok(None)
-        ));
-        assert_eq!(renderer.shader_pack_dimension(), Some(2));
+        renderer.drop_shader_packs();
+        assert_eq!(renderer.shader_pack_dimension(), None);
         assert!(renderer.poll_shader_pack().is_none());
         // `resize` is a window operation: in VR it must not make an offscreen target.
         renderer.resize(320, 200);

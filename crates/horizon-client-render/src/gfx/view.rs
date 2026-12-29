@@ -20,6 +20,9 @@ pub struct View {
     pub aspect: f32,
     /// `tan(fov_y / 2)`, for shaders rebuilding view rays from NDC.
     pub tan_half_fov: f32,
+    /// Stereo eye index (`0` left, `1` right) while drawing a headset eye; `None` for a flat
+    /// screen view or a symmetric boot frame.
+    pub eye: Option<u8>,
 }
 
 impl View {
@@ -31,6 +34,7 @@ impl View {
             projection: super::world_projection(fov_degrees, aspect, far),
             aspect,
             tan_half_fov: (fov_degrees.to_radians() / 2.0).tan(),
+            eye: None,
         }
     }
 

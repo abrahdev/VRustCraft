@@ -26,7 +26,10 @@ use crate::{
 use glam::{Mat3, Mat4, Vec3};
 use horizon_assets::{
     animation::AnimationMetadata,
-    item_bake::{BakedItemModel, SpriteLookup, SpriteMask, bake_item_model, bake_sprite_layer},
+    item_bake::{
+        BakedItemModel, SpriteLookup, SpriteMask, bake_item_model, bake_sprite_layer,
+        item_transform_matrix,
+    },
     item_model::{
         ClientItem, Context, DisplayContext, FoilType, ItemEnv, ItemModels, LayerContent,
         LevelState, OwnerState, PreparedParts, SpecialModel, StackView,
@@ -972,20 +975,28 @@ impl ItemRenderer {
         display: DisplayContext,
         (foil, transform): (FoilType, horizon_assets::math::Mat4),
         prepared: &PreparedParts,
+        neutral_display: bool,
     ) {
         let Some(prepared) = prepared.0.downcast_ref::<PreparedSpecial>() else {
             // Only `prepare_parts` makes them.
             return;
         };
         let base = &prepared.base;
+        let model = item_transform_matrix(None, false);
         for part in &prepared.parts {
+            let local = transform.mul(&part.pose);
             // Under `applyTransform`'s half-block offset, so a part's pose is about the model's
             // corner, as its elements are.
+            let matrix = if neutral_display {
+                model.mul(&local)
+            } else {
+                base.layer_matrix(display, &local)
+            };
             layers.push(LayerRender {
                 geometry: LayerGeometry::Quads(part.geometry.clone()),
                 tints: part.tints.clone(),
                 foil,
-                matrix: glam_matrix(&base.layer_matrix(display, &transform.mul(&part.pose))),
+                matrix: glam_matrix(&matrix),
                 uses_block_light: base.uses_block_light,
                 particle: sprite_name(&base.particle.sprite).to_owned(),
                 extents: part.extents.clone(),
@@ -1017,6 +1028,36 @@ impl ItemRenderer {
         seed: i32,
         env: &dyn ItemEnv,
         rule: Option<usize>,
+    ) -> ItemRenderState {
+        self.resolve_with_rule_inner(stack, display, owner, level, seed, env, rule, false)
+    }
+    /// [`Self::resolve_with_rule`] keeping the model's raw centered coordinates: the display
+    /// context still selects the model and its overrides, but the vanilla first-person display
+    /// pose is not baked into each layer. VR places held items directly from the controller pose.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_with_rule_neutral_display(
+        &self,
+        stack: &StackView,
+        display: DisplayContext,
+        owner: Option<&OwnerState>,
+        level: Option<&LevelState>,
+        seed: i32,
+        env: &dyn ItemEnv,
+        rule: Option<usize>,
+    ) -> ItemRenderState {
+        self.resolve_with_rule_inner(stack, display, owner, level, seed, env, rule, true)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_with_rule_inner(
+        &self,
+        stack: &StackView,
+        display: DisplayContext,
+        owner: Option<&OwnerState>,
+        level: Option<&LevelState>,
+        seed: i32,
+        env: &dyn ItemEnv,
+        rule: Option<usize>,
+        neutral_display: bool,
     ) -> ItemRenderState {
         let ctx = Context {
             display,
@@ -1069,6 +1110,7 @@ impl ItemRenderer {
                         display,
                         (layer.foil, layer.transform),
                         &prepared,
+                        neutral_display,
                     );
                     continue;
                 }
@@ -1076,11 +1118,16 @@ impl ItemRenderer {
             if layer.foil != FoilType::None {
                 animated = true;
             }
+            let matrix = if neutral_display {
+                item_transform_matrix(None, false).mul(&layer.transform)
+            } else {
+                baked.layer_matrix(display, &layer.transform)
+            };
             layers.push(LayerRender {
                 geometry,
                 tints: layer.tints,
                 foil: layer.foil,
-                matrix: glam_matrix(&baked.layer_matrix(display, &layer.transform)),
+                matrix: glam_matrix(&matrix),
                 uses_block_light: baked.uses_block_light,
                 particle: sprite_name(&baked.particle.sprite).to_owned(),
                 extents,

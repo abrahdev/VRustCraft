@@ -623,8 +623,9 @@ def build_library(variant: str, profile: str, ndk: Path, sdk: Path):
         )
         env["RUSTC_BOOTSTRAP"] = "1"
         # Matches packaging/android/build_apk.py: keep incremental compilation out of the symbol
-        # hashes of the workspace crates, wherever the build runs.
-        env["CARGO_INCREMENTAL"] = "0"
+        # hashes of reproducible quick/fast/release builds. The local `iterate` profile opts into
+        # incremental compilation for fast edit-build-test loops.
+        env["CARGO_INCREMENTAL"] = "1" if profile == "iterate" else "0"
         sysroot = subprocess.check_output(
             ["rustc", "--print", "sysroot"], cwd=ROOT, text=True, env=env
         ).strip()

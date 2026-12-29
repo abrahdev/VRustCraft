@@ -326,6 +326,7 @@ mod tests {
             projection: super::super::world_projection(70.0, 1.0, 64.0),
             aspect: 1.0,
             tan_half_fov: 35f32.to_radians().tan(),
+            eye: None,
         };
         let globals = crate::post_chain::Globals {
             game_time: 0.25,

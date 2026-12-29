@@ -30,7 +30,7 @@
 use glam::{DMat4, DVec3, Mat4, Vec3, Vec4};
 use horizon_shaders::Shadow;
 
-use super::Frame;
+use super::{Frame, View};
 
 /// What the game passes for the pack's uniforms, beyond what `Frame` carries.
 #[derive(Clone, Copy, Debug, Default)]
@@ -432,7 +432,18 @@ pub struct FrameUniforms {
     /// scripted clock's frame 1 only 0 (where a freshly parsed pack starts), so its later frames
     /// carry their smoothing and randoms.
     custom_restart: Option<u64>,
-    previous: Option<(glam::DVec3, Mat4, Mat4)>,
+    /// Previous frame's camera, view and projection per render slot: flat screen, left eye,
+    /// right eye. Stereo eyes keep separate reprojection history.
+    previous: [Option<(glam::DVec3, Mat4, Mat4)>; 3],
+    /// Frame clock and smoothing values reused by the right eye after the left eye advances
+    /// them once per display frame.
+    last_measured: f32,
+    last_seconds: f32,
+    last_frame_time: f32,
+    last_frame_counter: i32,
+    /// Custom uniform values from this display frame's left-eye/flat evaluation, reused for
+    /// the right eye without advancing their smoothing or random state twice.
+    custom_values: Vec<Value>,
     wetness: f32,
     eye_smooth: [f32; 2],
     /// `depthtex0` at the screen's centre as last read back, and `centerDepthSmooth`.
@@ -458,7 +469,12 @@ impl Default for FrameUniforms {
             last: None,
             frame: 0,
             custom_restart: None,
-            previous: None,
+            previous: [None; 3],
+            last_measured: 0.0,
+            last_seconds: 0.0,
+            last_frame_time: 0.0,
+            last_frame_counter: 0,
+            custom_values: Vec::new(),
             wetness: 0.0,
             eye_smooth: [0.0; 2],
             center_depth_raw: None,
@@ -596,6 +612,17 @@ pub fn pack_projection(fov_degrees: f32, aspect: f32, far: f32) -> (Mat4, Mat4) 
     )
     .as_mat4();
     (m, invert_generic(m))
+}
+
+/// Converts a VR eye's reversed-Z `[0, w]` wgpu projection (`View::projection`) into the
+/// GL-convention projection packs read (`z` clip in `[-w, w]`), keeping its asymmetric x/y
+/// terms and `w`. Both projections map the same near/far planes, so GL NDC `z` is
+/// `1 - 2 * wgpu_ndc_z`: clip z becomes `w - 2 * clip_z`.
+pub fn pack_projection_from_eye(projection: Mat4) -> Mat4 {
+    let mut gl = projection;
+    gl.z_axis.z = -1.0 - 2.0 * projection.z_axis.z;
+    gl.w_axis.z = -2.0 * projection.w_axis.z;
+    gl
 }
 
 /// JOML's `Matrix4f.invert()` of a matrix with no known shape (`invertGeneric`), operation by
@@ -792,13 +819,37 @@ impl FrameUniforms {
 
     /// This frame's values for a render size of `size` pixels.
     pub fn update(&mut self, frame: &Frame, inputs: &PackInputs, size: [u32; 2]) {
+        self.update_view(frame, inputs, size, None);
+    }
+
+    /// This frame's values with a VR eye's view and projection (`eye`: the view and its
+    /// stereo index), or the flat screen view (`None`). The right eye reuses the frame clock,
+    /// smoothing and custom values the left eye advanced, but keeps its own projection, view
+    /// and previous-frame reprojection history.
+    pub fn update_view(
+        &mut self,
+        frame: &Frame,
+        inputs: &PackInputs,
+        size: [u32; 2],
+        eye: Option<(&View, u8)>,
+    ) {
+        let slot = eye.map_or(0, |(_, index)| 1 + usize::from(index.min(1)));
+        let advance = slot != 2;
         let now = std::time::Instant::now();
-        let measured = self.last.map_or(0.0, |l| (now - l).as_secs_f32());
-        self.last = Some(now);
-        self.custom_restart = match inputs.frame_timing {
-            Some(timing) => (timing.counter <= 1).then_some(0),
-            None => inputs.still_ticks,
+        let measured = if advance {
+            let measured = self.last.map_or(0.0, |l| (now - l).as_secs_f32());
+            self.last = Some(now);
+            self.last_measured = measured;
+            measured
+        } else {
+            self.last_measured
         };
+        if advance {
+            self.custom_restart = match inputs.frame_timing {
+                Some(timing) => (timing.counter <= 1).then_some(0),
+                None => inputs.still_ticks,
+            };
+        }
         // Smoothing over an endless step lands on its target.
         let dt = match (inputs.frame_timing, inputs.still_ticks) {
             (Some(timing), _) => timing.delta,
@@ -811,22 +862,35 @@ impl FrameUniforms {
         // Vanilla's view rotation to the last bit (Iris 1.11.7's gbufferModelView and its inverse
         // match it bit for bit in our probes): fragments on a texel boundary of the shadow map
         // then read the same texel as in Iris (#8464).
-        let (rotation, rotation_inverse) =
-            crate::camera::view_rotation_matrix(frame.yaw, frame.pitch);
-        let (view, view_inverse) = if frame.bob == Mat4::IDENTITY && frame.spin == Mat4::IDENTITY {
-            (rotation, rotation_inverse)
-        } else {
-            let view = frame.bob * frame.spin * rotation;
-            (view, view.inverse())
+        let (view, view_inverse, projection, projection_inverse) = match eye {
+            Some((eye, _)) => {
+                let view = frame.bob * frame.spin * eye.view;
+                let view_inverse = view.inverse();
+                let projection = pack_projection_from_eye(eye.projection);
+                let projection_inverse = invert_generic(projection);
+                (view, view_inverse, projection, projection_inverse)
+            }
+            None => {
+                let (rotation, rotation_inverse) =
+                    crate::camera::view_rotation_matrix(frame.yaw, frame.pitch);
+                let (view, view_inverse) =
+                    if frame.bob == Mat4::IDENTITY && frame.spin == Mat4::IDENTITY {
+                        (rotation, rotation_inverse)
+                    } else {
+                        let view = frame.bob * frame.spin * rotation;
+                        (view, view.inverse())
+                    };
+                let (projection, projection_inverse) =
+                    pack_projection(frame.fov_degrees, aspect, frame.depth_far);
+                (view, view_inverse, projection, projection_inverse)
+            }
         };
-        let (projection, projection_inverse) =
-            pack_projection(frame.fov_degrees, aspect, frame.depth_far);
         let camera = frame.camera.as_vec3();
-        let first_frame = self.previous.is_none();
+        let first_frame = advance && self.previous.iter().all(Option::is_none);
         let (previous_exact, previous_view, previous_projection) =
-            self.previous.unwrap_or((frame.camera, view, projection));
+            self.previous[slot].unwrap_or((frame.camera, view, projection));
         let previous_camera = previous_exact.as_vec3();
-        self.previous = Some((frame.camera, view, projection));
+        self.previous[slot] = Some((frame.camera, view, projection));
         // The camera's whole blocks and the rest, exact however far from the origin.
         let whole = |p: glam::DVec3| p.floor();
         let int = |p: glam::DVec3| Value::i(&whole(p).as_ivec3().to_array());
@@ -853,32 +917,34 @@ impl FrameUniforms {
         // The pack's `wetnessHalflife`/`drynessHalflife` when it sets them (OptiFine's defaults
         // otherwise), as for `eyeBrightnessHalflife` and `centerDepthHalflife` below.
         let [wet, dry, eye_half, depth_half] = self.half_lives;
-        let half_life = if inputs.rain > self.wetness {
-            wet.unwrap_or(600.0)
-        } else {
-            dry.unwrap_or(200.0)
-        };
-        self.wetness = smooth(self.wetness, inputs.rain, half_life * SECONDS_A_TICK, dt);
         let eye = inputs.eye_light.map(|l| (l * 16) as f32);
-        if first_frame {
-            self.wetness = inputs.rain;
-            self.eye_smooth = eye;
-        }
-        for (smoothed, target) in self.eye_smooth.iter_mut().zip(eye) {
-            *smoothed = smooth(
-                *smoothed,
-                target,
-                eye_half.unwrap_or(10.0) * SECONDS_A_TICK,
-                dt,
-            );
-        }
-        // `centerDepthHalflife`'s default, 1 tick (OptiFine's shaders.txt); the first value
-        // read back is taken as it is.
-        if let Some(raw) = self.center_depth_raw {
-            self.center_depth = Some(match self.center_depth {
-                Some(v) => smooth(v, raw, depth_half.unwrap_or(1.0) * SECONDS_A_TICK, dt),
-                None => raw,
-            });
+        if advance {
+            let half_life = if inputs.rain > self.wetness {
+                wet.unwrap_or(600.0)
+            } else {
+                dry.unwrap_or(200.0)
+            };
+            self.wetness = smooth(self.wetness, inputs.rain, half_life * SECONDS_A_TICK, dt);
+            if first_frame {
+                self.wetness = inputs.rain;
+                self.eye_smooth = eye;
+            }
+            for (smoothed, target) in self.eye_smooth.iter_mut().zip(eye) {
+                *smoothed = smooth(
+                    *smoothed,
+                    target,
+                    eye_half.unwrap_or(10.0) * SECONDS_A_TICK,
+                    dt,
+                );
+            }
+            // `centerDepthHalflife`'s default, 1 tick (OptiFine's shaders.txt); the first value
+            // read back is taken as it is.
+            if let Some(raw) = self.center_depth_raw {
+                self.center_depth = Some(match self.center_depth {
+                    Some(v) => smooth(v, raw, depth_half.unwrap_or(1.0) * SECONDS_A_TICK, dt),
+                    None => raw,
+                });
+            }
         }
         let center_depth = self.center_depth.unwrap_or(1.0);
         // Vanilla fades by the stronger of two linear fogs; a pack gets the environmental one
@@ -915,18 +981,30 @@ impl FrameUniforms {
             };
         let day_time = inputs.day_time.rem_euclid(24000) as i32;
         let world_day = inputs.day_time.div_euclid(24000);
-        let (seconds, frame_time, frame_counter) = match (inputs.frame_timing, inputs.still_ticks) {
-            (Some(timing), _) => (timing.elapsed, timing.delta, timing.counter as i32),
-            (None, Some(ticks)) => (
-                (ticks as f32 / 20.0) % 3600.0,
-                0.05,
-                (ticks % 720_720) as i32,
-            ),
-            (None, None) => (
-                (now - self.start).as_secs_f32() % 3600.0,
-                measured,
-                self.frame as i32,
-            ),
+        let (seconds, frame_time, frame_counter) = if advance {
+            let timing = match (inputs.frame_timing, inputs.still_ticks) {
+                (Some(timing), _) => (timing.elapsed, timing.delta, timing.counter as i32),
+                (None, Some(ticks)) => (
+                    (ticks as f32 / 20.0) % 3600.0,
+                    0.05,
+                    (ticks % 720_720) as i32,
+                ),
+                (None, None) => (
+                    (now - self.start).as_secs_f32() % 3600.0,
+                    measured,
+                    self.frame as i32,
+                ),
+            };
+            self.last_seconds = timing.0;
+            self.last_frame_time = timing.1;
+            self.last_frame_counter = timing.2;
+            timing
+        } else {
+            (
+                self.last_seconds,
+                self.last_frame_time,
+                self.last_frame_counter,
+            )
         };
 
         let patches = water_patches(frame.entities);
@@ -1047,7 +1125,9 @@ impl FrameUniforms {
         };
         self.values.clear();
         self.values.extend(NAMES.iter().map(|n| value(n)));
-        self.frame = (self.frame + 1) % 720_720;
+        if advance {
+            self.frame = (self.frame + 1) % 720_720;
+        }
     }
 
     /// Whether the shadow map was drawn near `camera`, so a frame may keep it: a teleport draws
@@ -1100,8 +1180,18 @@ impl FrameUniforms {
             _ => 0.0,
         };
         let out = custom.eval(dt, &builtin);
-        self.values
-            .extend(out.iter().map(|v| Value::f(&v.v.map(|x| x as f32)[..v.n])));
+        self.custom_values = out
+            .iter()
+            .map(|v| Value::f(&v.v.map(|x| x as f32)[..v.n]))
+            .collect();
+        self.values.extend_from_slice(&self.custom_values);
+    }
+
+    /// Puts the last evaluated custom uniforms after `NAMES`' values without advancing their
+    /// smoothing or random state (the other eye of a stereo frame).
+    pub fn reuse_custom(&mut self) {
+        self.values.truncate(NAMES.len());
+        self.values.extend_from_slice(&self.custom_values);
     }
 }
 
@@ -1505,6 +1595,50 @@ pub(super) mod initial_history_tests {
             _ => panic!("float uniform expected"),
         }
     }
+    /// A VR eye projection (asymmetric reversed-Z wgpu clip space) becomes the GL-convention
+    /// projection packs read, keeping its x/y frustum and mapping near to -1 and far to +1.
+    #[test]
+    fn a_vr_eye_projection_converts_to_gl_clip_depth() {
+        let (near, far) = (0.05f32, 512.0f32);
+        let (tl, tr, tu, td) = (-1.0f32, 0.9f32, 0.8f32, -0.7f32);
+        let (l, r, b, t) = (tl * near, tr * near, td * near, tu * near);
+        let ratio = near / far;
+        let (depth_zz, depth_wz) = (ratio / (1.0 - ratio), near / (1.0 - ratio));
+        let eye = Mat4::from_cols(
+            Vec4::new(2.0 * near / (r - l), 0.0, 0.0, 0.0),
+            Vec4::new(0.0, 2.0 * near / (t - b), 0.0, 0.0),
+            Vec4::new((r + l) / (r - l), (t + b) / (t - b), depth_zz, -1.0),
+            Vec4::new(0.0, 0.0, depth_wz, 0.0),
+        );
+        let gl = pack_projection_from_eye(eye);
+        let ndc = |m: Mat4, p: Vec4| {
+            let c = m * p;
+            [c.x / c.w, c.y / c.w, c.z / c.w]
+        };
+        let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4);
+        // The near corners of the asymmetric frustum: GL x/y unchanged, depth -1.
+        assert!(close(
+            ndc(gl, Vec4::new(l, b, -near, 1.0)),
+            [-1.0, -1.0, -1.0]
+        ));
+        assert!(close(
+            ndc(gl, Vec4::new(r, t, -near, 1.0)),
+            [1.0, 1.0, -1.0]
+        ));
+        // Far centre: GL depth +1 (the asymmetric frustum keeps its x/y projection).
+        let far_center = ndc(gl, Vec4::new(0.0, 0.0, -far, 1.0));
+        assert!((far_center[2] - 1.0).abs() < 1e-4);
+        // x/y match the eye matrix's clip terms at off-axis points.
+        for p in [
+            Vec4::new(0.0, 0.0, -far, 1.0),
+            Vec4::new(0.25, -0.3, -4.0, 1.0),
+        ] {
+            let (eye_ndc, gl_ndc) = (ndc(eye, p), ndc(gl, p));
+            assert!((eye_ndc[0] - gl_ndc[0]).abs() < 1e-5);
+            assert!((eye_ndc[1] - gl_ndc[1]).abs() < 1e-5);
+        }
+    }
+
     /// The bits of a matrix uniform.
     fn bits(u: &FrameUniforms, name: &str) -> [u32; 16] {
         float(u, name).map(f32::to_bits)

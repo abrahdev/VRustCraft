@@ -87,9 +87,12 @@ packaging/vr/import_quest.sh shader.zip mod.hmod
 adb push shader.zip /sdcard/Android/data/dev.vrustcraft/files/import/
 ```
 
-World shader packs (`shaders/` format) are listed and saved in `shaderpacks/`, but the VR
-renderer currently uses its own stereo terrain pass and ignores them; resource packs and
-data/content mods use the normal game paths.
+Iris/OptiFine shader packs (`shaders/` format) run in stereo VR: each eye renders the world with
+its own view and asymmetric projection, and the pack's post chain runs into that eye's swapchain
+image. Eye resolution stays at the swapchain's native size (`1.00x`), so heavy shadow/composite
+packs can cost significant frame time; try a Fast profile first on Quest. Horizon's own
+`.hshader` packages remain disabled in VR for now. Resource packs and data/content mods use the
+normal game paths.
 
 ## Settings
 

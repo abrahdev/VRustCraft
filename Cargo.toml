@@ -202,3 +202,14 @@ opt-level = 1
 
 [profile.quick.package.horizon-client-lib]
 opt-level = 1
+
+# Local VR iteration: lighter optimization for the whole graph and incremental compilation enabled
+# by packaging/vr/build_vr_apk.py (`--profile iterate`) for faster edit-build-test loops. Use
+# `quick` for performance measurements and release builds.
+[profile.iterate]
+inherits = "quick"
+opt-level = 1
+debug = 0
+incremental = true
+lto = "off"
+codegen-units = 256

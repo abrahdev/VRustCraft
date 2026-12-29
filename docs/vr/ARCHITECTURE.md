@@ -135,12 +135,13 @@ F2 ya levanta ese acoplamiento en la medida necesaria para VR (estado actual ent
    `Game`/`InputOrigin::Agent` y consumir la interacción de mundo. En T1b boot/título/HUD/pantallas se
    dibujan dentro del frame de cada ojo.
 
-En VR se desactivan TAA, FXAA, upscaling, HDR, frame generation, resolución dinámica, shader packs
-(`shaders/`), packs nativos, espejo de agua, world views de mods y skinning GPU
-(`Renderer::skins_entities()` es `false`); el culling usa un FOV simétrico conservador que cubre ambos
-ojos sin contaminar `Frame.fov_degrees`. Los content mods `.hmod` (datos) no cambian de formato; los mods
-de código con hooks de render (`world_drawn`, `hand_drawn`, `world_views`) y los shader packs de pantalla
-completa son incompatibles con el MVP estéreo.
+En VR se desactivan TAA, upscaling, HDR, frame generation, resolución dinámica, packs nativos
+(`.hshader`), espejo de agua, world views de mods y skinning GPU (`Renderer::skins_entities()` es
+`false`); el culling usa un FOV simétrico conservador que cubre ambos ojos sin contaminar
+`Frame.fov_degrees`. Los shader packs Iris/OptiFine (`shaders/`) sí se ejecutan por ojo con su vista y
+proyección asimétrica, con el post-procesado dibujando en la imagen de cada ojo. Los content mods
+`.hmod` (datos) no cambian de formato; los mods de código con hooks de render (`world_drawn`,
+`hand_drawn`, `world_views`) siguen siendo incompatibles con el MVP estéreo.
 
 ## Integración F2 (estado actual)
 

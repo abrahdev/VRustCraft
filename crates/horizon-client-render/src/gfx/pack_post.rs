@@ -4885,6 +4885,20 @@ impl PackPost {
         })
     }
 
+    /// [`Self::shadow_view`] for one VR stereo eye: the right eye reuses the shadow map the
+    /// left eye drew for the same display frame instead of drawing it again.
+    pub fn shadow_view_for_eye(
+        &mut self,
+        frame: &super::Frame,
+        eye: Option<u8>,
+    ) -> Option<ShadowView> {
+        if eye == Some(1) && self.has_shadow() {
+            self.uniforms.keep_shadow = true;
+            return None;
+        }
+        self.shadow_view(frame)
+    }
+
     /// Whether the buffers `pass` writes have different sizes at the current render size: then
     /// it is skipped, as one whose `size.buffer` sizes never meet is when the pack loads. Only
     /// a pass writing buffers sized relative to the render size and in pixels can.
@@ -5426,6 +5440,77 @@ impl PackPost {
         pages: &[TerrainPage],
         terrain: &mut TerrainDraw<'_>,
     ) {
+        self.run_with_eye(
+            device,
+            queue,
+            encoder,
+            world,
+            world_depth,
+            screen,
+            frame,
+            None,
+            inputs,
+            size,
+            window,
+            pages,
+            terrain,
+        );
+    }
+
+    /// [`Self::run`] for one VR eye `view` (its stereo index in `eye`), with that eye's
+    /// asymmetric projection and its own reprojection history.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_eye(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        world: &wgpu::TextureView,
+        world_depth: &wgpu::TextureView,
+        screen: &wgpu::TextureView,
+        frame: &super::Frame,
+        eye: (&super::View, u8),
+        inputs: &PackInputs,
+        size: [u32; 2],
+        window: [u32; 2],
+        pages: &[TerrainPage],
+        terrain: &mut TerrainDraw<'_>,
+    ) {
+        self.run_with_eye(
+            device,
+            queue,
+            encoder,
+            world,
+            world_depth,
+            screen,
+            frame,
+            Some(eye),
+            inputs,
+            size,
+            window,
+            pages,
+            terrain,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_eye(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        world: &wgpu::TextureView,
+        world_depth: &wgpu::TextureView,
+        screen: &wgpu::TextureView,
+        frame: &super::Frame,
+        eye: Option<(&super::View, u8)>,
+        inputs: &PackInputs,
+        size: [u32; 2],
+        window: [u32; 2],
+        pages: &[TerrainPage],
+        terrain: &mut TerrainDraw<'_>,
+    ) {
+        let advance = eye.is_none_or(|(_, slot)| slot == 0);
         self.resize(device, size);
         // Last frame's water patches (or a new texture's zeros) out: depth 1 is no patch.
         if self.water_mask_dirty
@@ -5509,10 +5594,15 @@ impl PackPost {
             .center_depth
             .get_or_insert_with(|| super::pack_center_depth::CenterDepth::new(device))
             .collect(device);
-        self.uniforms.update(frame, inputs, size);
-        // `smooth` starts on the first frame that knows the camera's biome.
-        self.custom.world_frame(inputs.biome_known);
-        self.uniforms.eval_custom(&mut self.custom);
+        self.uniforms.update_view(frame, inputs, size, eye);
+        // `smooth` starts on the first frame that knows the camera's biome. The right eye
+        // reuses the custom values the left eye evaluated for the same display frame.
+        if advance {
+            self.custom.world_frame(inputs.biome_known);
+            self.uniforms.eval_custom(&mut self.custom);
+        } else {
+            self.uniforms.reuse_custom();
+        }
         if self.targets.is_none() {
             return;
         }

@@ -550,6 +550,7 @@ pub(super) fn consume_vr_frame(renderer: &mut Renderer, frame: &Frame<'_>) -> Op
                 projection: eye_view.projection,
                 aspect: eye_view.aspect,
                 tan_half_fov: eye_view.tan_half_fov,
+                eye: Some(u8::try_from(eye.index).unwrap_or(0)),
             };
             match renderer.render_eye_to_view(frame, &target.texture, &target.view, view) {
                 Ok(true) => {}
@@ -900,6 +901,7 @@ fn render_boot_eyes(
         projection: eye_view.projection,
         aspect: eye_view.aspect,
         tan_half_fov: eye_view.tan_half_fov,
+        eye: Some(0),
     };
     for target in targets {
         let drawn = renderer
