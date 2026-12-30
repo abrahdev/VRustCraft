@@ -10,11 +10,11 @@ use horizon_client_render::gfx::Frame;
 use horizon_client_render::hud::{Blend, HudBatch};
 use horizon_vr_ui::{PanelSpace, Pose as UiPose, StarlingScreen, UiPanel};
 
-/// Pixel size of the flat UI texture rendered into the spatial quad layer. Large enough that
-/// text and edges stay crisp at the headset's angular resolution instead of being magnified
-/// from a low-resolution texture.
-pub const VR_UI_WIDTH: u32 = 2560;
-pub const VR_UI_HEIGHT: u32 = 1440;
+/// Pixel size of the flat UI texture rendered into the spatial quad layer. The original
+/// 1280x720 target looked best on Quest; higher resolutions and linear filtering made the
+/// menus look worse in the headset.
+pub const VR_UI_WIDTH: u32 = 1280;
+pub const VR_UI_HEIGHT: u32 = 720;
 /// Physical size of the head-locked UI quad, in metres (16:9, matching the pixel size).
 pub const VR_UI_WIDTH_M: f32 = 1.6;
 pub const VR_UI_HEIGHT_M: f32 = 0.9;
@@ -26,7 +26,7 @@ pub const VR_UI_DISTANCE_M: f32 = 1.5;
 pub const VR_UI_WRIST_WIDTH_M: f32 = 0.36;
 pub const VR_UI_WRIST_HEIGHT_M: f32 = 0.2025;
 /// Destination pixel band inside the UI texture where the wrist HUD is drawn.
-pub const VR_WRIST_BAND_PX: [f32; 4] = [0.0, 400.0, 2560.0, 640.0];
+pub const VR_WRIST_BAND_PX: [f32; 4] = [0.0, 200.0, 1280.0, 320.0];
 /// Physical height of the visible wrist HUD strip, in metres.
 pub const VR_UI_WRIST_BAND_HEIGHT_M: f32 = 0.09;
 /// Downward offset of the head-locked UI from eye level, in metres.
@@ -73,6 +73,16 @@ impl VrUiLayout {
     /// Compute the UI layout for a HUD batch laid out at `source_gui` GUI pixels with
     /// `source_scale` physical pixels per GUI pixel.
     pub fn new(source_gui: [f32; 2], source_scale: f32) -> Self {
+        Self::new_with_offset(source_gui, source_scale, VR_UI_QUAD_OFFSET)
+    }
+
+    /// [`Self::new`] with a live-tunable head-space quad offset `[x, y, z]` in metres.
+    pub fn new_with_offset(source_gui: [f32; 2], source_scale: f32, offset: [f32; 3]) -> Self {
+        let offset = if offset.iter().all(|v| v.is_finite()) {
+            offset
+        } else {
+            VR_UI_QUAD_OFFSET
+        };
         let source_scale = if source_scale.is_finite() && source_scale > 0.0 {
             source_scale
         } else {
@@ -117,14 +127,7 @@ impl VrUiLayout {
         ];
         let local_x = (center_px[0] / target[0] - 0.5) * VR_UI_WIDTH_M;
         let local_y = (0.5 - center_px[1] / target[1]) * VR_UI_HEIGHT_M;
-        let quad_offset_from_head = UiPose::new(
-            Vec3::new(
-                VR_UI_QUAD_OFFSET[0],
-                VR_UI_QUAD_OFFSET[1],
-                VR_UI_QUAD_OFFSET[2],
-            ),
-            Quat::IDENTITY,
-        );
+        let quad_offset_from_head = UiPose::new(Vec3::from_array(offset), Quat::IDENTITY);
         let panel_offset_from_head = quad_offset_from_head
             .compose(UiPose::from_translation(Vec3::new(local_x, local_y, 0.0)));
         Self {
@@ -434,16 +437,40 @@ pub fn ui_panel_head_pose(
     head: UiPose,
     follow_head: bool,
 ) -> UiPose {
+    ui_panel_head_pose_with_offset(
+        anchor,
+        anchored_screen,
+        screen,
+        head,
+        follow_head,
+        VR_UI_QUAD_OFFSET,
+    )
+}
+
+/// [`ui_panel_head_pose`] with the live-tunable head-space panel offset.
+pub fn ui_panel_head_pose_with_offset(
+    anchor: &mut Option<UiPose>,
+    anchored_screen: &mut Option<&'static str>,
+    screen: &'static str,
+    head: UiPose,
+    follow_head: bool,
+    quad_offset: [f32; 3],
+) -> UiPose {
+    let quad_offset = if quad_offset.iter().all(|v| v.is_finite()) {
+        quad_offset
+    } else {
+        VR_UI_QUAD_OFFSET
+    };
     if follow_head {
         *anchor = Some(head);
         *anchored_screen = Some(screen);
         return head;
     }
     if *anchored_screen != Some(screen) || anchor.is_none() {
-        // The panel center is 1.5 m in front of the opening gaze, lowered like the
+        // The panel center is in front of the opening gaze, lowered like the
         // head-following panel, with only the opening yaw (no pitch or roll).
         let upright = upright_panel_pose(head.position, head);
-        let offset = upright.orientation * Vec3::from_array(VR_UI_QUAD_OFFSET);
+        let offset = upright.orientation * Vec3::from_array(quad_offset);
         *anchor = Some(UiPose::new(head.position + offset, upright.orientation));
         *anchored_screen = Some(screen);
     }
@@ -451,14 +478,14 @@ pub fn ui_panel_head_pose(
     // Keep the panel center fixed in the world while turning it upright around the vertical
     // axis to face the current viewer position (no pitch or roll, no perspective skew from
     // leaning/tilting the head).
-    fixed_panel_head_pose(fixed.position, head)
+    fixed_panel_head_pose(fixed.position, head, quad_offset)
 }
 
 /// Virtual head pose whose fixed offset lands on `center`: the panel stays at `center` in
 /// the world, upright and yawed to face `viewer`, with zero pitch and roll.
-pub fn fixed_panel_head_pose(center: Vec3, viewer: UiPose) -> UiPose {
+pub fn fixed_panel_head_pose(center: Vec3, viewer: UiPose, quad_offset: [f32; 3]) -> UiPose {
     let panel = upright_panel_pose(center, viewer);
-    let offset = panel.orientation * Vec3::from_array(VR_UI_QUAD_OFFSET);
+    let offset = panel.orientation * Vec3::from_array(quad_offset);
     UiPose::new(center - offset, panel.orientation)
 }
 

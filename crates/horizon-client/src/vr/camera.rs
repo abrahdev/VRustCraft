@@ -522,10 +522,16 @@ impl VrRig {
         self.refresh_head_world();
     }
 
-    /// Enable/disable seated mode. In seated mode [`Self::update_roomscale`] returns zero
-    /// displacement; head/eye tracking and orientation still work.
+    /// Enable/disable seated mode. Seated mode only changes the camera/eye height
+    /// calibration; physical head tracking and roomscale movement stay active, and the UI
+    /// keeps the player's chosen placement mode.
     pub fn set_seated(&mut self, seated: bool) {
         self.seated = seated;
+    }
+
+    /// World blocks per stage metre currently used for rendering.
+    pub fn effective_world_scale(&self) -> f64 {
+        self.sanitized_scale()
     }
 
     /// Set the rig/world rotation in radians (normalized to `[0, 2*pi)`), pivoting around the
@@ -574,19 +580,36 @@ impl VrRig {
     }
 
     fn rotate_rig_to(&mut self, new_yaw: f32) {
+        let pivot = self.head_world_position();
+        self.rotate_rig_about(new_yaw, pivot);
+    }
+
+    /// Rotate the rig to `new_yaw` about a world-space pivot. The head and the whole
+    /// physical room offset rotate around `pivot`, so snapping/smooth-turning about the
+    /// player's body keeps camera, body and tracked head aligned and never accumulates drift.
+    fn rotate_rig_about(&mut self, new_yaw: f32, pivot_world: DVec3) {
         let new_yaw = normalize_yaw(new_yaw);
         let old_yaw = self.sanitized_yaw();
         if new_yaw == old_yaw {
             self.rig_yaw = new_yaw;
             return;
         }
-        // Preserve the current head world position: O_new = H - R_new * scale * p_head.
-        let head_world = self.head_world_position();
-        let scale = self.sanitized_scale();
-        let stage_head = DVec3::from(self.head_stage.position);
+        let pivot = if pivot_world.is_finite() {
+            pivot_world
+        } else {
+            self.head_world_position()
+        };
+        let old_rotation = self.rotation_f64();
+        let old_origin = self.origin();
         self.rig_yaw = new_yaw;
-        let new_origin = head_world - self.rotation_f64() * (stage_head * scale);
-        self.set_effective_origin_unchecked(new_origin);
+        let new_rotation = self.rotation_f64();
+        let delta = new_rotation * old_rotation.conjugate();
+        let new_origin = pivot + delta * (old_origin - pivot);
+        if new_origin.is_finite() {
+            self.set_effective_origin_unchecked(new_origin);
+        } else {
+            self.refresh_head_world();
+        }
     }
 
     fn sanitized_base_height(&self) -> Option<f32> {
@@ -804,9 +827,8 @@ impl VrRig {
         self.head_stage = stage;
         self.roomscale_last_stage = stage.position;
         self.refresh_head_world();
-        if self.seated {
-            return DVec3::ZERO;
-        }
+        // Seated mode no longer disables roomscale: leaning/reaching physically still moves
+        // naturally; Seated only raises the camera view for comfortable play.
         let delta = DVec3::from(stage.position) - DVec3::from(previous);
         if !delta.is_finite() {
             return DVec3::ZERO;
@@ -919,6 +941,19 @@ impl VrRig {
         dt: f32,
         enabled: bool,
     ) {
+        self.apply_input_if_about(frame, config, dt, enabled, None);
+    }
+
+    /// Like [`Self::apply_input_if`], but turning pivots about `pivot_world` (the player
+    /// body/camera position) when given, instead of about the tracked head.
+    pub fn apply_input_if_about(
+        &mut self,
+        frame: &VrInputFrame,
+        config: &VrConfig,
+        dt: f32,
+        enabled: bool,
+        pivot_world: Option<DVec3>,
+    ) {
         if !enabled {
             return;
         }
@@ -931,7 +966,10 @@ impl VrRig {
                 dt,
             );
             if delta != 0.0 {
-                self.turn(delta);
+                self.turn_about(
+                    delta,
+                    pivot_world.unwrap_or_else(|| self.head_world_position()),
+                );
             }
         } else if let Some(direction) = snap_requested(
             &mut self.snap,
@@ -939,8 +977,21 @@ impl VrRig {
             config.comfort.snap_turn_threshold,
             config.comfort.snap_turn_release,
         ) {
-            self.turn(direction * self.snap_yaw_degrees.to_radians());
+            self.turn_about(
+                direction * self.snap_yaw_degrees.to_radians(),
+                pivot_world.unwrap_or_else(|| self.head_world_position()),
+            );
         }
+    }
+
+    /// Rotate the rig by `delta_radians` around `pivot_world` (keeps the body fixed while
+    /// the tracked head and its roomscale offset rotate with the world).
+    pub fn turn_about(&mut self, delta_radians: f32, pivot_world: DVec3) {
+        if !delta_radians.is_finite() {
+            return;
+        }
+        let target = normalize_yaw(self.sanitized_yaw() + delta_radians);
+        self.rotate_rig_about(target, pivot_world);
     }
 
     /// Rotate the rig by `delta_radians` of game yaw (positive = turn right), pivoting about
@@ -991,23 +1042,25 @@ impl VrRig {
         let stage = Pose::new(stage_from_eye.position, stage_from_eye.orientation);
         let transform = self.world_from_stage();
         let rotation_inverse = transform.rotation.conjugate();
-        // In the stage frame (world blocks, unrotated):
-        // eye_space = q_e^-1 * ( R^-1 * (world - origin) - scale * p_eye ).
-        // For world = camera_world + relative, split R^-1(camera_world - origin) - scale*p_eye
-        // and compute that difference in f64 before casting to f32.
+        let scale = transform.safe_scale();
+        // World scale is world blocks per stage metre, so geometry offsets in world blocks
+        // become stage metres by dividing by `scale`: a larger scale makes the world look
+        // smaller around the player (and a smaller scale makes it look bigger).
+        // eye_space = q_e^-1 * ( R^-1 * (world - origin) / scale - p_eye ).
+        // Compute the camera-origin term in f64 before casting to f32.
         let camera_offset = if camera_world.is_finite() {
             camera_world - transform.origin
         } else {
             DVec3::ZERO
         };
-        let c_stage =
-            rotation_inverse * camera_offset - DVec3::from(stage.position) * transform.scale;
+        let c_stage = rotation_inverse * camera_offset / scale - DVec3::from(stage.position);
         let c_stage = Vec3::new(c_stage.x as f32, c_stage.y as f32, c_stage.z as f32);
         let rotation_inverse_f32 = sanitize_quat(rotation_inverse.as_quat());
         let eye_inverse_f32 = sanitize_quat(stage.orientation.conjugate());
         let view = Mat4::from_quat(eye_inverse_f32)
             * Mat4::from_translation(c_stage)
-            * Mat4::from_quat(rotation_inverse_f32);
+            * Mat4::from_quat(rotation_inverse_f32)
+            * Mat4::from_scale(Vec3::splat((1.0 / scale) as f32));
         let projection = asymmetric_projection(fov, near, far);
         let tan_left = fov.angle_left.tan();
         let tan_right = fov.angle_right.tan();
@@ -1602,15 +1655,14 @@ mod tests {
             "calibrated head height",
         );
 
-        // Seated mode suppresses roomscale player translation but keeps 6DoF view/head.
+        // Seated mode keeps physical roomscale movement and 6DoF head tracking.
         rig.set_seated(true);
         let moved = Pose::new(Vec3::new(0.2, 1.5, -0.1), Quat::IDENTITY);
-        assert_dvec_close(
-            rig.update_roomscale(moved),
-            DVec3::ZERO,
-            "seated no locomotion",
+        let seated_delta = rig.update_roomscale(moved);
+        assert!(
+            seated_delta.length() > 0.2,
+            "seated roomscale must still move: {seated_delta:?}"
         );
-        // Still moves the head relative to the persistent anchor (6DoF tracking).
         assert!(
             (rig.head_world_position() - camera).length() > 0.2,
             "seated head still tracks"
@@ -1875,7 +1927,10 @@ mod tests {
             ] {
                 let world = camera_world + relative;
                 let got = eye_view.view.transform_point3(relative.as_vec3());
-                let expected = (eye_orientation.conjugate() * (world - eye_position)).as_vec3();
+                // World geometry scales by 1 / world_scale into stage metres.
+                let expected = (eye_orientation.conjugate()
+                    * ((world - eye_position) / transform.scale))
+                    .as_vec3();
                 assert_vec_close(got, expected, "scaled/rotated eye view");
             }
         }
@@ -1930,7 +1985,9 @@ mod tests {
         let eye_orientation = transform.orientation(eye.orientation);
         let relative = Vec3::new(0.0, 0.0, 2.0);
         let world = camera + DVec3::from(relative);
-        let expected = (eye_orientation.conjugate() * (world - eye_position)).as_vec3();
+        let expected = (eye_orientation.conjugate()
+            * ((world - eye_position) / transform.scale))
+            .as_vec3();
         let got = view.view.transform_point3(relative);
         assert_vec_close(got, expected, "eye view precision at large coordinates");
         assert!(got.to_array().iter().all(|value| value.is_finite()));
@@ -2175,6 +2232,43 @@ mod tests {
     }
 
     #[test]
+    fn joystick_turn_pivots_about_body_and_keeps_roomscale_offset_without_drift() {
+        let config = VrConfig::default();
+        let mut rig = VrRig::from_config(&config);
+        let head = Pose::new(Vec3::new(0.3, 1.6, 0.1), Quat::IDENTITY);
+        let body = DVec3::new(10.0, 64.0, -5.0);
+        rig.anchor_head_to_camera(head, body);
+        rig.update_head(head);
+        let head_before = rig.head_world_position();
+        let offset_before = head_before - body;
+        let step = config.comfort.snap_turn_degrees.to_radians();
+        for _ in 0..8 {
+            rig.turn_about(step, body);
+        }
+        // A full circle returns the head's roomscale offset exactly; it never drifts from
+        // the body pivot.
+        let head_after = rig.head_world_position();
+        assert!(
+            (head_after - head_before).length() < 1e-5,
+            "head drifted: {head_before:?} -> {head_after:?}"
+        );
+        assert!(
+            ((head_after - body) - offset_before).length() < 1e-5,
+            "roomscale offset drifted after full turn"
+        );
+        // A quarter turn keeps the distance from the body and rotates the offset 90 degrees.
+        rig.turn_about(step * 2.0, body);
+        let quarter = rig.head_world_position() - body;
+        assert!((quarter.length() - offset_before.length()).abs() < 1e-5);
+        assert!((quarter.y - offset_before.y).abs() < 1e-5);
+        let horizontal_dot = quarter.x * offset_before.x + quarter.z * offset_before.z;
+        assert!(
+            horizontal_dot.abs() < 1e-4,
+            "horizontal offset did not rotate 90 degrees: {offset_before:?} -> {quarter:?}"
+        );
+    }
+
+    #[test]
     fn world_scale_and_player_height_preserve_the_view_when_changed_live() {
         let mut rig = VrRig::from_config(&VrConfig::default());
         let head = Pose::new(Vec3::new(0.2, 1.6, -0.3), Quat::IDENTITY);
@@ -2184,37 +2278,30 @@ mod tests {
         let before = rig.head_world_position();
         rig.set_world_scale_preserving_head(2.0);
         assert_dvec_close(rig.head_world_position(), before, "head stays put");
-        let view_before = rig.eye_view(
+        let view_2x = rig.eye_view(
             head,
             Fov::symmetric(90f32.to_radians(), 1.0),
             0.05,
-            512.0,
+            256.0,
             camera,
         );
         rig.set_world_scale_preserving_head(1.0);
-        let view_after = rig.eye_view(
+        let view_1x = rig.eye_view(
             head,
             Fov::symmetric(90f32.to_radians(), 1.0),
             0.05,
             512.0,
             camera,
         );
-        for (a, b) in view_before
-            .view
-            .transform_point3(Vec3::new(1.0, 2.0, 3.0))
-            .to_array()
-            .into_iter()
-            .zip(
-                view_after
-                    .view
-                    .transform_point3(Vec3::new(1.0, 2.0, 3.0))
-                    .to_array(),
-            )
-        {
-            assert!((a - b).abs() < 1e-4);
-        }
+        let point = Vec3::new(1.0, 2.0, 3.0);
+        let at_2x = view_2x.view.transform_point3(point);
+        let at_1x = view_1x.view.transform_point3(point);
+        // With 2 blocks per physical metre, the same world offset is half as far in view
+        // space: World Scale now visibly changes the world's size.
+        assert_vec_close(at_2x, at_1x * 0.5, "world scale changes rendered size");
+        assert!(at_2x.length() < at_1x.length());
 
-        // Taller Player Height raises the rendered eye relative to the body camera.
+        // Positive eye-height calibration offset raises the rendered eye relative to camera.
         rig.set_eye_height_offset(0.28);
         rig.anchor_head_to_camera(head, camera);
         assert!(

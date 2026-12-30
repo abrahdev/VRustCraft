@@ -42,18 +42,23 @@ Android window.
   button stays with the system. See [VR controls](docs/vr/CONTROLS.md).
 - **Laser-driven UI:** the controller aim beam selects and clicks the headset UI, wrist HUD and
   inventory screens through the normal game screens.
-- **Aligned head-following menus and crisp UI:** the title, pause, options and inventory panels
-  follow the head square-on by default (no tilt, roll or perspective skew) on a 2560×1440
-  linearly filtered panel; upright fixed and forearm panels remain available.
+- **Aligned head-following menus:** the title, pause, options and inventory panels follow the
+  head square-on by default (no tilt, roll or perspective skew), posed fresh from the current
+  eye frame on the 1280×720 UI panel; upright fixed and forearm panels remain available.
+- **Procedural title environment fallback:** if the prepared resources lack the vanilla title
+  panorama, a generated sky/clouds/sun/hills environment is drawn instead of the old grey
+  placeholder.
 - **First-person VR body and hand items:** body hidden by default (head and duplicated arms hidden),
   tracked floating forearms or shoulder-anchored arms, and held items placed at the controller palm
   with the bow/tool axis aligned to the aim ray.
 - **Roomscale and live settings:** physical horizontal movement walks the player with collision;
   lowering the headset lowers the view naturally, with hands, items, aim and shoulders following.
-  Eye resolution, 72/90 Hz refresh rate, world scale, HUD placement, Standing/Seated mode, player
-  height, interface placement, body visibility, arm mode, auto-sprint, turn mode and every VR
-  controller mapping apply live in **Options → Horizon Settings → VR Settings** (stored in
-  `vr.json`).
+  Eye resolution, 72–207 Hz refresh rate (Horizon OS 2.7+ Quest 3 extended rates included),
+  world scale, HUD placement, Standing/Seated mode, player height, interface placement, body
+  visibility, arm mode, auto-sprint, turn mode and every VR controller mapping apply live in
+  **Options → Horizon Settings → VR Settings** (stored in `vr.json`). Visual calibration
+  offsets (wrist hotbar, menu panel, height bias, world-scale override) can be edited live in
+  `vr-tuning.json` beside the import inbox.
 - **Stereo anti-aliasing:** per-eye TAA is the VR default, with an FXAA fallback (also applied over
   shader-pack output); eye resolution can be raised to 1.25×/1.5× live for supersampling.
 - **Inventory quick actions:** VR buttons for **Pick Block**, **Take Stack** and creative

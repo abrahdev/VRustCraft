@@ -1866,9 +1866,9 @@ mod tests {
                 root.to_path_buf(),
             ))
             .unwrap(),
-            panorama: Arc::new(horizon_client::gfx::panorama::Faces::colour([
-                96, 110, 111, 255,
-            ])),
+            panorama: Arc::new(horizon_client::gfx::panorama::Faces::environment_fallback(
+                128,
+            )),
             source: None,
             splashes: Arc::from(""),
         }

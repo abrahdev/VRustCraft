@@ -31,6 +31,7 @@ pub mod input;
 pub mod jni_hooks;
 pub mod lifecycle;
 pub mod setup;
+pub mod tuning;
 
 #[cfg(target_os = "android")]
 pub mod actions;

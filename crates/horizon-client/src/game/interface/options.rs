@@ -288,7 +288,11 @@ impl Game<'_> {
             world_scale: config.world_scale,
             hud_lock_wrist: config.hud_lock == horizon_xr::HudLockMode::Wrist,
             seated: config.comfort.mode.is_seated(),
-            standing_eye_height: config.comfort.standing_eye_height,
+            standing_eye_height: if config.comfort.mode.is_seated() {
+                config.comfort.seated_eye_height
+            } else {
+                config.comfort.standing_eye_height
+            },
             auto_sprint: config.locomotion.auto_sprint,
             snap_turn_degrees: config.comfort.snap_turn_degrees,
             smooth_turn: config.comfort.smooth_turn,
@@ -337,12 +341,19 @@ impl Game<'_> {
                 };
             }
             4 => {
-                let height = cycle(
-                    &[1.4, 1.5, 1.52, 1.62, 1.7, 1.8, 1.9, 2.0],
-                    config.comfort.standing_eye_height,
-                );
-                config.comfort.standing_eye_height = height;
-                config.comfort.manual_calibration = Some(height);
+                let seated = config.comfort.mode.is_seated();
+                let current = if seated {
+                    config.comfort.seated_eye_height
+                } else {
+                    config.comfort.standing_eye_height
+                };
+                let height = cycle(&[1.4, 1.5, 1.52, 1.62, 1.7, 1.8, 1.9, 2.0], current);
+                if seated {
+                    config.comfort.seated_eye_height = height;
+                } else {
+                    config.comfort.standing_eye_height = height;
+                }
+                config.comfort.manual_calibration = None;
             }
             5 => config.locomotion.auto_sprint = !config.locomotion.auto_sprint,
             6 => {
@@ -380,7 +391,12 @@ impl Game<'_> {
             }
             9 => config.show_body = !config.show_body,
             10 => {
-                config.refresh_hz = if config.refresh_hz >= 81 { 72 } else { 90 };
+                let choices = horizon_xr::config::REFRESH_RATE_CHOICES;
+                let position = choices
+                    .iter()
+                    .position(|hz| *hz == config.refresh_hz)
+                    .map_or(0, |position| (position + 1) % choices.len());
+                config.refresh_hz = choices[position];
                 config.refresh_hz_chosen = true;
             }
             20..=30 => {

@@ -34,11 +34,118 @@ impl Faces {
     pub fn load(root: &ResourceSource, defaults: &ResourceSource) -> Self {
         Self::try_load(root, defaults).unwrap_or_else(|error| {
             log::warn!(
-                "Horizon: no title panorama ({error}); prepare the game again in the launcher \
-                 (or run horizon-prepare panorama)"
+                "Horizon: no title panorama ({error}); drawing the built-in fallback landscape \
+                 (run horizon-prepare panorama to restore the vanilla panorama)"
             );
-            Self::colour([96, 110, 111, 255])
+            Self::environment_fallback(128)
         })
+    }
+
+    /// A built-in, procedural outdoor environment used when the vanilla title panorama is
+    /// missing from the prepared resources: blue sky, clouds, sun, green hills and ground, so
+    /// the VR title/loading screen always has an environment around the menu instead of a
+    /// flat grey placeholder. No game assets are involved; it is generated in code.
+    pub fn environment_fallback(size: u32) -> Self {
+        let size = size.clamp(16, 512);
+        let s = size as usize;
+        let n = size as f32;
+        let mut texels = Vec::with_capacity(s * s * 4 * 6);
+        let sky_top = [0.24f32, 0.45, 0.78];
+        let sky_mid = [0.53, 0.72, 0.90];
+        let horizon = [0.82, 0.86, 0.84];
+        let ground = [0.34, 0.46, 0.24];
+        let hill_far = [0.32, 0.44, 0.40];
+        let hill_near = [0.24, 0.36, 0.20];
+        let mix = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+            let t = t.clamp(0.0, 1.0);
+            [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+            ]
+        };
+        // Cube layer order is +X, -X, +Y, -Y, +Z, -Z.
+        for layer in 0..6 {
+            let mut rows: Vec<[u8; 4]> = Vec::with_capacity(s * s);
+            for y in 0..s {
+                // Work in top-to-bottom rows so the image reads naturally, then store flipped
+                // like CubeMapTexture's flipY copy below.
+                let v = (y as f32 + 0.5) / n;
+                for x in 0..s {
+                    let u = (x as f32 + 0.5) / n;
+                    let rgb = match layer {
+                        // Top face: zenith sky with a few soft cloud bands.
+                        2 => {
+                            let cloud = ((u * 9.0).sin() * (v * 7.0).cos() * 0.5
+                                + (u * 17.0 + v * 5.0).sin() * 0.25)
+                                .max(0.0);
+                            mix(sky_top, [0.86, 0.91, 0.96], cloud * 0.55)
+                        }
+                        // Bottom face: earth.
+                        3 => mix(
+                            ground,
+                            [0.25, 0.33, 0.18],
+                            ((u * 11.0).sin() * (v * 13.0).cos()).abs(),
+                        ),
+                        _ => {
+                            // Side faces: sky gradient, horizon glow, two hill ridges and the sun.
+                            let (a, b) = ((u * std::f32::consts::TAU), (v * std::f32::consts::TAU));
+                            let ridge = 0.62
+                                + 0.035 * (a * 2.0 + layer as f32 * 0.9).sin()
+                                + 0.018 * (a * 5.0 + 1.3).cos();
+                            let near = 0.72
+                                + 0.030 * (a * 3.0 + 2.1 + layer as f32 * 0.4).sin()
+                                + 0.014 * (a * 7.0).cos();
+                            let mut c = if v < ridge {
+                                let t = (v / ridge).clamp(0.0, 1.0);
+                                if t < 0.72 {
+                                    mix(sky_top, sky_mid, t / 0.72)
+                                } else {
+                                    mix(sky_mid, horizon, (t - 0.72) / 0.28)
+                                }
+                            } else if v < near {
+                                mix(hill_far, hill_near, (v - ridge) / (near - ridge))
+                            } else {
+                                let t = ((v - near) / (1.0 - near)).clamp(0.0, 1.0);
+                                mix(hill_near, ground, t)
+                            };
+                            if v < ridge {
+                                let cloud = ((a * 4.0 + b * 1.2 + layer as f32).sin()
+                                    * (b * 2.2 + 0.7).cos())
+                                .max(0.0);
+                                c = mix(c, [0.93, 0.95, 0.97], cloud * 0.38);
+                                // Sun on the -Z side (the direction the game faces at yaw 0).
+                                if layer == 5 {
+                                    let dx = u - 0.62;
+                                    let dy = (v - 0.26) * 0.75;
+                                    let d = (dx * dx + dy * dy).sqrt();
+                                    let sun = (1.0 - d / 0.085).clamp(0.0, 1.0);
+                                    c = mix(c, [1.0, 0.94, 0.72], sun.sqrt());
+                                }
+                            }
+                            c
+                        }
+                    };
+                    rows.push([
+                        (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        255,
+                    ]);
+                }
+            }
+            for row in rows.chunks(s).rev() {
+                for p in row {
+                    texels.extend_from_slice(p);
+                }
+            }
+        }
+        Self {
+            size,
+            files: Vec::new(),
+            colour: [0; 4],
+            decoded: Mutex::new(Some(texels)),
+        }
     }
 
     /// A one-texel cube of one colour.
@@ -80,14 +187,14 @@ impl Faces {
 
     /// The cube's texels, layer after layer.
     pub fn texels(&self) -> Vec<u8> {
-        if self.files.is_empty() {
-            return self.colour.repeat(6);
-        }
         let loaded = self
             .decoded
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        if self.files.is_empty() {
+            return loaded.unwrap_or_else(|| self.colour.repeat(6));
+        }
         loaded
             .or_else(|| decode_faces(&self.files).ok().map(|(_, texels)| texels))
             .unwrap_or_else(|| vec![0; (self.size * self.size * 4 * 6) as usize])

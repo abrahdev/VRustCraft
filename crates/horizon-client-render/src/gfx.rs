@@ -9035,7 +9035,7 @@ impl Renderer {
                 ..Default::default()
             });
         }
-        self.hud.draw_range_with_group(
+        self.hud.draw_range(
             &mut encoder,
             target_view,
             None,
@@ -9044,7 +9044,6 @@ impl Renderer {
             size,
             0..batch.vertices.len() as u32,
             None,
-            &self.hud.ui_group,
         );
         self.uploads.finish(&encoder);
         let submission = self.queue.submit([encoder.finish()]);

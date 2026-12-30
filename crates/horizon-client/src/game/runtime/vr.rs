@@ -35,6 +35,7 @@ use crate::vr::input::{
 };
 use crate::vr::runtime::{VrPlatformState, is_swapchain_state};
 use crate::vr::setup::{self, SetupPhase, VrSetup, VrSetupInput};
+use crate::vr::tuning::VrTuning;
 use horizon_client::datapack::DataPack;
 use horizon_client::hud::GuiScale;
 use horizon_client::input_mode::InputMode;
@@ -203,7 +204,8 @@ fn clone_hud_batch(batch: &HudBatch) -> HudBatch {
 /// stash it for `draw_ui` (which runs after `draw_views` in the same OpenXR frame).
 fn capture_ui_snapshot(frame: &Frame<'_>) {
     let mut hud = clone_hud_batch(frame.hud);
-    let layout = VrUiLayout::new([hud.width, hud.height], hud.scale);
+    let layout =
+        VrUiLayout::new_with_offset([hud.width, hud.height], hud.scale, current_ui_offset());
     let wrist = VR_WRIST_HUD.with(|slot| slot.get());
     let wrist_layout = wrist.then(|| VrWristLayout::new([hud.width, hud.height], hud.scale));
     if let Some(wrist_layout) = &wrist_layout {
@@ -252,6 +254,32 @@ thread_local! {
     static VR_UI_QUAD_POSE: Cell<Option<UiPose>> = const { Cell::new(None) };
     /// Stage-space pose of the full menu UI quad attached to the left forearm (UiMode::Forearm).
     static VR_UI_ARM_QUAD: Cell<Option<UiPose>> = const { Cell::new(None) };
+    /// Whether the current non-gameplay panel follows the head (computed fresh from the
+    /// current eye poses in `shape_ui`, never from a previous frame).
+    static VR_UI_HEAD_FOLLOW: Cell<bool> = const { Cell::new(true) };
+    /// Live-editable tuning values (`vr-tuning.json`), updated by the runtime loop.
+    static VR_TUNING: RefCell<VrTuning> = RefCell::new(VrTuning {
+        wrist_offset: crate::vr::tuning::WRIST_OFFSET_DEFAULT,
+        wrist_rotation_deg: [0.0; 3],
+        ui_offset_m: VR_UI_QUAD_OFFSET,
+        standing_eye_height: None,
+        seated_eye_height: None,
+        eye_offset_m: 0.0,
+        seated_eye_offset_m: 0.0,
+        world_scale_override: None,
+    });
+}
+
+fn current_tuning() -> VrTuning {
+    VR_TUNING.with(|slot| slot.borrow().clone())
+}
+
+fn set_tuning(tuning: VrTuning) {
+    VR_TUNING.with(|slot| *slot.borrow_mut() = tuning);
+}
+
+fn current_ui_offset() -> [f32; 3] {
+    VR_TUNING.with(|slot| slot.borrow().ui_offset())
 }
 
 /// The left forearm pose that owns the wrist HUD and forearm menu panel: the tracked aim
@@ -277,12 +305,18 @@ fn wrist_ui_pose(forearm: &crate::vr::input::HandPose) -> Option<UiPose> {
     if !forearm.valid {
         return None;
     }
+    let tuning = current_tuning();
     let local = glam::Mat3::from_cols(-glam::Vec3::Z, -glam::Vec3::X, glam::Vec3::Y);
-    let rotation = forearm.orientation * glam::Quat::from_mat3(&local);
+    let [pitch, yaw, roll] = tuning.wrist_rotation_deg.map(f32::to_radians);
+    let extra = glam::Quat::from_rotation_y(yaw)
+        * glam::Quat::from_rotation_x(pitch)
+        * glam::Quat::from_rotation_z(roll);
+    let rotation = forearm.orientation * extra * glam::Quat::from_mat3(&local);
     if !rotation.is_finite() || rotation.length_squared() <= 1.0e-12 {
         return None;
     }
-    let anchor = forearm.position + forearm.orientation * glam::Vec3::new(-0.055, 0.07, 0.11);
+    let anchor =
+        forearm.position + forearm.orientation * glam::Vec3::from_array(tuning.wrist_offset);
     if !anchor.is_finite() {
         return None;
     }
@@ -291,10 +325,7 @@ fn wrist_ui_pose(forearm: &crate::vr::input::HandPose) -> Option<UiPose> {
 
 /// Whether the playing frame uses the wrist HUD (standing + HUD lock wrist).
 fn wrist_hud_enabled(game: &Game<'_>, config: &VrConfig) -> bool {
-    game.vr_playing()
-        && config.hud_lock == HudLockMode::Wrist
-        && !config.comfort.mode.is_seated()
-        && !game.vr_radial_active()
+    game.vr_playing() && config.hud_lock == HudLockMode::Wrist && !game.vr_radial_active()
 }
 
 /// RAII guard for one XR frame: dropping it (normal return, error or panic) takes the
@@ -557,9 +588,9 @@ pub(super) fn consume_vr_frame(renderer: &mut Renderer, frame: &Frame<'_>) -> Op
         });
         renderer.set_vr_laser_line(laser);
         let mut result: Result<bool> = Ok(true);
+        let world_far = (f64::from(frame.depth_far) / rig.effective_world_scale()) as f32;
         for (eye, target) in slot.eyes.iter().zip(slot.targets.iter()) {
-            let eye_view =
-                rig.eye_view(eye.pose, eye.fov, NEAR_PLANE, frame.depth_far, frame.camera);
+            let eye_view = rig.eye_view(eye.pose, eye.fov, NEAR_PLANE, world_far, frame.camera);
             let view = crate::gfx::View {
                 view: eye_view.view,
                 projection: eye_view.projection,
@@ -613,7 +644,11 @@ struct VrUiInput {
 impl VrUiInput {
     fn new(game: &Game<'_>, eye_size: [u32; 2]) -> Self {
         let batch = HudBatch::new(eye_size, game.settings.gui_scale_inputs());
-        let layout = VrUiLayout::new([batch.width, batch.height], batch.scale);
+        let layout = VrUiLayout::new_with_offset(
+            [batch.width, batch.height],
+            batch.scale,
+            current_ui_offset(),
+        );
         let wrist_layout = VrWristLayout::new([batch.width, batch.height], batch.scale);
         let screen = layout.starling_screen(game.interface_origin());
         let panel = layout.panel_for_head(UiPose::IDENTITY).unwrap_or_else(|_| {
@@ -729,11 +764,13 @@ impl VrUiInput {
         wrist_mode: bool,
     ) -> bool {
         let head_ui = UiPose::new(head.position, head.orientation);
+        let ui_offset = current_ui_offset();
         if game.vr_playing() {
             self.ui_anchor = None;
             self.ui_screen = None;
             VR_UI_QUAD_POSE.with(|cell| cell.set(None));
             VR_UI_ARM_QUAD.with(|cell| cell.set(None));
+            VR_UI_HEAD_FOLLOW.with(|cell| cell.set(false));
             if wrist_mode {
                 let forearm = left_forearm_pose(poses);
                 if let Some(pose) = wrist_ui_pose(&forearm) {
@@ -800,18 +837,28 @@ impl VrUiInput {
             }
         }
         VR_UI_ARM_QUAD.with(|cell| cell.set(None));
-        let follow_head =
-            config.ui_mode == horizon_xr::UiMode::Head || config.comfort.mode.is_seated();
-        let panel_head = crate::vr::frame::ui_panel_head_pose(
+        let follow_head = config.ui_mode == horizon_xr::UiMode::Head;
+        VR_UI_HEAD_FOLLOW.with(|cell| cell.set(follow_head));
+        let layout_offset = self.layout.quad_offset_from_head.position.to_array();
+        if layout_offset != ui_offset {
+            self.layout = VrUiLayout::new_with_offset(
+                self.layout.source_gui,
+                self.layout.source_scale,
+                ui_offset,
+            );
+        }
+        let screen = game.screen.id();
+        let panel_head = crate::vr::frame::ui_panel_head_pose_with_offset(
             &mut self.ui_anchor,
             &mut self.ui_screen,
-            game.screen.id(),
+            screen,
             head_ui,
             follow_head,
+            ui_offset,
         );
         self.layout.update_panel(&mut self.panel, panel_head);
         let quad_pose = panel_head.compose(UiPose::new(
-            glam::Vec3::from_array(VR_UI_QUAD_OFFSET),
+            glam::Vec3::from_array(ui_offset),
             glam::Quat::IDENTITY,
         ));
         VR_UI_QUAD_POSE.with(|cell| cell.set(Some(quad_pose)));
@@ -822,6 +869,25 @@ impl VrUiInput {
         let engaged = self.laser.hover().is_some() || self.laser.is_dragging();
         if !events.is_empty() {
             self.dispatch(game, event_loop, events);
+        }
+        if !follow_head && game.screen.id() != screen {
+            // The click opened another screen: re-anchor the fixed panel right away for
+            // this frame instead of letting the new screen inherit the old panel pose.
+            let screen = game.screen.id();
+            let panel_head = crate::vr::frame::ui_panel_head_pose_with_offset(
+                &mut self.ui_anchor,
+                &mut self.ui_screen,
+                screen,
+                head_ui,
+                follow_head,
+                ui_offset,
+            );
+            self.layout.update_panel(&mut self.panel, panel_head);
+            let quad_pose = panel_head.compose(UiPose::new(
+                glam::Vec3::from_array(ui_offset),
+                glam::Quat::IDENTITY,
+            ));
+            VR_UI_QUAD_POSE.with(|cell| cell.set(Some(quad_pose)));
         }
         engaged
     }
@@ -913,7 +979,8 @@ fn render_boot_eyes(
     frame.fov_degrees = fov_vertical.to_degrees();
     let aspect = size.0 as f32 / size.1.max(1) as f32;
     let fov = horizon_xr::math::Fov::symmetric(fov_vertical, aspect);
-    let eye_view = rig.eye_view(head, fov, NEAR_PLANE, frame.depth_far, camera);
+    let world_far = (f64::from(frame.depth_far) / rig.effective_world_scale()) as f32;
+    let eye_view = rig.eye_view(head, fov, NEAR_PLANE, world_far, camera);
     let view = crate::gfx::View {
         view: eye_view.view,
         projection: eye_view.projection,
@@ -1029,7 +1096,11 @@ fn boot_frame(
                             failure,
                             show_logs,
                         );
-                        let layout = VrUiLayout::new([batch.width, batch.height], batch.scale);
+                        let layout = VrUiLayout::new_with_offset(
+                            [batch.width, batch.height],
+                            batch.scale,
+                            current_ui_offset(),
+                        );
                         layout.fit_hud_batch(batch);
                     }
                     // Only the panorama behind the UI quad: an empty HUD batch leaves the
@@ -1108,7 +1179,7 @@ fn boot_frame(
         let shape_ui = |eyes: &[EyeFrame]| -> Option<UiQuadLayer> {
             let head = head_pose_from_eyes(eyes);
             let position =
-                head.position + head.orientation * glam::Vec3::from_array(VR_UI_QUAD_OFFSET);
+                head.position + head.orientation * glam::Vec3::from_array(current_ui_offset());
             UiQuadLayer::from_quat_pos(
                 VR_UI_WIDTH_M,
                 VR_UI_HEIGHT_M,
@@ -1431,6 +1502,9 @@ fn run_vr_inner(
         std::thread::JoinHandle<horizon_client::sound_events::SoundRegistry>,
     > = None;
 
+    // Live tuning file is loaded before boot so the loading/menu panel already uses it.
+    let initial_tuning = VrTuning::load_or_create(&crate::vr::tuning::tuning_path());
+    set_tuning(initial_tuning);
     let boot_atlas = HudAtlas::boot();
     let mut boot_renderer = Some(match platform.build_boot_renderer(&boot_atlas) {
         Ok(renderer) => renderer,
@@ -1940,8 +2014,14 @@ fn run_game_loop(
         exit: Cell::new(false),
         flow: Cell::new(ControlFlow::Poll),
     };
+    let tuning_path = crate::vr::tuning::tuning_path();
+    let mut tuning = VrTuning::load_or_create(&tuning_path);
+    let mut tuning_text = std::fs::read_to_string(&tuning_path).unwrap_or_default();
+    let mut tuning_checked = Instant::now();
+    set_tuning(tuning.clone());
     let mut rig = VrRig::from_config(&config);
-    rig.set_world_scale(f64::from(config.world_scale));
+    let mut applied_world_scale = tuning.world_scale_override.unwrap_or(config.world_scale);
+    rig.set_world_scale(f64::from(applied_world_scale));
     rig.set_seated(config.comfort.mode.is_seated());
     if config.comfort.allow_origin_offset || config.comfort.mode.is_seated() {
         rig.set_origin_offset(config.comfort.origin_offset.as_dvec3());
@@ -2036,8 +2116,10 @@ fn run_game_loop(
         // calibration, eye resolution and refresh rate into the rig/runtime immediately.
         if game.vr_config != config {
             let old = std::mem::replace(&mut config, game.vr_config.clone());
-            if (old.world_scale - config.world_scale).abs() > f32::EPSILON {
-                rig.set_world_scale_preserving_head(f64::from(config.world_scale));
+            let new_world_scale = tuning.world_scale_override.unwrap_or(config.world_scale);
+            if (applied_world_scale - new_world_scale).abs() > f32::EPSILON {
+                applied_world_scale = new_world_scale;
+                rig.set_world_scale_preserving_head(f64::from(applied_world_scale));
             }
             rig.set_seated(config.comfort.mode.is_seated());
             rig.snap_yaw_degrees = config.comfort.snap_turn_degrees;
@@ -2098,6 +2180,52 @@ fn run_game_loop(
                     90.0,
                     72.0,
                 ]);
+            }
+        }
+        // Live tuning file (hotbar/menu offsets, height biases, world-scale override). Poll
+        // a few times per second; a changed file applies on the next frame without rebuild.
+        if tuning_checked.elapsed() >= Duration::from_millis(400) {
+            tuning_checked = Instant::now();
+            if let Ok(text) = std::fs::read_to_string(&tuning_path)
+                && text != tuning_text
+            {
+                tuning_text = text.clone();
+                match VrTuning::parse(&text) {
+                    Ok(new_tuning) => {
+                        let old = std::mem::replace(&mut tuning, new_tuning);
+                        set_tuning(tuning.clone());
+                        log::info!(
+                            "VR tuning reloaded: wrist_offset={:?} wrist_rotation_deg={:?} ui_offset_m={:?} standing={:?} seated={:?} eye_bias={:.3}/{:.3} world_scale={:?}",
+                            tuning.wrist_offset,
+                            tuning.wrist_rotation_deg,
+                            tuning.ui_offset_m,
+                            tuning.standing_eye_height,
+                            tuning.seated_eye_height,
+                            tuning.eye_offset_m,
+                            tuning.seated_eye_offset_m,
+                            tuning.world_scale_override
+                        );
+                        if old.standing_eye_height != tuning.standing_eye_height
+                            || old.seated_eye_height != tuning.seated_eye_height
+                            || (old.eye_offset_m - tuning.eye_offset_m).abs() > f32::EPSILON
+                            || (old.seated_eye_offset_m - tuning.seated_eye_offset_m).abs()
+                                > f32::EPSILON
+                        {
+                            pending_recenter = true;
+                        }
+                        let new_scale = tuning.world_scale_override.unwrap_or(config.world_scale);
+                        if (applied_world_scale - new_scale).abs() > f32::EPSILON {
+                            applied_world_scale = new_scale;
+                            rig.set_world_scale_preserving_head(f64::from(applied_world_scale));
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "VR tuning {}: {error}; keeping previous values",
+                            tuning_path.display()
+                        );
+                    }
+                }
             }
         }
         let _requested_flow = ctl.flow.get();
@@ -2169,7 +2297,7 @@ fn run_game_loop(
                         }
                         // Entering focus/resuming: recenter the view on the character at the
                         // player's eyes (Quest recenter/system menu, pause/resume, activity).
-                        rig.set_eye_height_offset(game.vr_calibrated_eye_offset(&config));
+                        rig.set_eye_height_offset(game.vr_calibrated_eye_offset(&config, &tuning));
                         if let Some(eye) = game.eye_position() {
                             rig.recenter_to_camera(
                                 head,
@@ -2192,7 +2320,9 @@ fn run_game_loop(
                         if (moved > 0.75 || turned > 1.4)
                             && let Some(eye) = game.eye_position()
                         {
-                            rig.set_eye_height_offset(game.vr_calibrated_eye_offset(&config));
+                            rig.set_eye_height_offset(
+                                game.vr_calibrated_eye_offset(&config, &tuning),
+                            );
                             rig.recenter_to_camera(
                                 head,
                                 glam::DVec3::from_array(eye),
@@ -2202,7 +2332,7 @@ fn run_game_loop(
                         }
                     }
                     if pending_recenter {
-                        rig.set_eye_height_offset(game.vr_calibrated_eye_offset(&config));
+                        rig.set_eye_height_offset(game.vr_calibrated_eye_offset(&config, &tuning));
                         if let Some(eye) = game.eye_position() {
                             rig.recenter_to_camera(
                                 head,
@@ -2238,11 +2368,15 @@ fn run_game_loop(
                                 game.vr_roomscale_move(world_delta.x, world_delta.z);
                         }
                     }
-                    rig.apply_input_if(
+                    // Joystick turning pivots about the player body/camera (not the tracked
+                    // head), keeping body, camera and physical head offset coherent.
+                    let turn_pivot = game.eye_position().map(glam::DVec3::from_array);
+                    rig.apply_input_if_about(
                         &frame_input,
                         &config,
                         dt,
                         playing && !game.vr_radial_active(),
+                        turn_pivot,
                     );
                     input_state.update(&config.input, frame_input);
                     game.set_vr_look(rig.starling_yaw_degrees(), rig.starling_pitch_degrees());
@@ -2546,6 +2680,24 @@ fn run_game_loop(
                     )
                     .ok();
                 }
+                let offset = glam::Vec3::from_array(current_ui_offset());
+                if VR_UI_HEAD_FOLLOW.with(|cell| cell.get()) {
+                    // Square-on to the current eye pose in this very frame: no cached pose
+                    // from before a screen change or previous tracked frame.
+                    let head_pos = head.position + head.orientation * offset;
+                    return UiQuadLayer::from_quat_pos(
+                        VR_UI_WIDTH_M,
+                        VR_UI_HEIGHT_M,
+                        [
+                            head.orientation.x,
+                            head.orientation.y,
+                            head.orientation.z,
+                            head.orientation.w,
+                        ],
+                        head_pos.to_array(),
+                    )
+                    .ok();
+                }
                 if let Some(pose) = VR_UI_QUAD_POSE.with(|cell| cell.get()) {
                     return UiQuadLayer::from_quat_pos(
                         VR_UI_WIDTH_M,
@@ -2560,8 +2712,7 @@ fn run_game_loop(
                     )
                     .ok();
                 }
-                let head_pos =
-                    head.position + head.orientation * glam::Vec3::from_array(VR_UI_QUAD_OFFSET);
+                let head_pos = head.position + head.orientation * offset;
                 UiQuadLayer::from_quat_pos(
                     VR_UI_WIDTH_M,
                     VR_UI_HEIGHT_M,
@@ -3015,24 +3166,36 @@ impl Game<'_> {
         glam::DVec3::new(moved.x, 0.0, moved.z)
     }
 
-    /// Vertical eye-height calibration offset for the current VR Player Height and mode:
-    /// target eye height minus the character's current vanilla eye height relative to its
-    /// feet. Zero at the default 1.62 m standing height.
-    pub(super) fn vr_calibrated_eye_offset(&self, config: &VrConfig) -> f64 {
-        let Some(player) = self.player.as_ref() else {
+    /// Vertical eye-height calibration offset for the current VR Player Height and mode.
+    ///
+    /// `Player Height` is the player's physical eye height; a taller value lowers the
+    /// rendered camera (`1.62 - height`), and a shorter value raises it, so everyone gets the
+    /// same in-game eye level. Seated mode uses its own height preset the same way to raise
+    /// the view for comfortable seated play. Live tuning biases are added on top.
+    pub(super) fn vr_calibrated_eye_offset(&self, config: &VrConfig, tuning: &VrTuning) -> f64 {
+        if self.player.is_none() {
             return 0.0;
-        };
-        let actual = f64::from(player.dimensions.eye_height);
-        let target = if let Some(height) = config.comfort.manual_calibration {
-            f64::from(height)
-        } else if config.comfort.mode.is_seated() {
-            f64::from(config.comfort.seated_eye_height)
+        }
+        let standard = f64::from(horizon_xr::math::EYE_HEIGHT);
+        let offset = if config.comfort.mode.is_seated() {
+            let height = f64::from(
+                tuning
+                    .seated_eye_height
+                    .unwrap_or(config.comfort.seated_eye_height),
+            );
+            standard - height
+                + f64::from(tuning.seated_eye_offset_m)
+                + f64::from(tuning.eye_offset_m)
         } else {
-            f64::from(config.comfort.standing_eye_height)
+            let height = f64::from(
+                tuning
+                    .standing_eye_height
+                    .unwrap_or(config.comfort.standing_eye_height),
+            );
+            standard - height + f64::from(tuning.eye_offset_m)
         };
-        let offset = target - actual;
         if offset.is_finite() {
-            offset.clamp(-1.0, 1.0)
+            offset.clamp(-1.5, 1.5)
         } else {
             0.0
         }

@@ -495,7 +495,8 @@ pub struct VrConfig {
     /// Per-eye render target scale relative to the OpenXR runtime's recommended resolution,
     /// `0.5..=1.5` (default `1.0`, native; above `1.0` supersamples to reduce aliasing).
     pub eye_resolution_scale: f32,
-    /// Headset refresh rate in Hz; supports `72` and `90` (default `90`).
+    /// Headset refresh rate in Hz (default `90`); choices include 72, 80, 90, 120, 144,
+    /// 180, 200 and 207 Hz on Horizon OS 2.7+ Quest 3.
     pub refresh_hz: u32,
     /// Whether the player explicitly chose the refresh rate in settings (an older saved
     /// profile without this flag migrates its old 72 Hz default to 90 Hz once).
@@ -523,7 +524,12 @@ pub struct VrConfig {
 }
 
 /// Current VR defaults revision (see [`VrConfig::migrate_legacy_defaults`]).
-pub const VR_DEFAULTS_REVISION: u32 = 2;
+pub const VR_DEFAULTS_REVISION: u32 = 3;
+
+/// Refresh rates offered in VR settings. Quest 3 on Horizon OS 2.7+ also offers extended
+/// rates (144/180/200/207 Hz) through the standard OpenXR display-refresh-rate extension;
+/// unsupported rates fall back to 90 then 72 at runtime.
+pub const REFRESH_RATE_CHOICES: [u32; 8] = [72, 80, 90, 120, 144, 180, 200, 207];
 
 impl Default for VrConfig {
     fn default() -> Self {
@@ -553,7 +559,8 @@ impl VrConfig {
     /// the player chose before are not preserved here because an old file cannot tell an
     /// old default from the same value chosen explicitly; they can change them again.
     pub fn migrate_legacy_defaults(&mut self) {
-        if self.defaults_revision.unwrap_or(0) >= VR_DEFAULTS_REVISION {
+        let revision = self.defaults_revision.unwrap_or(0);
+        if revision >= VR_DEFAULTS_REVISION {
             return;
         }
         let old = ActionBindings {
@@ -573,18 +580,15 @@ impl VrConfig {
             left_stick_click: Some(GameAction::Jump),
             both_stick_clicks: Some(GameAction::Radial),
         };
-        if self.input.bindings == old {
+        if revision < 2 && self.input.bindings == old {
             self.input.bindings = ActionBindings::default();
         }
-        if self.ui_mode == UiMode::Forearm {
-            self.ui_mode = UiMode::Head;
-        }
-        if self.show_body {
-            self.show_body = false;
-        }
-        if !self.comfort.teleport {
-            self.comfort.teleport = true;
-        }
+        // Revision 3: head-following menus always default back to Head, body hidden, Y
+        // teleport, and Player Height no longer carries the old manual override.
+        self.ui_mode = UiMode::Head;
+        self.show_body = false;
+        self.comfort.teleport = true;
+        self.comfort.manual_calibration = None;
         self.defaults_revision = Some(VR_DEFAULTS_REVISION);
         self.sanitize();
     }
@@ -592,15 +596,14 @@ impl VrConfig {
     /// Clamps every numeric field into its supported range and repairs non-finite values.
     pub fn sanitize(&mut self) {
         self.eye_resolution_scale = sanitize_range(self.eye_resolution_scale, 1.0, 0.5, 1.5);
-        // Only 72 and 90 Hz are offered; snap anything else to the nearest supported mode.
         // Old profiles saved the old 72 Hz default before this flag existed: raise that
-        // default to 90 Hz unless the player picked 72 explicitly.
+        // default to 90 Hz unless the player picked a rate explicitly. Explicit choices
+        // keep any integer rate from 30..=240 Hz (Quest 3's extended rates reach 207 Hz;
+        // the OpenXR request picks the closest offered rate / falls back).
         self.refresh_hz = if !self.refresh_hz_chosen {
             90
-        } else if self.refresh_hz >= 81 {
-            90
         } else {
-            72
+            self.refresh_hz.clamp(30, 240)
         };
         self.world_scale = sanitize_range(self.world_scale, 1.0, 0.1, 20.0);
         self.render_distance_chunks = self.render_distance_chunks.clamp(2, 32);
@@ -869,7 +872,7 @@ mod tests {
         )
         .expect("valid clamped config");
         assert_eq!(clamped.eye_resolution_scale, 1.5);
-        assert_eq!(clamped.refresh_hz, 72);
+        assert_eq!(clamped.refresh_hz, 60);
         assert_eq!(clamped.world_scale, 20.0);
         assert_eq!(clamped.hud_lock, HudLockMode::Head);
         assert_eq!(clamped.render_distance_chunks, 2);
@@ -909,6 +912,13 @@ mod tests {
         .expect("valid low config");
         assert_eq!(low.eye_resolution_scale, 0.5);
         assert_eq!(low.refresh_hz, 90);
+        let extended = VrConfig::parse(
+            r#"{"refresh_hz": 207, "refresh_hz_chosen": true}"#,
+        )
+        .expect("extended refresh rate");
+        assert_eq!(extended.refresh_hz, 207);
+        assert!(REFRESH_RATE_CHOICES.contains(&207));
+        assert!(REFRESH_RATE_CHOICES.contains(&120));
         assert_eq!(low.render_distance_chunks, 32);
         // snap_turn_degrees 0 selects smooth turning (Vivecraft WORLD_ROTATION_INCREMENT 0)
         // and falls back to the 45-degree snap step.

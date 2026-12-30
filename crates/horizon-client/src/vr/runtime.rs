@@ -176,6 +176,12 @@ impl VrFrameDriver {
     pub fn request_preferred_refresh_rate(&mut self, preferred_hz: &[f32]) -> Option<f32> {
         self.inner.request_preferred_refresh_rate(preferred_hz)
     }
+
+    /// Refresh rates the OpenXR runtime currently offers (empty when the extension is
+    /// unavailable).
+    pub fn available_refresh_rates(&self) -> Vec<f32> {
+        self.inner.available_refresh_rates().unwrap_or_default()
+    }
 }
 
 /// The live OpenXR session, swapchain/frame driver, actions and matching wgpu objects.
@@ -355,6 +361,16 @@ impl VrPlatformState {
             }
         };
         // Request the configured headset refresh rate (90 Hz default; 72 Hz fallback).
+        // Quest 3 on Horizon OS 2.7+ also offers extended rates up to 207 Hz.
+        let offered = frame_driver.available_refresh_rates();
+        log::info!(
+            "VR: OpenXR refresh rates offered: {}",
+            offered
+                .iter()
+                .map(|hz| format!("{hz:.0}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         let preferred = [config.refresh_hz as f32, 90.0, 72.0];
         frame_driver.request_preferred_refresh_rate(&preferred);
         let actions_local_fallback = actions
@@ -558,11 +574,11 @@ impl VrPlatformState {
         }
     }
 
-    /// Build the boot/loading renderer (boot HUD atlas over a flat-colour panorama) on the
+    /// Build the boot/loading renderer (boot HUD atlas over the fallback landscape) on the
     /// OpenXR device, with no window surface.
     pub fn build_boot_renderer(&self, atlas: &HudAtlas) -> Result<Renderer, String> {
         atlas.font.reset_cache();
-        let panorama = Arc::new(crate::gfx::panorama::Faces::colour([24, 32, 48, 255]));
+        let panorama = Arc::new(crate::gfx::panorama::Faces::environment_fallback(128));
         let mut renderer = pollster::block_on(Renderer::new_vr(
             &WHITE_SPRITE,
             1,

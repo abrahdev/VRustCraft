@@ -50,7 +50,8 @@ left wrist HUD highlights the hovered hotbar slot and right trigger selects it.
 - The character body and shoulders turn with the view immediately; recentering (Quest
   button / pause-resume / reference-space snap) puts the view back on the character.
 - Full-screen gray menu backdrops are skipped in VR so menus float over the world/title.
-- Seated mode always uses the head-locked HUD.
+- Seated mode only raises/calibrates the camera height for comfortable play; it keeps physical
+  roomscale movement and does not force the interface to a different placement mode.
 
 ## Inventory quick actions
 
@@ -101,17 +102,42 @@ Horizon Settings (Options → Horizon Settings) has a **VR Settings** section th
 
 - Eye resolution (`0.75x`, `1.00x`, `1.25x`, `1.50x`; applies live by resizing the OpenXR
   swapchain, default `1.00x` native per-eye resolution).
-- Refresh rate (`72 Hz` / `90 Hz`; default `90 Hz`; requested live).
-- World scale (`0.5`–`2.0`; re-anchors around the head live).
+- Refresh rate (`72`, `80`, `90`, `120`, `144`, `180`, `200`, `207 Hz`; default `90 Hz`;
+  requested live; Horizon OS 2.7+ Quest 3 offers the extended rates; unsupported rates fall
+  back to 90/72).
+- World scale (`0.5`–`2.0`; re-anchors around the head live and actually scales the rendered
+  world: larger values make blocks appear smaller).
 - HUD: `Wrist` / `Head`.
-- Mode: `Standing` / `Seated`.
+- Mode: `Standing` / `Seated` (Seated keeps roomscale and only adjusts camera height).
 - Interface: `Follows head` (default) / `Floating (fixed)` / `Forearm`.
 - Body: `Hidden` (default) / `Visible`.
 - Arms: `Forearm (free)` (default, follows only the controller) / `Anchored to shoulder`.
-- Player height (`1.40`–`2.00 m`; offsets the rendered eye relative to the body camera).
+- Player height (`1.40`–`2.00 m`): the player's physical eye height; taller values lower the
+  rendered camera (`1.62 - height`) and shorter values raise it so everyone sees at the same
+  in-game eye level.
 - Auto sprint and snap/smooth turn step.
 - **VR Controls:** every stick, trigger, grip and face/menu button can be remapped live.
 - `vr.json` also keeps the existing `comfort`, `input`, and `locomotion` sections.
+
+## Live tuning file
+
+`vr-tuning.json` sits beside the import inbox in the app's external files folder:
+
+```
+/sdcard/Android/data/dev.vrustcraft/files/vr-tuning.json
+```
+
+The VR loop re-reads it every 0.4 s and applies changes live (no rebuild):
+
+```sh
+adb pull /sdcard/Android/data/dev.vrustcraft/files/vr-tuning.json
+# edit wrist_offset, wrist_rotation_deg, ui_offset_m, standing_eye_height,
+# seated_eye_height, eye_offset_m, seated_eye_offset_m or world_scale_override
+adb push vr-tuning.json /sdcard/Android/data/dev.vrustcraft/files/vr-tuning.json
+```
+
+Defaults are written on first launch; missing fields keep their defaults, values are clamped,
+and invalid JSON keeps the previous values (logged as `VR tuning ...`).
 
 ## Default VR controller layout
 
