@@ -1601,20 +1601,24 @@ pub fn action_from_frames(previous: &VrInputFrame, current: &VrInputFrame) -> Op
 }
 
 /// Like [`action_from_frames`], but also accepts buttons remapped through
-/// [`VrInputState`] (A/RT -> `Jump`/`Attack` confirm, B/Back -> `Sneak`/`Back` cancel).
+/// [`VrInputState`] (a trigger mapped to `Attack`/`Use` confirms and `Back` cancels). Physical
+/// A/B keep their menu roles regardless of the gameplay mapping.
 pub fn action_from_input_state(
     state: &VrInputState,
     previous: &VrInputFrame,
     current: &VrInputFrame,
 ) -> Option<Action> {
     use horizon_xr::GameAction;
-    if state.just_pressed(GameAction::Jump) || state.just_pressed(GameAction::Attack) {
+    if let Some(action) = action_from_frames(previous, current) {
+        return Some(action);
+    }
+    if state.just_pressed(GameAction::Use) || state.just_pressed(GameAction::Attack) {
         return Some(Action::Confirm);
     }
-    if state.just_pressed(GameAction::Sneak) || state.just_pressed(GameAction::Back) {
+    if state.just_pressed(GameAction::Back) {
         return Some(Action::Back);
     }
-    action_from_frames(previous, current)
+    None
 }
 
 /// Map the non-gameplay confirm/back taps produced by `VrControlState` to setup actions.
