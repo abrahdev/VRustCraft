@@ -36,21 +36,26 @@ Android window.
 
 - **Native stereo VR:** OpenXR session with per-eye asymmetric projections, Vulkan/`wgpu` rendering,
   stereo title panorama and a boot/loading UI in an OpenXR quad layer.
-- **Vivecraft-style Touch controls:** right trigger attacks/mines, A uses/places, left trigger
-  teleports, grips cycle the hotbar, sticks move/turn, stick clicks jump/sneak, X opens the
-  inventory and Y/Menu pauses. See [VR controls](docs/vr/CONTROLS.md).
+- **VR Touch Plus controls (remappable):** left stick moves (click sprints), right stick turns
+  (click crouches), left trigger places/uses, right trigger breaks/grabs, left/right grab scroll the
+  hotbar, X opens inventory, Y teleports, A opens the radial menu, B jumps and Menu pauses; the Meta
+  button stays with the system. See [VR controls](docs/vr/CONTROLS.md).
 - **Laser-driven UI:** the controller aim beam selects and clicks the headset UI, wrist HUD and
   inventory screens through the normal game screens.
-- **Forearm HUD and menus:** the HUD and menus can sit on the left forearm (default), float fixed in
-  front of you, or follow the head. Full-screen gray menu backdrops are skipped in VR.
-- **First-person VR body and hand items:** visible body by default (head and duplicated arms hidden),
+- **Aligned head-following menus and crisp UI:** the title, pause, options and inventory panels
+  follow the head square-on by default (no tilt, roll or perspective skew) on a 2560×1440
+  linearly filtered panel; upright fixed and forearm panels remain available.
+- **First-person VR body and hand items:** body hidden by default (head and duplicated arms hidden),
   tracked floating forearms or shoulder-anchored arms, and held items placed at the controller palm
   with the bow/tool axis aligned to the aim ray.
-- **Free-Y roomscale:** physical horizontal movement walks the player with collision; lowering the
-  headset lowers the view naturally, with hands, items, aim and shoulders following.
-- **VR Settings:** eye resolution, 72/90 Hz refresh rate (90 Hz default), world scale, HUD placement,
-  Standing/Seated mode, interface placement, body visibility, arm mode, player height, auto-sprint
-  and turn mode in **Options → Horizon Settings → VR Settings** (stored in `vr.json`).
+- **Roomscale and live settings:** physical horizontal movement walks the player with collision;
+  lowering the headset lowers the view naturally, with hands, items, aim and shoulders following.
+  Eye resolution, 72/90 Hz refresh rate, world scale, HUD placement, Standing/Seated mode, player
+  height, interface placement, body visibility, arm mode, auto-sprint, turn mode and every VR
+  controller mapping apply live in **Options → Horizon Settings → VR Settings** (stored in
+  `vr.json`).
+- **Stereo anti-aliasing:** per-eye TAA is the VR default, with an FXAA fallback (also applied over
+  shader-pack output); eye resolution can be raised to 1.25×/1.5× live for supersampling.
 - **Inventory quick actions:** VR buttons for **Pick Block**, **Take Stack** and creative
   **Duplicate** on inventory, container and creative screens.
 - **Package import inbox:** copy resource packs, data/content mods (`.hmod`), worlds, prepared
@@ -67,9 +72,11 @@ Some areas are still in progress:
 - Iris/OptiFine world shader packs (`shaders/` format) run per eye in stereo VR; Horizon's own
   `.hshader` packages are not enabled in VR yet. Resource packs and data/content mods use the normal
   game paths.
-- Full teleport locomotion wiring, radial-menu polish, physical sneak/jump trackers and player-height
-  calibration are still being completed; the default bindings and settings are documented in
-  [docs/vr/CONTROLS.md](docs/vr/CONTROLS.md).
+- Y teleports to the aimed block surface and A opens the existing radial menu; physical
+  sneak/jump trackers and advanced arc-teleport tuning are still being completed. The default
+  bindings and settings are documented in [docs/vr/CONTROLS.md](docs/vr/CONTROLS.md).
+- FSR 3.1 frame generation still targets flat-window presentation only; VR frame synthesis needs
+  runtime-level support and is not enabled yet.
 - Native Rust mods use `horizon-mod-api` and must match the exact game build; VR mod management and
   compilation inside the headset are not wired yet.
 - Release signing is not configured yet; current APKs are debug-signed for sideloading and testing.

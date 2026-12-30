@@ -15,7 +15,7 @@ use crate::comfort::{
     WalkInPlaceConfig, WalkInPlaceDetector, average_height_in_window, calibrated_eye_height,
     calibrated_player_height, fov_reduction_with, vignette_intensity,
 };
-use crate::input::InputConfig;
+use crate::input::{ActionBindings, GameAction, InputConfig};
 use crate::locomotion::{
     LocomotionConfig, TELEPORT_LIMIT_DOWN_DEFAULT, TELEPORT_LIMIT_HORIZ_DEFAULT,
     TELEPORT_LIMIT_UP_DEFAULT, TeleportDestination, TeleportError, TeleportHit, plan_teleport,
@@ -64,7 +64,7 @@ pub struct ComfortConfig {
     pub vignette: bool,
     /// Maximum vignette strength (0..=1).
     pub vignette_strength: f32,
-    /// Use arc teleport locomotion.
+    /// Y button teleports to the aimed block surface (on by default).
     pub teleport: bool,
     /// Standing-mode calibration offset added to the tracked eye height, in blocks/metres.
     pub floor_height_offset: f32,
@@ -131,7 +131,7 @@ impl Default for ComfortConfig {
             smooth_turn_speed_deg_s: SMOOTH_TURN_DEGREES_PER_SECOND,
             vignette: true,
             vignette_strength: 0.75,
-            teleport: false,
+            teleport: true,
             floor_height_offset: 0.0,
             seated_floor_height_offset: 0.0,
             origin_offset: Vec3::ZERO,
@@ -469,13 +469,14 @@ pub enum ArmMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiMode {
-    /// Attached to the tracked left forearm/hand (default, like the wrist HUD).
-    #[default]
+    /// Attached to the tracked left forearm/hand.
     Forearm,
-    /// Floating in front of the player where the screen was opened; stays fixed as the
-    /// head moves.
+    /// Floating upright in front of the player where the screen was opened; stays fixed as
+    /// the head moves.
     Fixed,
-    /// Floating in front of the player and following the head every frame.
+    /// Floating in front of the player and following the head every frame (default): the
+    /// panel is always square to the view, never tilted or skewed.
+    #[default]
     Head,
 }
 
@@ -485,9 +486,11 @@ pub enum UiMode {
 pub struct VrConfig {
     /// Arm rendering mode: free controller forearms (default) or shoulder-anchored arms.
     pub arm_mode: ArmMode,
-    /// Menu/inventory placement: left forearm (default), fixed floating or head-following.
+    /// Menu/inventory placement: head-following aligned panel (default), upright fixed
+    /// floating panel, or left forearm.
     pub ui_mode: UiMode,
     /// Draw the player's own body model in first-person VR (head and arms are left out).
+    /// Off by default: the body is hidden until the player asks for it.
     pub show_body: bool,
     /// Per-eye render target scale relative to the OpenXR runtime's recommended resolution,
     /// `0.5..=1.5` (default `1.0`, native; above `1.0` supersamples to reduce aliasing).
@@ -513,14 +516,21 @@ pub struct VrConfig {
     /// Display mode: `"vr"` (default), `"flat"` or `"2d"`; unknown or empty values sanitize
     /// to `"vr"`.
     pub display_mode: String,
+    /// Revision of the defaults this profile was migrated to. Missing in profiles written
+    /// before the aligned-UI/controller-default update, which `load_config` migrates once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defaults_revision: Option<u32>,
 }
+
+/// Current VR defaults revision (see [`VrConfig::migrate_legacy_defaults`]).
+pub const VR_DEFAULTS_REVISION: u32 = 2;
 
 impl Default for VrConfig {
     fn default() -> Self {
         Self {
             arm_mode: ArmMode::Forearm,
-            ui_mode: UiMode::Forearm,
-            show_body: true,
+            ui_mode: UiMode::default(),
+            show_body: false,
             eye_resolution_scale: 1.0,
             refresh_hz: 90,
             refresh_hz_chosen: false,
@@ -532,11 +542,53 @@ impl Default for VrConfig {
             input: InputConfig::default(),
             locomotion: LocomotionConfig::default(),
             display_mode: "vr".to_string(),
+            defaults_revision: None,
         }
     }
 }
 
 impl VrConfig {
+    /// Update a profile written with the old defaults to the new defaults: head-following
+    /// aligned menus, hidden body, Y teleport, and the requested controller layout. Values
+    /// the player chose before are not preserved here because an old file cannot tell an
+    /// old default from the same value chosen explicitly; they can change them again.
+    pub fn migrate_legacy_defaults(&mut self) {
+        if self.defaults_revision.unwrap_or(0) >= VR_DEFAULTS_REVISION {
+            return;
+        }
+        let old = ActionBindings {
+            left_stick: Some(GameAction::Move),
+            right_stick: Some(GameAction::Turn),
+            right_trigger: Some(GameAction::Attack),
+            left_trigger: Some(GameAction::Teleport),
+            right_grip: Some(GameAction::HotbarNext),
+            left_grip: Some(GameAction::HotbarPrev),
+            a: Some(GameAction::Use),
+            b: Some(GameAction::Radial),
+            x: Some(GameAction::Inventory),
+            y: Some(GameAction::Pause),
+            menu: Some(GameAction::Pause),
+            oculus: Some(GameAction::Back),
+            right_stick_click: Some(GameAction::Sneak),
+            left_stick_click: Some(GameAction::Jump),
+            both_stick_clicks: Some(GameAction::Radial),
+        };
+        if self.input.bindings == old {
+            self.input.bindings = ActionBindings::default();
+        }
+        if self.ui_mode == UiMode::Forearm {
+            self.ui_mode = UiMode::Head;
+        }
+        if self.show_body {
+            self.show_body = false;
+        }
+        if !self.comfort.teleport {
+            self.comfort.teleport = true;
+        }
+        self.defaults_revision = Some(VR_DEFAULTS_REVISION);
+        self.sanitize();
+    }
+
     /// Clamps every numeric field into its supported range and repairs non-finite values.
     pub fn sanitize(&mut self) {
         self.eye_resolution_scale = sanitize_range(self.eye_resolution_scale, 1.0, 0.5, 1.5);
@@ -657,8 +709,8 @@ mod tests {
     fn defaults_match_the_vr_profile() {
         let config = VrConfig::default();
         assert_eq!(config.arm_mode, ArmMode::Forearm);
-        assert_eq!(config.ui_mode, UiMode::Forearm);
-        assert!(config.show_body);
+        assert_eq!(config.ui_mode, UiMode::Head);
+        assert!(!config.show_body);
         assert_eq!(config.eye_resolution_scale, 1.0);
         assert_eq!(config.refresh_hz, 90);
         assert_eq!(config.world_scale, 1.0);
@@ -679,7 +731,7 @@ mod tests {
         assert_eq!(TURN_INCREMENT_OPTIONS, [10.0, 36.0, 45.0, 90.0, 180.0]);
         assert!(comfort.vignette);
         assert_eq!(comfort.vignette_strength, 0.75);
-        assert!(!comfort.teleport);
+        assert!(comfort.teleport);
         assert_eq!(comfort.floor_height_offset, 0.0);
         assert_eq!(comfort.seated_floor_height_offset, 0.0);
         assert_eq!(comfort.origin_offset, Vec3::ZERO);
@@ -712,6 +764,51 @@ mod tests {
     }
 
     #[test]
+    fn legacy_defaults_migrate_to_aligned_head_ui_and_new_controls() {
+        let mut legacy = VrConfig {
+            ui_mode: UiMode::Forearm,
+            show_body: true,
+            defaults_revision: None,
+            ..VrConfig::default()
+        };
+        legacy.comfort.teleport = false;
+        legacy.input.bindings = ActionBindings {
+            left_stick: Some(GameAction::Move),
+            right_stick: Some(GameAction::Turn),
+            right_trigger: Some(GameAction::Attack),
+            left_trigger: Some(GameAction::Teleport),
+            right_grip: Some(GameAction::HotbarNext),
+            left_grip: Some(GameAction::HotbarPrev),
+            a: Some(GameAction::Use),
+            b: Some(GameAction::Radial),
+            x: Some(GameAction::Inventory),
+            y: Some(GameAction::Pause),
+            menu: Some(GameAction::Pause),
+            oculus: Some(GameAction::Back),
+            right_stick_click: Some(GameAction::Sneak),
+            left_stick_click: Some(GameAction::Jump),
+            both_stick_clicks: Some(GameAction::Radial),
+        };
+        legacy.migrate_legacy_defaults();
+        assert_eq!(legacy.ui_mode, UiMode::Head);
+        assert!(!legacy.show_body);
+        assert!(legacy.comfort.teleport);
+        assert_eq!(legacy.input.bindings, ActionBindings::default());
+        assert_eq!(legacy.defaults_revision, Some(VR_DEFAULTS_REVISION));
+
+        // Custom bindings are left alone, and a second migration is a no-op.
+        let mut custom = VrConfig::default();
+        custom.input.bindings.a = Some(GameAction::Use);
+        custom.ui_mode = UiMode::Forearm;
+        custom.migrate_legacy_defaults();
+        assert_eq!(custom.ui_mode, UiMode::Head);
+        assert_eq!(custom.input.bindings.a, Some(GameAction::Use));
+        custom.ui_mode = UiMode::Forearm;
+        custom.migrate_legacy_defaults();
+        assert_eq!(custom.ui_mode, UiMode::Forearm);
+    }
+
+    #[test]
     fn parse_fills_defaults_and_clamps_out_of_range_values() {
         let partial = VrConfig::parse(r#"{"refresh_hz": 90, "comfort": {"smooth_turn": true}}"#)
             .expect("valid partial config");
@@ -720,8 +817,8 @@ mod tests {
         assert_eq!(partial.comfort.snap_turn_degrees, 45.0);
         assert_eq!(partial.eye_resolution_scale, 1.0);
         assert_eq!(partial.arm_mode, ArmMode::Forearm);
-        assert_eq!(partial.ui_mode, UiMode::Forearm);
-        assert!(partial.show_body);
+        assert_eq!(partial.ui_mode, UiMode::Head);
+        assert!(!partial.show_body);
         assert_eq!(partial.world_scale, 1.0);
         assert_eq!(partial.hud_lock, HudLockMode::Wrist);
         assert_eq!(partial.display_mode, "vr");
@@ -842,7 +939,7 @@ mod tests {
         );
         assert_eq!(
             config.input.bindings.b,
-            Some(crate::input::GameAction::Radial)
+            Some(crate::input::GameAction::Jump)
         );
         assert_eq!(
             config.input.action_bits(
@@ -936,6 +1033,7 @@ mod tests {
             input,
             locomotion,
             display_mode: "vr".to_string(),
+            ..VrConfig::default()
         };
 
         let json = config.to_json_pretty().expect("pretty JSON");
@@ -1085,6 +1183,7 @@ mod tests {
             (next.z >= 0.5).then_some(TeleportHit::new(Vec3::new(next.x, 1.45, next.z), true))
         };
         let mut comfort = ComfortConfig::default();
+        comfort.teleport = false;
         assert_eq!(
             comfort.teleport_plan(origin, direction, energy, collide),
             Err(TeleportError::Disabled)
@@ -1429,12 +1528,9 @@ mod tests {
         );
         assert_eq!(
             config.input.bindings.left_stick_click,
-            Some(crate::input::GameAction::Jump)
+            Some(crate::input::GameAction::Sprint)
         );
-        assert_eq!(
-            config.input.bindings.both_stick_clicks,
-            Some(crate::input::GameAction::Radial)
-        );
+        assert_eq!(config.input.bindings.both_stick_clicks, None);
         // A legacy config without any new sections at all still loads.
         let sparse = VrConfig::parse(
             r#"{"comfort": {"snap_turn_degrees": 60.0}, "input": {"deadzone": 0.1}}"#,

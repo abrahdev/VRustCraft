@@ -11849,7 +11849,7 @@ pub(crate) fn run_with(
     #[cfg(target_os = "android")]
     if crate::vr::is_active() {
         let config = {
-            let home = std::env::current_dir().unwrap_or_default();
+            let home = horizon_client::logging::game_home();
             let mut config = crate::vr::load_config(&home);
             config.sanitize();
             config

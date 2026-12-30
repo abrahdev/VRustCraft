@@ -20,7 +20,8 @@ struct WorldTarget {
     color: wgpu::TextureView,
     depth: wgpu::TextureView,
     group: wgpu::BindGroup,
-    taa: Option<History>,
+    /// One independent TAA history per VR eye (or just slot 0 for a flat window).
+    taa: Option<[History; 2]>,
 }
 
 /// TAA's two history textures at the output size (the world's, times the upscale), written
@@ -31,6 +32,8 @@ struct History {
     history: [wgpu::TextureView; 2],
     resolve: [wgpu::BindGroup; 2],
     show: [wgpu::BindGroup; 2],
+    /// Eye whose uniform buffer this history's resolve bind groups reference.
+    eye: usize,
 }
 
 /// `world_post.wgsl`'s `Taa`.
@@ -47,7 +50,9 @@ struct TaaUniform {
 struct TaaResources {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
-    uniform: wgpu::Buffer,
+    /// Separate uniform buffers per eye: both eyes are encoded before one submit, so sharing
+    /// one buffer would make the right eye read the left eye's jitter/reprojection.
+    uniform: [wgpu::Buffer; 2],
 }
 
 /// One frame handed to an upscaler backend: the jittered world at `render_size` and what
@@ -118,7 +123,7 @@ impl UpscalerBackend for TaaResources {
                 0.0,
             ],
         };
-        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
+        queue.write_buffer(&self.uniform[taa.eye], 0, bytemuck::bytes_of(&uniform));
         let attachments = [Some(wgpu::RenderPassColorAttachment {
             view: &taa.history[i],
             resolve_target: None,
@@ -171,11 +176,14 @@ pub struct Post {
     taa_on: bool,
     target: Option<WorldTarget>,
     taa_resources: Option<TaaResources>,
-    /// Frames jittered so far (the Halton index), and which history the next resolve writes.
-    taa_frame: u32,
-    /// The last TAA frame's unjittered `view_proj` and camera, `None` once a frame ran without it.
-    taa_previous: Option<(DMat4, DVec3)>,
-    taa_this_frame: TaaUniform,
+    /// Frames jittered so far per eye (the Halton index).
+    taa_frame: [u32; 2],
+    /// The last TAA frame's unjittered `view_proj` and camera per eye, `None` once an eye
+    /// ran without TAA.
+    taa_previous: [Option<(DMat4, DVec3)>; 2],
+    taa_this_frame: [TaaUniform; 2],
+    /// Eye currently being drawn (0 flat/left, 1 right); selects its TAA history.
+    eye: usize,
     light_key: Option<(bool, [f32; 4], [f32; 4], [[f32; 4]; 2])>,
 }
 
@@ -317,11 +325,17 @@ impl Post {
             let internal = pollster::block_on(internal.pop());
             match internal.or(pollster::block_on(validation.pop())) {
                 None => {
-                    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("Horizon TAA"),
-                        size: std::mem::size_of::<TaaUniform>() as u64,
-                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
+                    let uniform = std::array::from_fn(|eye| {
+                        device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some(if eye == 0 {
+                                "Horizon TAA left/flat"
+                            } else {
+                                "Horizon TAA right"
+                            }),
+                            size: std::mem::size_of::<TaaUniform>() as u64,
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        })
                     });
                     Some(TaaResources {
                         layout: taa_layout,
@@ -361,11 +375,17 @@ impl Post {
             taa_on: false,
             target: None,
             taa_resources,
-            taa_frame: 0,
-            taa_previous: None,
-            taa_this_frame: bytemuck::Zeroable::zeroed(),
+            taa_frame: [0; 2],
+            taa_previous: [None, None],
+            taa_this_frame: [bytemuck::Zeroable::zeroed(), bytemuck::Zeroable::zeroed()],
+            eye: 0,
             light_key: None,
         }
+    }
+
+    /// Select which eye's TAA history the next `jitter`/`prepare`/`finish` pair uses.
+    pub fn set_eye(&mut self, eye: usize) {
+        self.eye = eye.min(1);
     }
 
     // History stores baked light, so a change must reject it before jitter records the next frame.
@@ -384,7 +404,7 @@ impl Post {
             (false, [0.0; 4], [0.0; 4], [[0.0; 4]; 2])
         });
         if self.light_key != key {
-            self.taa_previous = None;
+            self.taa_previous = [None, None];
             self.light_key = key;
         }
     }
@@ -419,27 +439,28 @@ impl Post {
     pub fn jitter(&mut self, window: [u32; 2], on: bool, view_proj: Mat4, camera: DVec3) -> Mat4 {
         self.taa_on = on && self.taa && self.taa_resources.is_some();
         if !self.taa_on {
-            self.taa_previous = None;
+            self.taa_previous = [None, None];
             return Mat4::IDENTITY;
         }
-        self.taa_frame = self.taa_frame.wrapping_add(1);
+        let eye = self.eye.min(1);
+        self.taa_frame[eye] = self.taa_frame[eye].wrapping_add(1);
         let (size, _) = self.sizes(window);
         // Halton (2, 3) over 8 frames per output pixel (FSR's count), in rendered
         // pixels around the centre.
         let phases = (8.0 * self.upscale * self.upscale).ceil() as u32;
-        let i = self.taa_frame % phases + 1;
+        let i = self.taa_frame[eye] % phases + 1;
         let offset = Vec2::new(halton(i, 2), halton(i, 3)) - 0.5;
         let jitter = offset * 2.0 / Vec2::new(size[0] as f32, size[1] as f32);
         let current = view_proj.as_dmat4();
-        let (reproject, reset) = match self.taa_previous {
+        let (reproject, reset) = match self.taa_previous[eye] {
             Some((previous, previous_camera)) => (
                 reprojection(previous, previous_camera, current, camera),
                 0.0,
             ),
             None => (DMat4::IDENTITY, 1.0),
         };
-        self.taa_previous = Some((current, camera));
-        self.taa_this_frame = TaaUniform {
+        self.taa_previous[eye] = Some((current, camera));
+        self.taa_this_frame[eye] = TaaUniform {
             reproject: reproject.as_mat4().to_cols_array_2d(),
             jitter: [jitter.x, jitter.y, reset, 0.0],
         };
@@ -452,7 +473,7 @@ impl Post {
         let Some(size) = self.size().filter(|_| self.taa_on) else {
             return [0.0; 2];
         };
-        let j = self.taa_this_frame.jitter;
+        let j = self.taa_this_frame[self.eye.min(1)].jitter;
         [j[0] * size[0] as f32 * 0.5, -j[1] * size[1] as f32 * 0.5]
     }
 
@@ -474,11 +495,11 @@ impl Post {
         loop {
             let (size, output) = self.sizes(window);
             let history_size = self.taa_on.then_some(output);
-            if self
-                .target
-                .as_ref()
-                .is_some_and(|t| t.size == size && t.taa.as_ref().map(|h| h.size) == history_size)
-            {
+            if self.target.as_ref().is_some_and(|t| {
+                t.size == size
+                    && t.taa.as_ref().map(|h| (h[0].size, h[1].size))
+                        == history_size.map(|size| (size, size))
+            }) {
                 break;
             }
             self.target = None;
@@ -490,7 +511,9 @@ impl Post {
             let error = pollster::block_on(memory.pop()).or(pollster::block_on(validation.pop()));
             if error.is_none() {
                 // New textures: no history yet.
-                self.taa_this_frame.jitter[2] = 1.0;
+                for uniform in &mut self.taa_this_frame {
+                    uniform.jitter[2] = 1.0;
+                }
                 self.target = Some(target);
                 break;
             }
@@ -563,45 +586,57 @@ impl Post {
             let group = self.bind(device, &color);
             let taa = history_size.and_then(|output| {
                 let res = self.taa_resources.as_ref()?;
-                let history = [0, 1].map(|_| {
-                    make_tex("TAA history", output, HISTORY_FORMAT, sampled)
+                Some([0, 1].map(|eye| {
+                    let history = [0, 1].map(|_| {
+                        make_tex(
+                            if eye == 0 {
+                                "TAA history left"
+                            } else {
+                                "TAA history right"
+                            },
+                            output,
+                            HISTORY_FORMAT,
+                            sampled,
+                        )
                         .create_view(&Default::default())
-                });
-                let resolve = [0, 1].map(|i| {
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("Horizon TAA"),
-                        layout: &res.layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&color),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&self.sampler),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::TextureView(&history[1 - i]),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: wgpu::BindingResource::TextureView(&depth),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: res.uniform.as_entire_binding(),
-                            },
-                        ],
-                    })
-                });
-                let show = [0, 1].map(|i| self.bind(device, &history[i]));
-                Some(History {
-                    size: output,
-                    history,
-                    resolve,
-                    show,
-                })
+                    });
+                    let resolve = [0, 1].map(|i| {
+                        device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("Horizon TAA"),
+                            layout: &res.layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::TextureView(&color),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::TextureView(&history[1 - i]),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: wgpu::BindingResource::TextureView(&depth),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 4,
+                                    resource: res.uniform[eye].as_entire_binding(),
+                                },
+                            ],
+                        })
+                    });
+                    let show = [0, 1].map(|i| self.bind(device, &history[i]));
+                    History {
+                        size: output,
+                        history,
+                        resolve,
+                        show,
+                        eye,
+                    }
+                }))
             });
             WorldTarget {
                 size,
@@ -660,7 +695,13 @@ impl Post {
         mut timing: Option<&mut super::pack_timing::PassTiming>,
     ) {
         let Some(target) = &self.target else { return };
-        let Some(taa) = target.taa.as_ref().filter(|_| self.taa_previous.is_some()) else {
+        let eye = self.eye.min(1);
+        let Some(taa) = target
+            .taa
+            .as_ref()
+            .and_then(|histories| histories.get(eye))
+            .filter(|_| self.taa_previous[eye].is_some())
+        else {
             self.finish_with(encoder, screen, &target.group, timing.as_deref_mut());
             return;
         };
@@ -669,16 +710,17 @@ impl Post {
             return;
         };
         let size = self.size().unwrap_or([1, 1]);
+        let uniform = &self.taa_this_frame[eye];
         let frame = UpscaleFrame {
             color: &target.color,
             depth: &target.depth,
             render_size: size,
             output_size: taa.size,
-            jitter_clip: [self.taa_this_frame.jitter[0], self.taa_this_frame.jitter[1]],
+            jitter_clip: [uniform.jitter[0], uniform.jitter[1]],
             jitter_pixels: self.jitter_pixels(),
-            reproject: self.taa_this_frame.reproject,
-            reset: self.taa_this_frame.jitter[2] > 0.5,
-            index: self.taa_frame,
+            reproject: uniform.reproject,
+            reset: uniform.jitter[2] > 0.5,
+            index: self.taa_frame[eye],
         };
         let shown = res.resolve(queue, encoder, &frame, taa, timing.as_deref_mut());
         let pipeline = if self.upscale > 1.0 {
@@ -917,10 +959,10 @@ mod tests {
         for gain in [true, false, true] {
             post.baked_light(gain, key.0, key.1, key.2);
             post.jitter([32, 32], true, Mat4::IDENTITY, DVec3::ZERO);
-            assert_eq!(post.taa_this_frame.jitter[2], 1.0);
+            assert_eq!(post.taa_this_frame[0].jitter[2], 1.0);
             post.baked_light(gain, key.0, key.1, key.2);
             post.jitter([32, 32], true, Mat4::IDENTITY, DVec3::ZERO);
-            assert_eq!(post.taa_this_frame.jitter[2], 0.0);
+            assert_eq!(post.taa_this_frame[0].jitter[2], 0.0);
         }
         for field in 0..16 {
             let mut changed = key;
@@ -931,21 +973,21 @@ mod tests {
             }
             post.baked_light(true, changed.0, changed.1, changed.2);
             post.jitter([32, 32], true, Mat4::IDENTITY, DVec3::ZERO);
-            assert_eq!(post.taa_this_frame.jitter[2], 1.0);
+            assert_eq!(post.taa_this_frame[0].jitter[2], 1.0);
         }
         post.baked_light(false, key.0, key.1, key.2);
         post.jitter([32, 32], true, Mat4::IDENTITY, DVec3::ZERO);
-        assert_eq!(post.taa_this_frame.jitter[2], 1.0);
+        assert_eq!(post.taa_this_frame[0].jitter[2], 1.0);
         post.baked_light(false, [0.0; 4], [0.0; 4], [[0.0; 4]; 2]);
         post.jitter([32, 32], true, Mat4::IDENTITY, DVec3::ZERO);
-        assert_eq!(post.taa_this_frame.jitter[2], 0.0);
+        assert_eq!(post.taa_this_frame[0].jitter[2], 0.0);
         // A pack disables TAA even when the light settings stay the same. Its first
         // world frame after the pack is dropped must not reuse the pre-pack history.
         post.jitter([32, 32], false, Mat4::IDENTITY, DVec3::ZERO);
         post.jitter([32, 32], true, Mat4::IDENTITY, DVec3::ZERO);
-        assert_eq!(post.taa_this_frame.jitter[2], 1.0);
+        assert_eq!(post.taa_this_frame[0].jitter[2], 1.0);
         post.jitter([32, 32], true, Mat4::IDENTITY, DVec3::ZERO);
-        assert_eq!(post.taa_this_frame.jitter[2], 0.0);
+        assert_eq!(post.taa_this_frame[0].jitter[2], 0.0);
         eprintln!(
             "TAA baked-light GPU checked gain, all settings/gains/windows and the first frame after a pack"
         );

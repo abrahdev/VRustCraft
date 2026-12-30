@@ -358,6 +358,10 @@ pub struct VrRig {
     head_height_base: Option<f32>,
     /// Stage-space head position at the previous roomscale sample.
     roomscale_last_stage: Vec3,
+    /// Vertical offset (world blocks) between the game's eye camera and the rendered eye in
+    /// standing/seated calibration. Zero means the tracked head maps exactly to the camera;
+    /// a taller or shorter Player Height shifts the view relative to the character.
+    eye_height_offset: f64,
 }
 
 impl VrRig {
@@ -376,7 +380,23 @@ impl VrRig {
             head_stage: Pose::IDENTITY,
             head_height_base: None,
             roomscale_last_stage: Vec3::ZERO,
+            eye_height_offset: 0.0,
         }
+    }
+
+    /// Set the standing/seated eye-height calibration offset (world blocks), clamped to a
+    /// finite `-1..=1` range. Apply it before anchoring/recentering the head.
+    pub fn set_eye_height_offset(&mut self, offset: f64) {
+        self.eye_height_offset = if offset.is_finite() {
+            offset.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Current vertical eye-height calibration offset in world blocks.
+    pub fn eye_height_offset(&self) -> f64 {
+        self.eye_height_offset
     }
 
     fn sanitized_yaw(&self) -> f32 {
@@ -476,6 +496,24 @@ impl VrRig {
         self.refresh_head_world();
     }
 
+    /// Change the world scale while keeping the current head world position fixed, so a live
+    /// World Scale change re-anchors around the player instead of shifting the whole view.
+    pub fn set_world_scale_preserving_head(&mut self, scale: impl Into<f64>) {
+        let new_scale = sanitize_world_scale(scale.into());
+        if (new_scale - self.sanitized_scale()).abs() <= f64::EPSILON {
+            return;
+        }
+        let head_world = self.head_world_position();
+        let stage_head = DVec3::from(self.head_stage.position);
+        self.world_scale = new_scale;
+        let new_origin = head_world - self.rotation_f64() * (stage_head * new_scale);
+        if new_origin.is_finite() {
+            self.set_effective_origin_unchecked(new_origin);
+        } else {
+            self.refresh_head_world();
+        }
+    }
+
     /// Set the stage-space calibration offset (recenter/height/seated). It shifts the effective
     /// origin by `R * (world_scale * offset)` without changing the raw `translation` anchor.
     pub fn set_origin_offset(&mut self, offset: impl Into<DVec3>) {
@@ -571,13 +609,16 @@ impl VrRig {
         } else {
             0.0
         });
-        let origin = camera_world
+        let head_target = camera_world + DVec3::Y * self.eye_height_offset;
+        let origin = head_target
             - self.rotation_f64() * (DVec3::from(head.position) * self.sanitized_scale());
         self.set_effective_origin_unchecked(origin);
         self.roomscale_last_stage = head.position;
     }
 
-    /// Per-frame tracking with a free vertical axis.
+    /// Per-frame tracking with a free vertical axis. Kept for compatibility and tests; the
+    /// VR runtime no longer calls this every frame (the persistent origin follows camera
+    /// locomotion by deltas instead).
     ///
     /// Horizontally (X/Z) the tracked head maps to `camera_world` (the game camera / the
     /// character's eyes), keeping the body, view, aim and XZ roomscale aligned. Vertically
@@ -625,7 +666,7 @@ impl VrRig {
     /// game eye height.
     pub fn head_camera_offset_for(&self, stage_from_head: Pose) -> Vec3 {
         let Some(base) = self.sanitized_base_height() else {
-            return Vec3::ZERO;
+            return Vec3::new(0.0, self.eye_height_offset as f32, 0.0);
         };
         let head_y = if stage_from_head.position.y.is_finite() {
             f64::from(stage_from_head.position.y)
@@ -633,10 +674,11 @@ impl VrRig {
             return Vec3::ZERO;
         };
         let dy = (head_y - f64::from(base)) * self.sanitized_scale();
-        if dy.is_finite() {
-            Vec3::new(0.0, dy as f32, 0.0)
+        let offset = self.eye_height_offset + dy;
+        if offset.is_finite() {
+            Vec3::new(0.0, offset as f32, 0.0)
         } else {
-            Vec3::ZERO
+            Vec3::new(0.0, self.eye_height_offset as f32, 0.0)
         }
     }
 
@@ -685,7 +727,8 @@ impl VrRig {
         } else {
             0.0
         });
-        let origin = camera_world
+        let head_target = camera_world + DVec3::Y * self.eye_height_offset;
+        let origin = head_target
             - self.rotation_f64() * (DVec3::from(head.position) * self.sanitized_scale());
         self.set_effective_origin_unchecked(origin);
         self.roomscale_last_stage = head.position;
@@ -2129,6 +2172,59 @@ mod tests {
             Vec3::new(0.0, -0.375, 0.0),
             "offset measured from the recentered baseline",
         );
+    }
+
+    #[test]
+    fn world_scale_and_player_height_preserve_the_view_when_changed_live() {
+        let mut rig = VrRig::from_config(&VrConfig::default());
+        let head = Pose::new(Vec3::new(0.2, 1.6, -0.3), Quat::IDENTITY);
+        let camera = DVec3::new(4.0, 65.0, -2.0);
+        rig.anchor_head_to_camera(head, camera);
+        rig.update_head(head);
+        let before = rig.head_world_position();
+        rig.set_world_scale_preserving_head(2.0);
+        assert_dvec_close(rig.head_world_position(), before, "head stays put");
+        let view_before = rig.eye_view(
+            head,
+            Fov::symmetric(90f32.to_radians(), 1.0),
+            0.05,
+            512.0,
+            camera,
+        );
+        rig.set_world_scale_preserving_head(1.0);
+        let view_after = rig.eye_view(
+            head,
+            Fov::symmetric(90f32.to_radians(), 1.0),
+            0.05,
+            512.0,
+            camera,
+        );
+        for (a, b) in view_before
+            .view
+            .transform_point3(Vec3::new(1.0, 2.0, 3.0))
+            .to_array()
+            .into_iter()
+            .zip(
+                view_after
+                    .view
+                    .transform_point3(Vec3::new(1.0, 2.0, 3.0))
+                    .to_array(),
+            )
+        {
+            assert!((a - b).abs() < 1e-4);
+        }
+
+        // Taller Player Height raises the rendered eye relative to the body camera.
+        rig.set_eye_height_offset(0.28);
+        rig.anchor_head_to_camera(head, camera);
+        assert!(
+            (rig.head_world_position() - (camera + DVec3::new(0.0, 0.28, 0.0))).length() < 1e-6
+        );
+        assert!((rig.head_camera_offset().y - 0.28).abs() < 1e-5);
+        // Crouching below the anchor keeps the calibration offset plus physical drop.
+        let lowered = Pose::new(Vec3::new(0.2, 1.2, -0.3), Quat::IDENTITY);
+        rig.update_head(lowered);
+        assert!((rig.head_camera_offset_for(lowered).y - (0.28 - 0.4)).abs() < 1e-5);
     }
 
     #[test]

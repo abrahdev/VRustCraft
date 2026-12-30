@@ -1445,6 +1445,13 @@ impl Game<'_> {
     ) {
         self.teleport_to_relative(t, pos, rotation, [false; 3], turn_riders);
     }
+
+    /// VR controller teleport: place the local player at an absolute world position through
+    /// the same placement path as `/teleport`.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(in crate::game) fn vr_teleport_to(&mut self, pos: [f64; 3]) {
+        self.teleport_to(Target::Player, pos, None, true);
+    }
     fn teleport_to_relative(
         &mut self,
         t: Target,

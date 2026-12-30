@@ -207,6 +207,9 @@ pub struct VrPlatformState {
     format: wgpu::TextureFormat,
     width: u32,
     height: u32,
+    recommended_width: u32,
+    recommended_height: u32,
+    eye_resolution_scale: f32,
     array_size: u32,
 }
 
@@ -240,6 +243,11 @@ impl VrPlatformState {
             runtime.recommended_width,
             runtime.recommended_height,
             runtime.blend_mode
+        );
+        log::info!(
+            "VR: OpenXR frame synthesis extensions: XR_FB_space_warp={}, XR_EXT_frame_synthesis={}",
+            runtime.available_extensions.fb_space_warp,
+            runtime.available_extensions.ext_frame_synthesis
         );
         if should_exit() {
             return Ok(None);
@@ -289,8 +297,10 @@ impl VrPlatformState {
         let session = unsafe { runtime.create_session_with_handles(&handles) }
             .map_err(|error| format!("OpenXR session: {error}"))?;
         let scale = config.eye_resolution_scale.clamp(0.5, 1.5);
-        let width = ((session.recommended_width as f32 * scale).round() as u32).max(1);
-        let height = ((session.recommended_height as f32 * scale).round() as u32).max(1);
+        let recommended_width = session.recommended_width;
+        let recommended_height = session.recommended_height;
+        let width = ((recommended_width as f32 * scale).round() as u32).max(1);
+        let height = ((recommended_height as f32 * scale).round() as u32).max(1);
         let array_size = if runtime.view_config == openxr::ViewConfigurationType::PRIMARY_STEREO {
             2
         } else {
@@ -438,6 +448,9 @@ impl VrPlatformState {
             format,
             width,
             height,
+            recommended_width,
+            recommended_height,
+            eye_resolution_scale: scale,
             array_size,
         }))
     }
@@ -448,6 +461,61 @@ impl VrPlatformState {
 
     pub fn eye_size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// The runtime's recommended per-eye resolution before `eye_resolution_scale`.
+    pub fn recommended_eye_size(&self) -> (u32, u32) {
+        (self.recommended_width, self.recommended_height)
+    }
+
+    /// The eye resolution scale currently backing the stereo swapchain.
+    pub fn eye_resolution_scale(&self) -> f32 {
+        self.eye_resolution_scale
+    }
+
+    /// Resize the stereo swapchain live to `scale` times the runtime's recommended eye size,
+    /// replacing the OpenXR swapchain in place and preserving the UI quad layer. Returns the
+    /// new eye size when the swapchain was recreated, or `None` when the size was unchanged.
+    pub fn set_eye_resolution(&mut self, scale: f32) -> Result<Option<(u32, u32)>, String> {
+        let scale = if scale.is_finite() {
+            scale.clamp(0.5, 1.5)
+        } else {
+            1.0
+        };
+        let width = ((self.recommended_width as f32 * scale).round() as u32).max(1);
+        let height = ((self.recommended_height as f32 * scale).round() as u32).max(1);
+        if (width, height) == (self.width, self.height) {
+            self.eye_resolution_scale = scale;
+            return Ok(None);
+        }
+        // SAFETY: same live session/Vulkan device as the installed stereo swapchain.
+        let replacement = unsafe {
+            XrStereoSwapchain::create_vr(
+                &self.session_handle,
+                &self.device,
+                &self.adapter,
+                width,
+                height,
+                self.format,
+                self.array_size,
+            )
+        }
+        .map_err(|error| format!("resize OpenXR swapchain to {width}x{height}: {error}"))?;
+        if replacement.format != self.format {
+            return Err(format!(
+                "resized OpenXR swapchain changed format {:?} -> {:?}",
+                self.format, replacement.format
+            ));
+        }
+        let old = self
+            .frame_driver
+            .replace_swapchain(replacement)
+            .map_err(|error| format!("replace resized OpenXR swapchain: {error}"))?;
+        drop(old);
+        self.width = width;
+        self.height = height;
+        self.eye_resolution_scale = scale;
+        Ok(Some((width, height)))
     }
 
     /// The flat UI quad texture size (pixels) when the UI layer is installed.

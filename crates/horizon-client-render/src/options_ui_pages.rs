@@ -147,6 +147,18 @@ impl OptionsUi {
             1 => "horizon.vr.ui_fixed",
             _ => "horizon.vr.ui_head",
         });
+        let control_cell = |index: usize| -> Widget {
+            match vr.controls.get(index) {
+                Some((label, action)) => button(
+                    0.0,
+                    0.0,
+                    150.0,
+                    Text::option_name_value(tr(label), tr(action)),
+                    Act::VrCycle(20 + index as u8),
+                ),
+                None => button(0.0, 0.0, 150.0, Text::literal(""), Act::None),
+            }
+        };
         let body = lang::get(if vr.show_body {
             "horizon.vr.body_shown"
         } else {
@@ -194,6 +206,13 @@ impl OptionsUi {
             ),
             None,
         ));
+        if !vr.controls.is_empty() {
+            rows.push(Row::Header("horizon.vr.controls.header"));
+            for pair in 0..vr.controls.len().div_ceil(2) {
+                let second = (pair * 2 + 1 < vr.controls.len()).then(|| control_cell(pair * 2 + 1));
+                rows.push(Row::Buttons(control_cell(pair * 2), second));
+            }
+        }
         rows.push(Row::Buttons(
             open("horizon.pages.open.extras", Page::Extras),
             Some(open("horizon.pages.open.pvp", Page::Pvp)),

@@ -107,6 +107,45 @@ impl Game<'_> {
 
     /// Screens, the on-screen keyboard and the prompts over gameplay come first. It isn't a
     /// screen: the world goes on behind it, here and on a server.
+    /// Whether the radial menu is currently open (VR controller bridge).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(in crate::game) fn vr_radial_active(&self) -> bool {
+        self.pad.radial.is_open()
+    }
+
+    /// Open the radial menu from the VR A button when gameplay allows it.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(in crate::game) fn vr_radial_open(&mut self) {
+        if !self.pad.radial.is_open() && self.pad_radial_can_open() {
+            self.pad_radial_open();
+        }
+    }
+
+    /// Commit/cancel or latch the open radial menu for the VR A release.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(in crate::game) fn vr_radial_release(&mut self) {
+        if let Err(e) = self.pad_radial_release() {
+            log::warn!("VR radial menu: {e}");
+        }
+    }
+
+    /// Close the radial menu without running a slot (screen change, pause or focus loss).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(in crate::game) fn vr_radial_cancel(&mut self) {
+        self.pad_radial_cancel();
+    }
+
+    /// Feed the VR right stick to the radial selector only while the menu is open, so the
+    /// ordinary camera turn does not also see it.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(in crate::game) fn vr_radial_stick(&mut self, stick: [f32; 2]) {
+        self.pad.touch.right = if self.pad.radial.is_open() {
+            stick
+        } else {
+            [0.0; 2]
+        };
+    }
+
     pub(in crate::game) fn pad_radial_can_open(&self) -> bool {
         !self.pad_in_menu()
             && !self.pad_keyboard_captures()

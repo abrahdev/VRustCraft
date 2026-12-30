@@ -7,27 +7,24 @@
 //!
 //! # Default layout
 //!
-//! | Control | Action |
-//! |---|---|
-//! Defaults follow Vivecraft's Oculus Touch profile:
+//! # Default layout
 //!
 //! | Control | Action |
 //! |---|---|
-//! | left stick | [`GameAction::Move`] (auto-sprint at full forward) |
-//! | right stick | [`GameAction::Turn`] (comfort's snap/smooth policy decides how) |
-//! | right trigger | [`GameAction::Attack`] (mine / attack) |
-//! | left trigger | [`GameAction::Teleport`] (walk forward when teleport is disabled) |
-//! | right grip | [`GameAction::HotbarNext`] |
+//! | left stick | [`GameAction::Move`] (click: [`GameAction::Sprint`]) |
+//! | right stick | [`GameAction::Turn`] (click: [`GameAction::Sneak`]) |
+//! | left trigger | [`GameAction::Use`] (place / use) |
+//! | right trigger | [`GameAction::Attack`] (break / grab) |
 //! | left grip | [`GameAction::HotbarPrev`] |
-//! | A (right) | [`GameAction::Use`] (use / place) |
-//! | B (right) | [`GameAction::Radial`] |
+//! | right grip | [`GameAction::HotbarNext`] |
 //! | X (left) | [`GameAction::Inventory`] |
-//! | Y (left) | [`GameAction::Pause`] (in-game menu) |
+//! | Y (left) | [`GameAction::Teleport`] |
+//! | A (right) | [`GameAction::Radial`] |
+//! | B (right) | [`GameAction::Jump`] |
 //! | Menu (either) | [`GameAction::Pause`] |
-//! | Oculus (either) | [`GameAction::Back`] |
-//! | right stick click | [`GameAction::Sneak`] (latch with [`Edges`] when `sneak_toggle` is set) |
-//! | left stick click | [`GameAction::Jump`] |
-//! | both stick clicks | [`GameAction::Radial`] (takes priority over the single clicks) |
+//! | Oculus (either) | unbound: reserved for the system Meta/Home button |
+//!
+//! Both sticks and all digital buttons are remappable through [`InputConfig`].
 //!
 //! [`resolve_input`] combines [`action_bits`], [`movement_axes`] and [`look_axes`] into one
 //! [`ResolvedInput`] sample per frame. All bindings live in serde-serializable
@@ -314,18 +311,19 @@ impl Default for ActionBindings {
             left_stick: Some(GameAction::Move),
             right_stick: Some(GameAction::Turn),
             right_trigger: Some(GameAction::Attack),
-            left_trigger: Some(GameAction::Teleport),
+            left_trigger: Some(GameAction::Use),
             right_grip: Some(GameAction::HotbarNext),
             left_grip: Some(GameAction::HotbarPrev),
-            a: Some(GameAction::Use),
-            b: Some(GameAction::Radial),
+            a: Some(GameAction::Radial),
+            b: Some(GameAction::Jump),
             x: Some(GameAction::Inventory),
-            y: Some(GameAction::Pause),
+            y: Some(GameAction::Teleport),
             menu: Some(GameAction::Pause),
-            oculus: Some(GameAction::Back),
+            // Meta/Home belongs to the system and is never consumed by the game.
+            oculus: None,
             right_stick_click: Some(GameAction::Sneak),
-            left_stick_click: Some(GameAction::Jump),
-            both_stick_clicks: Some(GameAction::Radial),
+            left_stick_click: Some(GameAction::Sprint),
+            both_stick_clicks: None,
         }
     }
 }
@@ -924,18 +922,18 @@ mod tests {
         assert_eq!(bindings.left_stick, Some(GameAction::Move));
         assert_eq!(bindings.right_stick, Some(GameAction::Turn));
         assert_eq!(bindings.right_trigger, Some(GameAction::Attack));
-        assert_eq!(bindings.left_trigger, Some(GameAction::Teleport));
+        assert_eq!(bindings.left_trigger, Some(GameAction::Use));
         assert_eq!(bindings.right_grip, Some(GameAction::HotbarNext));
         assert_eq!(bindings.left_grip, Some(GameAction::HotbarPrev));
-        assert_eq!(bindings.a, Some(GameAction::Use));
-        assert_eq!(bindings.b, Some(GameAction::Radial));
+        assert_eq!(bindings.a, Some(GameAction::Radial));
+        assert_eq!(bindings.b, Some(GameAction::Jump));
         assert_eq!(bindings.x, Some(GameAction::Inventory));
-        assert_eq!(bindings.y, Some(GameAction::Pause));
+        assert_eq!(bindings.y, Some(GameAction::Teleport));
         assert_eq!(bindings.menu, Some(GameAction::Pause));
-        assert_eq!(bindings.oculus, Some(GameAction::Back));
+        assert_eq!(bindings.oculus, None);
         assert_eq!(bindings.right_stick_click, Some(GameAction::Sneak));
-        assert_eq!(bindings.left_stick_click, Some(GameAction::Jump));
-        assert_eq!(bindings.both_stick_clicks, Some(GameAction::Radial));
+        assert_eq!(bindings.left_stick_click, Some(GameAction::Sprint));
+        assert_eq!(bindings.both_stick_clicks, None);
 
         let bits = |frame: VrInputFrame| action_bits(&config, &frame);
         assert_eq!(bits(VrInputFrame::default()), 0);
@@ -965,7 +963,7 @@ mod tests {
                 left_trigger: 1.0,
                 ..Default::default()
             }),
-            GameAction::Teleport.bit()
+            GameAction::Use.bit()
         );
         assert_eq!(
             bits(VrInputFrame {
@@ -983,11 +981,11 @@ mod tests {
         );
         assert_eq!(
             bits(VrInputFrame::default().with_pressed(VrHand::Right, VrButton::A)),
-            GameAction::Use.bit()
+            GameAction::Radial.bit()
         );
         assert_eq!(
             bits(VrInputFrame::default().with_pressed(VrHand::Right, VrButton::B)),
-            GameAction::Radial.bit()
+            GameAction::Jump.bit()
         );
         assert_eq!(
             bits(VrInputFrame::default().with_pressed(VrHand::Left, VrButton::X)),
@@ -995,7 +993,7 @@ mod tests {
         );
         assert_eq!(
             bits(VrInputFrame::default().with_pressed(VrHand::Left, VrButton::Y)),
-            GameAction::Pause.bit()
+            GameAction::Teleport.bit()
         );
         assert_eq!(
             bits(VrInputFrame::default().with_pressed(VrHand::Left, VrButton::Menu)),
@@ -1007,11 +1005,11 @@ mod tests {
         );
         assert_eq!(
             bits(VrInputFrame::default().with_pressed(VrHand::Left, VrButton::Oculus)),
-            GameAction::Back.bit()
+            0
         );
         assert_eq!(
             bits(VrInputFrame::default().with_pressed(VrHand::Right, VrButton::Oculus)),
-            GameAction::Back.bit()
+            0
         );
         assert_eq!(
             bits(VrInputFrame::default().with_pressed(VrHand::Right, VrButton::StickClick)),
@@ -1019,7 +1017,7 @@ mod tests {
         );
         assert_eq!(
             bits(VrInputFrame::default().with_pressed(VrHand::Left, VrButton::StickClick)),
-            GameAction::Jump.bit()
+            GameAction::Sprint.bit()
         );
         assert_eq!(
             bits(
@@ -1027,7 +1025,7 @@ mod tests {
                     .with_pressed(VrHand::Left, VrButton::StickClick)
                     .with_pressed(VrHand::Right, VrButton::StickClick)
             ),
-            GameAction::Radial.bit()
+            GameAction::Sprint.bit() | GameAction::Sneak.bit()
         );
         // Digital trigger/grip bits mirror the analog inputs.
         assert_eq!(
@@ -1459,21 +1457,27 @@ mod tests {
         assert!(edges.just_released(GameAction::Attack));
         assert!(!edges.is_held(GameAction::Attack));
 
-        // Digital click A (Vivecraft Use): pressed once, held, released, pressed again.
+        // Digital click A (Radial): pressed once, held, released, pressed again.
         frame = VrInputFrame::default().with_pressed(VrHand::Right, VrButton::A);
-        assert_eq!(edges.update_actions(&config, &frame), GameAction::Use.bit());
-        assert!(edges.just_pressed(GameAction::Use));
+        assert_eq!(
+            edges.update_actions(&config, &frame),
+            GameAction::Radial.bit()
+        );
+        assert!(edges.just_pressed(GameAction::Radial));
         assert_eq!(edges.update_actions(&config, &frame), 0);
-        assert!(!edges.just_pressed(GameAction::Use));
+        assert!(!edges.just_pressed(GameAction::Radial));
         frame.set_pressed(VrHand::Right, VrButton::A, false);
         assert_eq!(edges.update_actions(&config, &frame), 0);
-        assert!(edges.just_released(GameAction::Use));
+        assert!(edges.just_released(GameAction::Radial));
         frame.set_pressed(VrHand::Right, VrButton::A, true);
-        assert_eq!(edges.update_actions(&config, &frame), GameAction::Use.bit());
-        assert!(edges.just_pressed(GameAction::Use));
+        assert_eq!(
+            edges.update_actions(&config, &frame),
+            GameAction::Radial.bit()
+        );
+        assert!(edges.just_pressed(GameAction::Radial));
         // Masks match the helpers.
-        assert_eq!(edges.held(), GameAction::Use.bit());
-        assert_eq!(edges.pressed(), GameAction::Use.bit());
+        assert_eq!(edges.held(), GameAction::Radial.bit());
+        assert_eq!(edges.pressed(), GameAction::Radial.bit());
         assert_eq!(edges.released(), 0);
         edges.reset();
         assert_eq!(edges.held(), 0);
@@ -1517,29 +1521,28 @@ mod tests {
     }
 
     #[test]
-    fn stick_clicks_map_to_jump_sneak_and_radial_chord() {
+    fn stick_clicks_map_to_sprint_and_sneak_with_an_optional_chord() {
         let config = InputConfig::default();
         let left = VrInputFrame::default().with_pressed(VrHand::Left, VrButton::StickClick);
         let right = VrInputFrame::default().with_pressed(VrHand::Right, VrButton::StickClick);
         let both = VrInputFrame::default()
             .with_pressed(VrHand::Left, VrButton::StickClick)
             .with_pressed(VrHand::Right, VrButton::StickClick);
-        assert_eq!(action_bits(&config, &left), GameAction::Jump.bit());
+        assert_eq!(action_bits(&config, &left), GameAction::Sprint.bit());
         assert_eq!(action_bits(&config, &right), GameAction::Sneak.bit());
-        // Both clicks fire only the chord action, not Jump | Sneak.
-        assert_eq!(action_bits(&config, &both), GameAction::Radial.bit());
-
-        // Clearing the chord falls back to the individual click bindings.
-        let fallback: InputConfig =
-            serde_json::from_str(r#"{"bindings": {"both_stick_clicks": null}}"#)
-                .expect("valid override");
-        assert_eq!(fallback.bindings.both_stick_clicks, None);
-        assert_eq!(fallback.bindings.left_stick_click, Some(GameAction::Jump));
+        // Both clicks keep their individual actions when no chord is bound.
         assert_eq!(
-            action_bits(&fallback, &both),
-            GameAction::Jump.bit() | GameAction::Sneak.bit()
+            action_bits(&config, &both),
+            GameAction::Sprint.bit() | GameAction::Sneak.bit()
         );
-        // A custom single binding can replace teleport.
+
+        // A chord can still be bound explicitly, and takes priority when both clicks are down.
+        let chord: InputConfig =
+            serde_json::from_str(r#"{"bindings": {"both_stick_clicks": "radial"}}"#)
+                .expect("valid override");
+        assert_eq!(action_bits(&chord, &both), GameAction::Radial.bit());
+        assert_eq!(action_bits(&chord, &left), GameAction::Sprint.bit());
+        // A custom single binding can replace the default action.
         let custom: InputConfig =
             serde_json::from_str(r#"{"bindings": {"left_stick_click": "inventory"}}"#)
                 .expect("valid override");

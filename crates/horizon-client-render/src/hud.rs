@@ -3261,6 +3261,9 @@ pub struct HudRenderer {
     /// The layout of `group`, which the CIT glint pipelines share.
     layout: wgpu::BindGroupLayout,
     group: wgpu::BindGroup,
+    /// Same bindings with linear atlas filtering, used for the high-resolution VR UI
+    /// panel so text/sprites downsampled into the quad do not alias.
+    pub(crate) ui_group: wgpu::BindGroup,
     /// The pack's CIT enchantment glints, when it has any.
     cit_glint: Option<cit_glint::CitGlintPass>,
     uniform: wgpu::Buffer,
@@ -3383,6 +3386,40 @@ impl HudRenderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(glint_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(glint_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(glint_armor_view),
+                },
+            ],
+        });
+        let ui_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("HUD UI linear resources"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&linear_sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -3546,6 +3583,7 @@ impl HudRenderer {
             end_portal_pipeline,
             layout,
             group,
+            ui_group,
             cit_glint: None,
             uniform,
             buffer,
@@ -3692,7 +3730,35 @@ impl HudRenderer {
         batch: &HudBatch,
         size: [u32; 2],
         vertices: std::ops::Range<u32>,
+        timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
+    ) {
+        self.draw_range_with_group(
+            encoder,
+            target,
+            coverage,
+            depth,
+            batch,
+            size,
+            vertices,
+            timing,
+            &self.group,
+        );
+    }
+
+    /// [`Self::draw_range`] with an explicit bind group: the VR spatial UI passes its
+    /// linearly filtered atlas group so scaling into the panel does not alias.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_range_with_group(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        coverage: Option<&wgpu::TextureView>,
+        depth: &wgpu::TextureView,
+        batch: &HudBatch,
+        size: [u32; 2],
+        vertices: std::ops::Range<u32>,
         mut timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
+        group: &wgpu::BindGroup,
     ) {
         if vertices.is_empty() || size.contains(&0) {
             return;
@@ -3748,7 +3814,7 @@ impl HudRenderer {
                 }),
                 ..Default::default()
             });
-            pass.set_bind_group(0, &self.group, &[]);
+            pass.set_bind_group(0, group, &[]);
             pass.set_vertex_buffer(0, self.buffer.slice(..));
             if let Some(clip) = clip {
                 let [x, y, w, h] = clip.map(|v| (v as f32 * self.zoom) as u32);
@@ -3786,7 +3852,7 @@ impl HudRenderer {
                         for (part, text) in pack_text::text_runs(&batch.vertices, range.clone()) {
                             if text {
                                 pack_text.draw(&mut pass, part, coverage.is_some());
-                                pass.set_bind_group(0, &self.group, &[]);
+                                pass.set_bind_group(0, group, &[]);
                             } else {
                                 pass.set_pipeline(pipeline);
                                 pass.draw(part, 0..1);

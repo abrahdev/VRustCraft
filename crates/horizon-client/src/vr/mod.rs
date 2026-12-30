@@ -101,7 +101,18 @@ pub(crate) use platform_scope::{
 pub fn load_config(home: &Path) -> VrConfig {
     let path = home.join("vr.json");
     match VrConfig::load_or_default(&path) {
-        Ok(config) => {
+        Ok(mut config) => {
+            if config.defaults_revision != Some(horizon_xr::config::VR_DEFAULTS_REVISION) {
+                config.migrate_legacy_defaults();
+                if path.exists()
+                    && let Err(error) = config.save(&path)
+                {
+                    log::warn!(
+                        "VR: could not save migrated defaults to {}: {error}",
+                        path.display()
+                    );
+                }
+            }
             log::info!(
                 "VR config {}: display_mode={}, eye_resolution_scale={}, world_scale={}, hud_lock={:?}, refresh_hz={}, snap_turn={}deg smooth={}, standing_eye_height={} seated={}, move/turn bindings present",
                 path.display(),

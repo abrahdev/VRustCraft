@@ -42,11 +42,15 @@ impl Game<'_> {
     /// on-screen keyboard goes (touch_frame); any input but a controller takes the menus back
     /// from the pad's pointer.
     pub(super) fn input_used(&mut self, input: InputMode) {
-        let mode = self
-            .settings
-            .touch
-            .input_selection
-            .resolve(self.input_mode.after(input, cfg!(target_os = "android")));
+        let mode = if self.windowless_vr_active() {
+            // VR has no touch controls: controller/keyboard input only.
+            InputMode::KeyboardMouse
+        } else {
+            self.settings
+                .touch
+                .input_selection
+                .resolve(self.input_mode.after(input, cfg!(target_os = "android")))
+        };
         if mode == self.input_mode {
             return;
         }
@@ -61,7 +65,7 @@ impl Game<'_> {
 
     /// The touch controls, the chat's bar and the on-screen keyboard show.
     pub(super) fn touch_shown(&self) -> bool {
-        self.input_mode == InputMode::Touch
+        self.input_mode == InputMode::Touch && !self.windowless_vr_active()
     }
 
     /// Once per loop iteration, before the touch frame: the pointer capture Android took back,

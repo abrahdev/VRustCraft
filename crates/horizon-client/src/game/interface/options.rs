@@ -216,6 +216,73 @@ impl Game<'_> {
     /// Snapshot of the live VR configuration for Horizon Settings' VR section.
     pub(crate) fn vr_options_view(&self) -> horizon_client::options_ui::VrOptions {
         let config = &self.vr_config;
+        let bindings = &config.input.bindings;
+        let action_key = |action: Option<horizon_xr::GameAction>| {
+            action.map_or("horizon.vr.action.none", |action| match action {
+                horizon_xr::GameAction::Move => "horizon.vr.action.move",
+                horizon_xr::GameAction::Turn => "horizon.vr.action.turn",
+                horizon_xr::GameAction::Attack => "horizon.vr.action.attack",
+                horizon_xr::GameAction::Use => "horizon.vr.action.use",
+                horizon_xr::GameAction::Sprint => "horizon.vr.action.sprint",
+                horizon_xr::GameAction::Jump => "horizon.vr.action.jump",
+                horizon_xr::GameAction::Sneak => "horizon.vr.action.sneak",
+                horizon_xr::GameAction::Inventory => "horizon.vr.action.inventory",
+                horizon_xr::GameAction::Menu => "horizon.vr.action.menu",
+                horizon_xr::GameAction::Pause => "horizon.vr.action.pause",
+                horizon_xr::GameAction::Drop => "horizon.vr.action.drop",
+                horizon_xr::GameAction::Back => "horizon.vr.action.back",
+                horizon_xr::GameAction::Teleport => "horizon.vr.action.teleport",
+                horizon_xr::GameAction::Radial => "horizon.vr.action.radial",
+                horizon_xr::GameAction::HotbarNext => "horizon.vr.action.hotbar_next",
+                horizon_xr::GameAction::HotbarPrev => "horizon.vr.action.hotbar_prev",
+            })
+        };
+        let controls = vec![
+            (
+                "horizon.vr.control.left_stick".to_owned(),
+                action_key(bindings.left_stick).to_owned(),
+            ),
+            (
+                "horizon.vr.control.right_stick".to_owned(),
+                action_key(bindings.right_stick).to_owned(),
+            ),
+            (
+                "horizon.vr.control.left_trigger".to_owned(),
+                action_key(bindings.left_trigger).to_owned(),
+            ),
+            (
+                "horizon.vr.control.right_trigger".to_owned(),
+                action_key(bindings.right_trigger).to_owned(),
+            ),
+            (
+                "horizon.vr.control.left_grip".to_owned(),
+                action_key(bindings.left_grip).to_owned(),
+            ),
+            (
+                "horizon.vr.control.right_grip".to_owned(),
+                action_key(bindings.right_grip).to_owned(),
+            ),
+            (
+                "horizon.vr.control.a".to_owned(),
+                action_key(bindings.a).to_owned(),
+            ),
+            (
+                "horizon.vr.control.b".to_owned(),
+                action_key(bindings.b).to_owned(),
+            ),
+            (
+                "horizon.vr.control.x".to_owned(),
+                action_key(bindings.x).to_owned(),
+            ),
+            (
+                "horizon.vr.control.y".to_owned(),
+                action_key(bindings.y).to_owned(),
+            ),
+            (
+                "horizon.vr.control.menu".to_owned(),
+                action_key(bindings.menu).to_owned(),
+            ),
+        ];
         horizon_client::options_ui::VrOptions {
             eye_resolution_scale: config.eye_resolution_scale,
             world_scale: config.world_scale,
@@ -233,6 +300,7 @@ impl Game<'_> {
             },
             show_body: config.show_body,
             refresh_hz: config.refresh_hz,
+            controls,
         }
     }
 
@@ -253,10 +321,7 @@ impl Game<'_> {
                     cycle(&[0.75, 1.0, 1.25, 1.5], config.eye_resolution_scale);
             }
             1 => {
-                config.world_scale = cycle(
-                    &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0],
-                    config.world_scale,
-                );
+                config.world_scale = cycle(&[0.5, 0.75, 1.0, 1.25, 1.5, 2.0], config.world_scale);
             }
             2 => {
                 config.hud_lock = match config.hud_lock {
@@ -293,8 +358,7 @@ impl Game<'_> {
                     .iter()
                     .position(|(degrees, smooth)| {
                         (*smooth == config.comfort.smooth_turn)
-                            && (*smooth
-                                || (config.comfort.snap_turn_degrees - degrees).abs() < 0.5)
+                            && (*smooth || (config.comfort.snap_turn_degrees - degrees).abs() < 0.5)
                     })
                     .map_or(0, |position| (position + 1) % steps.len());
                 let (degrees, smooth) = steps[position];
@@ -319,12 +383,33 @@ impl Game<'_> {
                 config.refresh_hz = if config.refresh_hz >= 81 { 72 } else { 90 };
                 config.refresh_hz_chosen = true;
             }
+            20..=30 => {
+                let bindings = &mut config.input.bindings;
+                let target: &mut Option<horizon_xr::GameAction> = match index {
+                    20 => &mut bindings.left_stick,
+                    21 => &mut bindings.right_stick,
+                    22 => &mut bindings.left_trigger,
+                    23 => &mut bindings.right_trigger,
+                    24 => &mut bindings.left_grip,
+                    25 => &mut bindings.right_grip,
+                    26 => &mut bindings.a,
+                    27 => &mut bindings.b,
+                    28 => &mut bindings.x,
+                    29 => &mut bindings.y,
+                    _ => &mut bindings.menu,
+                };
+                let mut values: Vec<Option<horizon_xr::GameAction>> = vec![None];
+                values.extend(horizon_xr::GameAction::ALL.map(Some));
+                let position = values
+                    .iter()
+                    .position(|value| *value == *target)
+                    .map_or(0, |position| (position + 1) % values.len());
+                *target = values[position];
+            }
             _ => return,
         }
         config.sanitize();
-        let path = std::env::current_dir()
-            .unwrap_or_default()
-            .join("vr.json");
+        let path = horizon_client::logging::game_home().join("vr.json");
         if let Err(error) = config.save(&path) {
             log::warn!("VR: could not save {}: {error}", path.display());
         }
@@ -361,7 +446,9 @@ impl Game<'_> {
         let minecart_improvements = self.minecart_improvements();
         // Restore fullbright when leaving another server.
         self.hold_fullbright();
+        let vr_active = self.windowless_vr_active();
         let ui = &mut self.ui.options;
+        ui.vr_active = vr_active;
         // The game puts the skin on (game/own_skin.rs).
         ui.skin_page = true;
         ui.wardrobe_enabled = cfg!(target_os = "android");

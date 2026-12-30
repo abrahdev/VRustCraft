@@ -10,9 +10,11 @@ use horizon_client_render::gfx::Frame;
 use horizon_client_render::hud::{Blend, HudBatch};
 use horizon_vr_ui::{PanelSpace, Pose as UiPose, StarlingScreen, UiPanel};
 
-/// Pixel size of the flat UI texture rendered into the spatial quad layer.
-pub const VR_UI_WIDTH: u32 = 1280;
-pub const VR_UI_HEIGHT: u32 = 720;
+/// Pixel size of the flat UI texture rendered into the spatial quad layer. Large enough that
+/// text and edges stay crisp at the headset's angular resolution instead of being magnified
+/// from a low-resolution texture.
+pub const VR_UI_WIDTH: u32 = 2560;
+pub const VR_UI_HEIGHT: u32 = 1440;
 /// Physical size of the head-locked UI quad, in metres (16:9, matching the pixel size).
 pub const VR_UI_WIDTH_M: f32 = 1.6;
 pub const VR_UI_HEIGHT_M: f32 = 0.9;
@@ -23,8 +25,8 @@ pub const VR_UI_DISTANCE_M: f32 = 1.5;
 /// 0.36 m x 0.09 m on the left forearm.
 pub const VR_UI_WRIST_WIDTH_M: f32 = 0.36;
 pub const VR_UI_WRIST_HEIGHT_M: f32 = 0.2025;
-/// Destination pixel band inside the 1280x720 UI texture where the wrist HUD is drawn.
-pub const VR_WRIST_BAND_PX: [f32; 4] = [0.0, 200.0, 1280.0, 320.0];
+/// Destination pixel band inside the UI texture where the wrist HUD is drawn.
+pub const VR_WRIST_BAND_PX: [f32; 4] = [0.0, 400.0, 2560.0, 640.0];
 /// Physical height of the visible wrist HUD strip, in metres.
 pub const VR_UI_WRIST_BAND_HEIGHT_M: f32 = 0.09;
 /// Downward offset of the head-locked UI from eye level, in metres.
@@ -208,7 +210,7 @@ impl VrUiLayout {
 
 /// Mapping between the source HUD GUI and the wrist strip drawn into the UI texture.
 ///
-/// The wrist quad uses the same 1280x720 UI swapchain but only draws the bottom HUD band into
+/// The wrist quad uses the same UI swapchain but only draws the bottom HUD band into
 /// [`VR_WRIST_BAND_PX`]. This layout performs that crop/scale and maps ray hits back to the
 /// source GUI coordinates so wrist hotbar slots can be selected with the laser.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -438,10 +440,59 @@ pub fn ui_panel_head_pose(
         return head;
     }
     if *anchored_screen != Some(screen) || anchor.is_none() {
-        *anchor = Some(head);
+        // The panel center is 1.5 m in front of the opening gaze, lowered like the
+        // head-following panel, with only the opening yaw (no pitch or roll).
+        let upright = upright_panel_pose(head.position, head);
+        let offset = upright.orientation * Vec3::from_array(VR_UI_QUAD_OFFSET);
+        *anchor = Some(UiPose::new(head.position + offset, upright.orientation));
         *anchored_screen = Some(screen);
     }
-    anchor.unwrap_or(head)
+    let fixed = anchor.unwrap_or(head);
+    // Keep the panel center fixed in the world while turning it upright around the vertical
+    // axis to face the current viewer position (no pitch or roll, no perspective skew from
+    // leaning/tilting the head).
+    fixed_panel_head_pose(fixed.position, head)
+}
+
+/// Virtual head pose whose fixed offset lands on `center`: the panel stays at `center` in
+/// the world, upright and yawed to face `viewer`, with zero pitch and roll.
+pub fn fixed_panel_head_pose(center: Vec3, viewer: UiPose) -> UiPose {
+    let panel = upright_panel_pose(center, viewer);
+    let offset = panel.orientation * Vec3::from_array(VR_UI_QUAD_OFFSET);
+    UiPose::new(center - offset, panel.orientation)
+}
+
+/// Upright panel pose at `position` whose +Z face points at `viewer` horizontally, keeping
+/// only the viewer's yaw (zero pitch and roll). Non-finite vectors fall back to identity.
+pub fn upright_panel_pose(position: Vec3, viewer: UiPose) -> UiPose {
+    let to_viewer = Vec3::new(
+        viewer.position.x - position.x,
+        0.0,
+        viewer.position.z - position.z,
+    );
+    let yaw = if to_viewer.length_squared() > 1e-8 {
+        to_viewer.x.atan2(to_viewer.z)
+    } else {
+        let forward = viewer.orientation * Vec3::NEG_Z;
+        if forward.length_squared() > 1e-8 {
+            (-forward.x).atan2(-forward.z)
+        } else {
+            0.0
+        }
+    };
+    let orientation = if yaw.is_finite() {
+        Quat::from_rotation_y(yaw)
+    } else {
+        Quat::IDENTITY
+    };
+    UiPose::new(
+        if position.is_finite() {
+            position
+        } else {
+            Vec3::ZERO
+        },
+        orientation,
+    )
 }
 
 #[cfg(test)]
@@ -462,10 +513,14 @@ mod tests {
         let layout = VrUiLayout::new([400.0, 300.0], 2.0);
         assert_eq!(layout.pixel_size, [VR_UI_WIDTH, VR_UI_HEIGHT]);
         assert_eq!(layout.quad_size_m, [VR_UI_WIDTH_M, VR_UI_HEIGHT_M]);
-        assert_close(layout.zoom, 1.2);
-        assert_close(layout.content_size_px[0], 960.0);
-        assert_close(layout.content_size_px[1], 720.0);
-        assert_close(layout.content_offset_px[0], 160.0);
+        let target_zoom = VR_UI_HEIGHT as f32 / 600.0;
+        assert_close(layout.zoom, target_zoom);
+        assert_close(layout.content_size_px[0], 800.0 * target_zoom);
+        assert_close(layout.content_size_px[1], VR_UI_HEIGHT as f32);
+        assert_close(
+            layout.content_offset_px[0],
+            (VR_UI_WIDTH as f32 - 800.0 * target_zoom) * 0.5,
+        );
         assert_close(layout.content_offset_px[1], 0.0);
         // The 4:3 content is letterboxed in the 16:9 quad and centred.
         assert_close(layout.panel_size_m[0], 1.2);
@@ -479,7 +534,7 @@ mod tests {
 
         // A 16:9 source fills the whole quad.
         let full = VrUiLayout::new([1280.0, 720.0], 1.0);
-        assert_close(full.zoom, 1.0);
+        assert_close(full.zoom, VR_UI_WIDTH as f32 / 1280.0);
         assert_eq!(full.content_offset_px, [0.0, 0.0]);
         assert_close(full.panel_size_m[0], VR_UI_WIDTH_M);
         assert_close(full.panel_size_m[1], VR_UI_HEIGHT_M);
@@ -631,11 +686,22 @@ mod tests {
         assert_eq!(batch.vertices.len(), 6);
         assert_close(batch.vertices[0].pos[0], expected_first[0]);
         assert_close(batch.vertices[0].pos[1], expected_first[1]);
-        assert_close(batch.vertices[1].pos[0], expected_first[0] + 24.0);
+        assert_close(
+            batch.vertices[1].pos[0],
+            expected_first[0] + 20.0 * layout.zoom,
+        );
         assert_close(batch.vertices[1].pos[1], expected_first[1]);
         match batch.blends[0].1 {
             Blend::Depth(rect) => {
-                assert_eq!(rect, [172, 24, 36, 48]);
+                assert_eq!(
+                    rect,
+                    [
+                        (10.0 * layout.zoom + layout.content_offset_px[0]).round() as u32,
+                        (20.0 * layout.zoom + layout.content_offset_px[1]).round() as u32,
+                        (30.0 * layout.zoom).round() as u32,
+                        (40.0 * layout.zoom).round() as u32,
+                    ]
+                );
             }
             other => panic!("expected depth blend, got {other:?}"),
         }
@@ -651,19 +717,44 @@ mod tests {
         let mut screen = None;
         let first = ui_panel_head_pose(&mut anchor, &mut screen, "inventory", open, false);
         assert_eq!(first, open);
-        // Same screen: stays at the opening pose even as the head turns/moves.
+        // Same screen: the composed panel center stays fixed while turning upright to face
+        // the head, and its normal stays horizontal.
+        let panel_center =
+            |pose: UiPose| pose.position + pose.orientation * Vec3::from_array(VR_UI_QUAD_OFFSET);
+        let first_center = panel_center(first);
         let again = ui_panel_head_pose(&mut anchor, &mut screen, "inventory", turned, false);
-        assert_eq!(again, open);
-        // A new screen re-anchors at the current head.
+        assert!((panel_center(again) - first_center).length() < 1e-5);
+        assert!(again.orientation.is_finite());
+        let normal = again.orientation * Vec3::Z;
+        assert!(normal.y.abs() < 1e-5, "panel normal tilted: {normal:?}");
+        // Turning the head does not move the panel center.
+        let turned_other = UiPose::new(Vec3::new(-0.4, 1.5, 0.3), turned.orientation);
+        let again2 = ui_panel_head_pose(&mut anchor, &mut screen, "inventory", turned_other, false);
+        assert!((panel_center(again2) - first_center).length() < 1e-5);
+        // A new screen anchors a new fixed panel in front of the current head (upright yaw,
+        // lowered by the shared offset).
         let options = ui_panel_head_pose(&mut anchor, &mut screen, "options", turned, false);
-        assert_eq!(options, turned);
-        // Follow-head mode tracks the current head every frame.
+        let yaw = upright_panel_pose(turned.position, turned);
+        let expected = turned.position + yaw.orientation * Vec3::from_array(VR_UI_QUAD_OFFSET);
+        assert!((panel_center(options) - expected).length() < 1e-5);
+        // Follow-head mode tracks the current head pose exactly every frame.
         let follow1 = ui_panel_head_pose(&mut anchor, &mut screen, "inventory", open, true);
         assert_eq!(follow1, open);
         let follow2 = ui_panel_head_pose(&mut anchor, &mut screen, "inventory", turned, true);
         assert_eq!(follow2, turned);
-        // Switching back to fixed starts fixed at the latest anchor pose.
-        let fixed_again = ui_panel_head_pose(&mut anchor, &mut screen, "inventory", open, false);
-        assert_eq!(fixed_again, turned);
+    }
+
+    #[test]
+    fn upright_panel_discards_head_pitch_and_roll() {
+        let tilted = UiPose::new(
+            Vec3::new(0.0, 1.6, 0.0),
+            Quat::from_rotation_y(0.6) * Quat::from_rotation_x(0.5) * Quat::from_rotation_z(0.4),
+        );
+        let panel = upright_panel_pose(Vec3::new(0.0, 1.6, -1.5), tilted);
+        let normal = panel.orientation * Vec3::Z;
+        assert!(normal.y.abs() < 1e-5, "normal has pitch/roll: {normal:?}");
+        // The front face points at the viewer.
+        let to_viewer = (tilted.position - panel.position).normalize();
+        assert!(normal.dot(to_viewer) > 0.999);
     }
 }

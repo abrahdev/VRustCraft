@@ -473,6 +473,8 @@ pub struct VrControlState {
     /// Last menu navigation direction `(x, y)` (y positive is forward/up), so one stick push
     /// produces one arrow tap instead of repeating every frame.
     menu_nav: (i8, i8),
+    /// Previous raw button masks, for physical A/B menu edges independent of remapping.
+    frame_pressed: [u32; 2],
 }
 
 impl VrControlState {
@@ -485,6 +487,7 @@ impl VrControlState {
         self.sneak_latched = false;
         self.sprint_latched = false;
         self.menu_nav = (0, 0);
+        self.frame_pressed = [0; 2];
     }
 
     pub fn sneak_latched(&self) -> bool {
@@ -523,21 +526,31 @@ impl VrControlState {
         playing: bool,
     ) -> VrControlOutput {
         let mut out = VrControlOutput::default();
+        let raw = input.frame().pressed;
+        let right = VrHand::Right.index();
+        let a_edge = raw[right] & VrButton::A.bit() != 0
+            && self.frame_pressed[right] & VrButton::A.bit() == 0;
+        let b_edge = raw[right] & VrButton::B.bit() != 0
+            && self.frame_pressed[right] & VrButton::B.bit() == 0;
+        self.frame_pressed = raw;
         if input.just_pressed(GameAction::Pause) || input.just_pressed(GameAction::Back) {
             out.taps |= TAP_PAUSE;
         }
         if !playing {
             self.sneak_latched = false;
             self.sprint_latched = false;
-            // A (Use) and right trigger (Attack) confirm; B (Radial) and stick click (Sneak)
-            // go back; X (Inventory) toggles the inventory screen.
-            if input.just_pressed(GameAction::Use)
-                || input.just_pressed(GameAction::Attack)
-                || input.just_pressed(GameAction::Jump)
-            {
+            // A or a trigger confirms; B (or a stick click) goes back; X opens inventory.
+            // Physical A/B stay menu semantics even when they are mapped to gameplay actions.
+            let confirm = a_edge
+                || input.just_pressed(GameAction::Use)
+                || input.just_pressed(GameAction::Attack);
+            let back = b_edge
+                || input.just_pressed(GameAction::Back)
+                || input.just_pressed(GameAction::Sneak);
+            if confirm {
                 out.taps |= TAP_CONFIRM;
             }
-            if input.just_pressed(GameAction::Radial) || input.just_pressed(GameAction::Sneak) {
+            if back {
                 out.taps |= TAP_BACK;
             }
             if input.just_pressed(GameAction::Inventory) {
@@ -570,11 +583,6 @@ impl VrControlState {
         }
         if strafe < -0.25 {
             out.keys |= KEY_LEFT;
-        }
-        // Vivecraft's Move Forward fallback: while teleport is disabled, the teleport
-        // trigger walks forward; auto-sprint engages at the configured raw forward axis.
-        if input.is_held(GameAction::Teleport) && !config.comfort.teleport {
-            out.keys |= KEY_FORWARD;
         }
         let auto_sprint =
             config.locomotion.auto_sprint && raw[1] >= config.locomotion.sprint_threshold;
@@ -758,41 +766,38 @@ mod tests {
             &config,
             VrInputFrame::default().with_pressed(VrHand::Right, horizon_xr::VrButton::A),
         );
-        assert!(state.just_pressed(GameAction::Use));
+        assert!(state.just_pressed(GameAction::Radial));
         state.reset();
-        assert!(!state.is_held(GameAction::Use));
+        assert!(!state.is_held(GameAction::Radial));
         assert_eq!(state.held(), 0);
     }
 
     #[test]
-    fn control_state_maps_vivecraft_touch_defaults() {
+    fn control_state_maps_the_vr_defaults() {
         let config = VrConfig::default();
         let mut state = VrControlState::new();
         let mut input = VrInputState::new();
-        // Left stick full forward (auto-sprint), right trigger attack, A use, left stick click
-        // jump, grips hotbar prev/next, X inventory, Y pause.
+        // Left stick forward, right trigger break, left trigger use, B jump, left stick
+        // click sprint, grips hotbar prev/next, X inventory.
         let mut frame = VrInputFrame {
             left_stick: [0.0, 1.0],
             right_trigger: 1.0,
+            left_trigger: 1.0,
             left_grip: 1.0,
             right_grip: 1.0,
             ..Default::default()
         };
-        frame.set_pressed(VrHand::Right, VrButton::A, true);
+        frame.set_pressed(VrHand::Right, VrButton::B, true);
         frame.set_pressed(VrHand::Left, VrButton::StickClick, true);
         frame.set_pressed(VrHand::Left, VrButton::X, true);
-        frame.set_pressed(VrHand::Left, VrButton::Y, true);
         input.update(&config.input, frame);
         let out = state.next(&input, &config, false, true);
         assert!(out.keys & KEY_FORWARD != 0, "forward {:#x}", out.keys);
         assert!(out.keys & KEY_BACK == 0);
-        assert!(out.keys & KEY_JUMP != 0);
-        assert!(out.keys & KEY_SPRINT != 0, "auto sprint");
+        assert!(out.keys & KEY_JUMP != 0, "B jumps");
+        assert!(out.keys & KEY_SPRINT != 0, "stick click/auto sprint");
         assert_eq!(out.mouse, MOUSE_ATTACK | MOUSE_USE);
-        assert_eq!(
-            out.taps,
-            TAP_INVENTORY | TAP_PAUSE | TAP_HOTBAR_NEXT | TAP_HOTBAR_PREV
-        );
+        assert_eq!(out.taps, TAP_INVENTORY | TAP_HOTBAR_NEXT | TAP_HOTBAR_PREV);
         // Held controls stay held with no taps next frame.
         input.update(
             &config.input,
@@ -810,22 +815,16 @@ mod tests {
         assert!(out.keys & KEY_JUMP == 0);
         assert!(out.keys & KEY_SPRINT != 0);
 
-        // Left trigger (Teleport) walks forward when teleport is disabled (Vivecraft
-        // fallback), and does not push the player when teleport is enabled.
+        // Y (Teleport) is a one-shot handled by the adapter, never a walk key.
         let mut input = VrInputState::new();
         input.update(
             &config.input,
-            VrInputFrame {
-                left_trigger: 1.0,
-                ..Default::default()
-            },
+            VrInputFrame::default().with_pressed(VrHand::Left, VrButton::Y),
         );
         let out = state.next(&input, &config, false, true);
-        assert!(out.keys & KEY_FORWARD != 0);
-        let mut teleport = config.clone();
-        teleport.comfort.teleport = true;
-        let out = state.next(&input, &teleport, false, true);
-        assert!(out.keys & KEY_FORWARD == 0);
+        assert_eq!(out.keys & KEY_FORWARD, 0);
+        assert_eq!(out.mouse, 0);
+        assert_eq!(out.taps, 0);
     }
 
     #[test]
@@ -951,7 +950,7 @@ mod tests {
     }
 
     #[test]
-    fn oculus_system_button_maps_to_back_pause_tap() {
+    fn oculus_system_button_is_reserved_and_unbound() {
         let config = VrConfig::default();
         for hand in [VrHand::Left, VrHand::Right] {
             let mut input = VrInputState::new();
@@ -961,7 +960,7 @@ mod tests {
             );
             let mut state = VrControlState::new();
             let out = state.next(&input, &config, false, true);
-            assert_eq!(out.taps, TAP_PAUSE, "{hand:?}");
+            assert_eq!((out.taps, out.keys, out.mouse), (0, 0, 0), "{hand:?}");
         }
     }
 
@@ -1048,14 +1047,14 @@ mod tests {
             state.next(&input, &config, false, false).taps,
             TAP_INVENTORY
         );
-        // In gameplay the same buttons keep their gameplay roles.
+        // In gameplay A opens the radial menu (handled by the adapter), not use/click.
         input.update(
             &config.input,
             VrInputFrame::default().with_pressed(VrHand::Right, VrButton::A),
         );
         let out = state.next(&input, &config, false, true);
         assert_eq!(out.taps, 0);
-        assert!(out.mouse & MOUSE_USE != 0);
+        assert_eq!(out.mouse & MOUSE_USE, 0);
     }
 
     #[test]

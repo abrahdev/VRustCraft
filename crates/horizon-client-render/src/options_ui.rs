@@ -2326,6 +2326,9 @@ pub struct VrOptions {
     pub show_body: bool,
     /// Requested headset refresh rate in Hz (`72` or `90`).
     pub refresh_hz: u32,
+    /// Remappable VR controls as `(label translation key, action translation key)` rows,
+    /// filled by the game from `vr.json`.
+    pub controls: Vec<(String, String)>,
 }
 impl Default for VrOptions {
     fn default() -> Self {
@@ -2339,9 +2342,10 @@ impl Default for VrOptions {
             snap_turn_degrees: 45.0,
             smooth_turn: false,
             arm_mode_shoulder: false,
-            ui_mode: 0,
-            show_body: true,
+            ui_mode: 2,
+            show_body: false,
             refresh_hz: 90,
+            controls: Vec::new(),
         }
     }
 }
@@ -2603,6 +2607,8 @@ pub struct OptionsUi {
     pub music_groups: Vec<MusicGroup>,
     /// The VR settings the Horizon Settings page shows (set by the game from `vr.json`).
     pub vr: VrOptions,
+    /// This game is the windowless VR runtime: touch controls are hidden and unavailable.
+    pub vr_active: bool,
     /// Keyboard focus: the interactive target currently focused.
     focus: Option<FocusId>,
     /// The focus came from keyboard or pad navigation, so the mouse wheel steps it
@@ -2780,6 +2786,7 @@ impl Default for OptionsUi {
             agent_recording: false,
             music_groups: Vec::new(),
             vr: VrOptions::default(),
+            vr_active: false,
             focus: None,
             focus_from_keyboard: false,
             can_change_value: false,
@@ -4801,7 +4808,7 @@ impl OptionsUi {
                 rows
             }
             Page::Controls => {
-                let android = cfg!(target_os = "android");
+                let android = cfg!(target_os = "android") && !self.vr_active;
                 let mut rows = Vec::new();
                 if android {
                     rows.push(Row::Big(Opt::AndroidInputSelection));
@@ -4879,6 +4886,7 @@ impl OptionsUi {
                 ));
                 self.filter_option_rows(rows)
             }
+            Page::Touch if self.vr_active => Vec::new(),
             Page::Touch => {
                 let mut rows = vec![Row::Header("Movement & Look Sensitivity")];
                 rows.push(Row::Big(Opt::TouchMode));

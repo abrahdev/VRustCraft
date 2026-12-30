@@ -352,6 +352,13 @@ impl Panorama {
         }
     }
 
+    /// Replace the panorama faces (for example when the menu bundle's title artwork
+    /// arrives while the boot renderer is still showing), dropping the old cube.
+    pub(super) fn set_faces(&mut self, faces: Arc<Faces>) {
+        self.faces = faces;
+        self.cube = None;
+    }
+
     /// Ready a title screen frame: the cube, made if it is not on the GPU.
     pub(super) fn prepare(
         &mut self,

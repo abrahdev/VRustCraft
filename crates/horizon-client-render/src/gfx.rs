@@ -6340,6 +6340,12 @@ impl Renderer {
         self.vr_hud_in_eye = on;
     }
 
+    /// Replace the title/loading panorama artwork (the VR boot renderer starts with a flat
+    /// colour until the resource loader hands over the menu bundle's panorama).
+    pub fn set_panorama_faces(&mut self, faces: std::sync::Arc<panorama::Faces>) {
+        self.panorama.set_faces(faces);
+    }
+
     /// Sets the camera-relative VR laser ray (world points minus `Frame::camera`) drawn over
     /// the world in each eye, or clears it with `None`. The line uses the debug-gizmo
     /// pipeline (depth test off, width in target pixels) and is drawn in addition to
@@ -7913,12 +7919,13 @@ impl Renderer {
         self.world_post.antialias = antialias && !taa;
         self.world_post.taa = taa;
         self.world_post.upscale = if taa { upscale.clamp(1.0, 4.0) } else { 1.0 };
-        // VR eyes render at native scale into the eye target; per-eye TAA history is not
-        // available, so fall back to FXAA there to stop distant edges/textures shimmering.
+        // VR renders each eye at native eye-target scale and keeps per-eye TAA history
+        // (left/right selected in draw_frame_inner). FXAA stays armed as the fallback when a
+        // shader pack owns the frame and disables TAA.
         if self.vr {
             self.world_post.scale = 1.0;
             self.world_post.antialias = antialias || taa;
-            self.world_post.taa = false;
+            self.world_post.taa = taa;
             self.world_post.upscale = 1.0;
         }
     }
@@ -9028,7 +9035,7 @@ impl Renderer {
                 ..Default::default()
             });
         }
-        self.hud.draw_range(
+        self.hud.draw_range_with_group(
             &mut encoder,
             target_view,
             None,
@@ -9037,6 +9044,7 @@ impl Renderer {
             size,
             0..batch.vertices.len() as u32,
             None,
+            &self.hud.ui_group,
         );
         self.uploads.finish(&encoder);
         let submission = self.queue.submit([encoder.finish()]);
@@ -9599,6 +9607,8 @@ impl Renderer {
             hdr_gains,
             self.hdr.as_ref().map_or([[0.0; 4]; 2], hdr::Hdr::windows),
         );
+        self.world_post
+            .set_eye(self.vr_eye.and_then(|view| view.eye).map_or(0, usize::from));
         let jitter = self.world_post.jitter(
             [self.config.width, self.config.height],
             taa,
@@ -13215,12 +13225,20 @@ impl Renderer {
             // Below the screen's size `final` works at the world's size too (a program reading
             // the buffers by pixel lines up), and the picture goes up sharper than a stretch.
             let upscale = self.world_post.upscales_pack();
+            // VR with a pack: TAA is the pack's own (or off), so run the world's FXAA pass
+            // over the pack's final picture instead of leaving the eye target raw/aliased.
+            let fxaa_after_pack = self.vr && self.world_post.antialias && !upscale;
             let primary = *views.primary();
             let eye = primary.eye.map(|slot| (&primary, slot));
             let window = if upscale {
                 size
             } else {
                 [self.config.width, self.config.height]
+            };
+            let pack_target = if upscale || fxaa_after_pack {
+                color
+            } else {
+                &view_target
             };
             if let Some(eye) = eye {
                 post.run_eye(
@@ -13229,7 +13247,7 @@ impl Renderer {
                     &mut encoder,
                     color,
                     depth,
-                    if upscale { color } else { &view_target },
+                    pack_target,
                     frame,
                     eye,
                     &frame.pack,
@@ -13245,7 +13263,7 @@ impl Renderer {
                     &mut encoder,
                     color,
                     depth,
-                    if upscale { color } else { &view_target },
+                    pack_target,
                     frame,
                     &frame.pack,
                     size,
@@ -13261,6 +13279,13 @@ impl Renderer {
             if upscale {
                 self.world_post
                     .finish_pack(&mut encoder, &view_target, self.own_timing.as_mut());
+            } else if fxaa_after_pack {
+                self.world_post.finish(
+                    &self.queue,
+                    &mut encoder,
+                    &view_target,
+                    self.own_timing.as_mut(),
+                );
             }
         } else if let Some((color, depth)) = &scaled
             && native_post

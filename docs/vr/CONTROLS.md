@@ -1,19 +1,18 @@
 # VRustCraft VR controls and settings (Quest 3 / Touch Plus)
 
-Default gameplay bindings follow Vivecraft's Oculus Touch defaults:
+Default VR Touch Plus bindings (all remappable in VR Settings; see the table at the end):
 
-- **Right trigger**: attack / mine (right hand aim ray).
-- **A (right)**: use / place.
-- **B (right)**: radial menu.
-- **Left trigger**: teleport (Vivecraft's Move Forward fallback while teleport is disabled).
-- **Left grip / right grip**: previous / next hotbar slot.
-- **Left stick**: move (automatic sprint at full forward).
-- **Right stick**: snap turn (45°; configurable).
-- **Left stick click**: jump.
-- **Right stick click**: sneak (toggle).
+- **Left trigger**: place / use.
+- **Right trigger**: break / grab.
+- **Left grab / right grab**: previous / next hotbar slot.
+- **Left stick**: move (click to sprint; automatic sprint at full forward by default).
+- **Right stick**: turn (click to crouch; snap turn 45° by default).
+- **A (right)**: radial menu (hold to choose, release to commit).
+- **B (right)**: jump.
 - **X (left)**: inventory.
-- **Y (left)** or **Menu**: pause / in-game menu.
-- **Oculus (right)**: back.
+- **Y (left)**: teleport to the aimed block surface.
+- **Menu**: pause / in-game menu.
+- **Meta**: reserved for the system (never consumed).
 - **GUI laser**: right trigger = left click, A = right click, right grip = middle click,
   left grip = Shift, right stick = scroll.
 
@@ -35,16 +34,16 @@ left wrist HUD highlights the hovered hotbar slot and right trigger selects it.
   body with collision and keeps the view anchored to it, while lowering your headset lowers
   the view naturally (hands, items, aim and shoulders follow) instead of making the world
   rise. Recenter/resume resets the height baseline.
-- The boot/loading screen is drawn in the head-locked UI quad layer over a static black
-  eye frame (same image to both eyes, a few calm status lines) so loading does not cause
-  binocular strain.
-- **Interface placement**: by default (`Forearm`) the title, pause, options and inventory
-  panels are carried on the left forearm like a wrist screen. `Floating (fixed)` anchors a
-  panel in front of you where the screen was opened (it stays put in the world as you move
-  or turn your head; open a new screen to place it in front of you again); `Follows head`
-  makes it track your head every frame. Change it under `Interface` in VR Settings.
-- **Body**: `Body: Visible` (default) draws your own torso and legs in first-person VR
-  (head and arms are left to the headset and tracked arms); `Hidden` turns it off.
+- The boot/loading screen is drawn in the head-locked UI quad layer over the stereo
+  title/environment panorama, so the environment is visible while resources and shader
+  packs load.
+- **Interface placement**: by default (`Follows head`) the title, pause, options and inventory
+  panels float in front of you square-on and track the head every frame, with no pitch, roll
+  or perspective skew. `Floating (fixed)` keeps an upright panel in the world where it was
+  opened (turning only around the vertical axis to face you); `Forearm` carries the panel on
+  the left forearm. Change it under `Interface` in VR Settings.
+- **Body**: `Body: Hidden` (default) hides your torso and legs; `Visible` draws the body in
+  first-person VR (head and arms are left to the headset and tracked arms).
 - **Aiming**: arrows and thrown projectiles leave along the tracked controller aim (where
   the bow/arm points), not where the head looks; blocking, placing and mining use the same
   controller ray.
@@ -89,25 +88,44 @@ adb push shader.zip /sdcard/Android/data/dev.vrustcraft/files/import/
 
 Iris/OptiFine shader packs (`shaders/` format) run in stereo VR: each eye renders the world with
 its own view and asymmetric projection, and the pack's post chain runs into that eye's swapchain
-image. Eye resolution stays at the swapchain's native size (`1.00x`), so heavy shadow/composite
-packs can cost significant frame time; try a Fast profile first on Quest. Horizon's own
-`.hshader` packages remain disabled in VR for now. Resource packs and data/content mods use the
-normal game paths.
+image. The VR default turns on per-eye TAA; when a pack replaces the world post chain, the VR
+FXAA fallback filters the pack's final picture. Eye resolution can be raised live to supersample,
+though heavy shadow/composite packs cost significant frame time; try a Fast profile first on
+Quest. Horizon's own `.hshader` packages remain disabled in VR for now. Resource packs and
+data/content mods use the normal game paths.
 
 ## Settings
 
 Horizon Settings (Options → Horizon Settings) has a **VR Settings** section that edits
 `vr.json` live:
 
-- Eye resolution (`0.75x`, `1.00x`, `1.25x`, `1.50x`; takes effect on next launch,
-  default `1.00x` native per-eye resolution).
-- Refresh rate (`72 Hz` / `90 Hz`; default `90 Hz`; takes effect on next launch).
-- World scale (`0.5`–`2.0`).
+- Eye resolution (`0.75x`, `1.00x`, `1.25x`, `1.50x`; applies live by resizing the OpenXR
+  swapchain, default `1.00x` native per-eye resolution).
+- Refresh rate (`72 Hz` / `90 Hz`; default `90 Hz`; requested live).
+- World scale (`0.5`–`2.0`; re-anchors around the head live).
 - HUD: `Wrist` / `Head`.
 - Mode: `Standing` / `Seated`.
-- Interface: `Forearm` (default) / `Floating (fixed)` / `Follows head`.
-- Body: `Visible` (default) / `Hidden`.
+- Interface: `Follows head` (default) / `Floating (fixed)` / `Forearm`.
+- Body: `Hidden` (default) / `Visible`.
 - Arms: `Forearm (free)` (default, follows only the controller) / `Anchored to shoulder`.
-- Player height (`1.40`–`2.00 m`).
+- Player height (`1.40`–`2.00 m`; offsets the rendered eye relative to the body camera).
 - Auto sprint and snap/smooth turn step.
+- **VR Controls:** every stick, trigger, grip and face/menu button can be remapped live.
 - `vr.json` also keeps the existing `comfort`, `input`, and `locomotion` sections.
+
+## Default VR controller layout
+
+| Control | Default action |
+|---|---|
+| Left Thumbstick | Move (press to sprint) |
+| Right Thumbstick | Turn left/right (press to crouch) |
+| Left Trigger | Place / use |
+| Right Trigger | Break / grab |
+| Left Grab | Scroll hotbar left |
+| Right Grab | Scroll hotbar right |
+| X | Inventory |
+| Y | Teleport |
+| A | Radial menu |
+| B | Jump |
+| Menu Button | Pause / Esc |
+| Meta Button | Reserved for Meta Home (not consumed) |
